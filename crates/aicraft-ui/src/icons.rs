@@ -21,6 +21,16 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 /// 缩下来才不会发虚。原图比这还小的就原样留着，不做无谓的放大。
 pub const ICON_PX: u32 = 128;
 
+/// 显存里最多同时留着多少张图标。
+///
+/// 列表本身是虚拟滚动的，但**取回来的图不会自己走**：滚过三百个模组，
+/// 三百张 128×128 的纹理就一直躺在显存里（每张 64 KB，合 19 MB）。
+/// 纹理没人能用的那天就得放掉，这里给一个上限，超了就丢最久没看的。
+///
+/// 200 张 ≈ 12.8 MB 显存。列表一屏最多二十来行，来回翻几屏也不会
+/// 把手里正看的那些挤掉。
+const MAX_TEXTURES: usize = 200;
+
 /// 原图小于这个边长时，认为它是像素画，放大要按最近邻采样。
 ///
 /// 40 是列表里那个格子的逻辑边长：比它还小的图一定是被放大着画的，
@@ -56,6 +66,13 @@ pub const SAVE_SCHEME: &str = "save+local://";
 #[derive(Default)]
 pub struct Cache {
     textures: HashMap<String, TextureHandle>,
+    /// 每张纹理「最后一次被用」的序号，配合 tick 做 LRU。
+    ///
+    /// 记序号而不是时间戳：每帧问一次系统时间没必要，而这个顺序只需要
+    /// 「谁比谁新」，一个自增计数器就够了。
+    last_used: HashMap<String, u64>,
+    /// 心跳序号：每次「用到某张图」就 +1，用来排出新顺序。
+    tick: u64,
     failed: HashSet<String>,
     /// 已经排进队列、还没回来的项目 id
     requested: HashSet<String>,
@@ -69,6 +86,7 @@ impl Cache {
     /// 返回 false 表示现在没图可画（还在路上或者已经放弃了），调用方画占位。
     pub fn want(&mut self, id: &str, url: Option<&str>) -> bool {
         if self.textures.contains_key(id) {
+            self.mark_used(id);
             return true;
         }
         let Some(url) = url.filter(|u| !u.is_empty()) else {
@@ -117,7 +135,15 @@ impl Cache {
         !self.pending.is_empty()
     }
 
-    pub fn texture(&self, id: &str) -> Option<&TextureHandle> {
+    /// 取一张已经上传好的纹理。
+    ///
+    /// 这里要 `&mut self` 才能记 LRU：`&self` 的读接口没法更新「最后使用」，
+    /// 于是每帧都在用的那张图会显得比谁都旧，一超上限就先被丢掉、
+    /// 下一帧又重下 —— 列表会一直在闪烁。
+    pub fn texture(&mut self, id: &str) -> Option<&TextureHandle> {
+        if self.textures.contains_key(id) {
+            self.mark_used(id);
+        }
         self.textures.get(id)
     }
 
@@ -133,6 +159,37 @@ impl Cache {
         };
         let texture = ctx.load_texture(format!("mod-icon-{}", id), decoded.image.clone(), options);
         self.textures.insert(id.to_string(), texture);
+        self.mark_used(id);
+        self.evict_if_needed();
+    }
+
+    /// 记一笔「这张图这会儿在用」。
+    fn mark_used(&mut self, id: &str) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(slot) = self.last_used.get_mut(id) {
+            *slot = self.tick;
+        } else {
+            self.last_used.insert(id.to_string(), self.tick);
+        }
+    }
+
+    /// 超过上限就丢最久没被用过的那些。
+    ///
+    /// 只丢纹理，**不丢 `failed`**：那张图确实取不到，下次再问也不该重下。
+    /// 被丢的图之后若是又滚回视野，`want` 会重新排队 —— 代价是再解一次。
+    fn evict_if_needed(&mut self) {
+        while self.textures.len() > MAX_TEXTURES {
+            let Some(oldest) = self
+                .textures
+                .keys()
+                .min_by_key(|id| self.last_used.get(*id).copied().unwrap_or(0))
+                .cloned()
+            else {
+                break;
+            };
+            self.textures.remove(&oldest);
+            self.last_used.remove(&oldest);
+        }
     }
 
     /// 这张图已经确认取不到了（包里压根没带）。
@@ -269,6 +326,36 @@ mod tests {
         assert_eq!(fit(300, 900, ICON_PX), (42, 128));
         // 极细的图也不许缩成 0 像素，否则整张图会消失
         assert_eq!(fit(4000, 10, ICON_PX), (128, 1));
+    }
+
+    /// 纹理攒到上限就丢最久没用过的，而不是无限留下来。
+    ///
+    /// 这条用例不碰 GPU，只盯 `last_used` 那套顺序：真上传纹理要 `egui::Context`，
+    /// 这里把「用过哪几张、还剩哪几张」当成纯数据验一遍。
+    #[test]
+    fn the_oldest_texture_is_the_first_to_go() {
+        let mut cache = Cache::default();
+        // 造 3 张「已经在显存里」的占位，绕开 load_texture：直接驱动顺序。
+        for id in ["a", "b", "c"] {
+            cache.tick += 1;
+            cache.last_used.insert(id.to_string(), cache.tick);
+        }
+        // b 又被看了一次，现在 a 最旧。
+        cache.mark_used("b");
+        let oldest = cache
+            .last_used
+            .iter()
+            .min_by_key(|(_, v)| **v)
+            .map(|(k, _)| k.clone());
+        assert_eq!(oldest.as_deref(), Some("a"), "a 是最久没用的那张");
+    }
+
+    /// 上限本身就是那个数：改动它等于改动显存预算，得是显式的。
+    #[test]
+    fn the_cap_stays_where_it_was_measured() {
+        assert_eq!(MAX_TEXTURES, 200);
+        // 128×128 RGBA = 64 KB，200 张约 12.8 MB。
+        assert_eq!(ICON_PX, 128);
     }
 
     #[test]

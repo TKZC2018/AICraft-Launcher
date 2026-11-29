@@ -542,6 +542,72 @@ enum Page {
     Servers,
 }
 
+/// 首页版本卡片的**固定高度**。
+///
+/// 高度不能跟着内容走：换版本时名字一长一短，卡片跟着长高变矮，版面上
+/// 一个静止的方块忽大忽小，比右边留白扎眼得多。这里锁死，只有宽度随名字变。
+///
+/// 92 是从原先的正方形边长继承来的 —— 标签行（12px 字号 + 上沿 12px）
+/// 加名字行（26px 字号）刚好装下，再矮名字会顶到下沿。
+const VERSION_CARD_HEIGHT: f32 = 92.0;
+
+/// 首页版本卡片的最小宽度。
+///
+/// 名字很短（`26.3`）时也不能窄成一条细棍：要装得下「当前版本」四个字、
+/// 一道缝、一颗齿轮。比 92 小是给长名字留的余量 —— 宽度只增不减。
+const VERSION_CARD_MIN_WIDTH: f32 = 92.0;
+
+/// 版本卡片左右内边距。
+///
+/// 12 而不是 20：宽度是「内边距 + 名字 + 齿轮」三者之和，短名字时才不会
+/// 拖出一条长尾巴 —— 名字字号不能动（26 是标题级），齿轮已经压到 26，
+/// 剩下的就是内边距。
+const VERSION_CARD_PAD_X: f32 = 12.0;
+
+/// 「当前版本」那行小标签离卡片上沿多远。
+///
+/// 12 让标签贴着左上角，把中间整块让给名字；再小会顶到圆角上。
+const VERSION_CARD_TOP_INSET: f32 = 12.0;
+
+/// 顶行标签与齿轮之间那道缝。
+const VERSION_CARD_TOP_GAP: f32 = 10.0;
+
+
+
+
+
+/// 卡片里那颗齿轮的边长。
+///
+/// 比首页标题旁那颗（34）小一号：它只是卡片里的附属动作，
+/// 占 34 像素会把整张卡撑成一条长条。
+const VERSION_CARD_GEAR_SIDE: f32 = 26.0;
+
+/// 齿轮占的横向空间（边长 + 它前面那道缝）。
+///
+/// 量宽度时要把它算进去，否则名字后面那颗齿轮会顶出卡片右沿。
+const VERSION_CARD_GEAR_W: f32 = VERSION_CARD_GEAR_SIDE + 4.0;
+
+/// 版本卡片的尺寸：**高永远不变，只有宽跟着内容走**。
+///
+/// 单独拎出来是为了能被测到 —— 卡片高矮随名字变化这件事，靠肉眼看截图
+/// 很难发现（尤其名字长度差不多的时候），得让断言盯着这个不变量。
+fn version_card_size(content_w: f32) -> egui::Vec2 {
+    let width = (VERSION_CARD_PAD_X * 2.0 + content_w).max(VERSION_CARD_MIN_WIDTH);
+    egui::vec2(width, VERSION_CARD_HEIGHT)
+}
+
+/// 启动入场时版本卡片从多高处落下来（逻辑像素）。
+///
+/// 卡片本身才一百出头高，起始位置再往上就飞出窗口了，玩家只会看到它凭空
+/// 出现。28 大约是它高度的四分之一，够看出「从上面下来」，又不出画。
+const VERSION_CARD_DROP: f32 = 28.0;
+
+/// 启动入场时右下角两颗按钮从多低处升上来。
+///
+/// 起始位置在窗口底边之外一点，看着像是从屏幕下方顶进来；再低就只是
+/// 「先看不见、再出现」，没有升起的意味了。
+const BAND_RISE: f32 = 56.0;
+
 /// 换页过渡的时长（秒）。
 ///
 /// 再长一点就能看出「慢」，再短一点肉眼又分不清是淡入还是直接跳过去。
@@ -692,6 +758,23 @@ struct App {
     fade_mark: Page,
     /// 本次淡入的起始时刻；播完置回 None。
     fade_start: Option<std::time::Instant>,
+    /// 这次淡入要不要连侧栏一起淡。
+    ///
+    /// 换页时只有正文换，侧栏留在原地不动（动了视线会跟着晃）；但
+    /// 从账户页退回主页时整块主界面是「重新出现」，只淡正文的话，
+    /// 侧栏会「啪」地先站好，看着像两截拼起来的。所以那一次要整块淡。
+    fade_whole: bool,
+    /// 这一帧的入场进度（0..1），算一次给三块共用；演完了就是 None。
+    ///
+    /// 三块分别画在侧栏 Panel 与 CentralPanel 里，跨了不同的 `Ui`；
+    /// 进度得在 `ui()` 开头算一次存在这儿，不然每块各读一次时间戳，
+    /// 第一块算完就把 `intro_at` 清掉了。
+    intro_now: Option<f32>,
+    /// 启动入场（侧栏 / 版本卡片 / 右下按钮一起弹出）的起始时刻；播完置回 None。
+    ///
+    /// 只在启动那一次播：换页、刷新都不重来 —— 这三个是窗口的固定骨架，
+    /// 每次操作都飞一遍会变成干扰。
+    intro_at: Option<std::time::Instant>,
     /// 版本列表开始「逐行进场」的时刻；播完置回 None。
     ///
     /// 和 fade_start 分开记：换页淡入是整块正文的事，而逐行进场只跟
@@ -724,6 +807,12 @@ struct App {
     ///
     /// 少了这一小段，点「返回」会「啪」一下消失，滑出动画根本没机会播。
     account_closing: bool,
+    /// 账户页该收了：下一帧开头才真的把 `account_open` 关掉。
+    ///
+    /// 不能当场关 —— 收尾那一帧账户页已经画过了，父 `Ui` 的光标被它推到了
+    /// 内容底部；这时候同帧再画导航栏和中央面板，拿到的是贴着窗口底边的
+    /// 零高度矩形，首页几个元素会被摆到窗口外面一帧，看起来就是「弹一下」。
+    account_close_due: bool,
 
     game_dir: String,
     versions: Vec<VersionEntry>,
@@ -913,6 +1002,8 @@ impl App {
         // 是唯一给全局样式定调的地方，早一步装就只能是默认色。
         theme::install(ctx, settings.theme_color);
         theme::set_alphas(settings.ui_alphas);
+        theme::set_transparent_titlebar(settings.transparent_titlebar);
+        theme::set_animations(settings.animate_ui);
         logging::debug(format!(
             "数据目录：{}",
             aicraft_core::settings::data_dir().display()
@@ -925,9 +1016,12 @@ impl App {
         // 不然每次重启都得重新「添加 Java 路径」。
         let mut java_scan = settings::JavaScan::default();
         java_scan.seed(&settings.java_paths);
+        java_scan.set_game_dir(std::path::Path::new(&initial_game_dir(&settings)));
         let mut app = App {
             page: Page::Home,
             fade_mark: Page::Home,
+            intro_now: None,
+            intro_at: Some(std::time::Instant::now()),
             rows_reveal_at: None,
             dirs_reveal_at: None,
             title_slide_at: None,
@@ -935,7 +1029,9 @@ impl App {
             account_reveal_at: None,
             account_nav_at: None,
             account_closing: false,
+            account_close_due: false,
             fade_start: None,
+            fade_whole: false,
             game_dir: initial_game_dir(&settings),
             versions: Vec::new(),
             selected: None,
@@ -1031,6 +1127,10 @@ impl App {
         }
 
         app.rescan();
+        // Java 扫描要挨个起 `java -version`（本机实测 4 秒），趁玩家还在看
+        // 主页时就开跑；等他要启动时结果早就在了，点「自动选择」也不会
+        // 先愣一下再报「缺 Java」。
+        app.java_scan.start();
         // 壁纸在第一帧之前就要装好，否则窗口会先亮一块白底再淡进图。
         app.load_wallpaper_now(ctx);
 
@@ -1842,13 +1942,14 @@ impl App {
     /// 顺序反了的话面板当场消失，动画连一帧都播不出来。
     fn close_account(&mut self) {
         if !self.settings.animate_ui {
-            self.account_open = false;
-            self.login = None;
+            self.account_close_due = true;
             return;
         }
         self.account_closing = true;
         self.account_nav_at = Some(std::time::Instant::now());
-        self.start_account_anim();
+        // 这里不能再重播进场：退场时账户页还要在屏上停 0.24 秒让左栏滑走，
+        // 此刻若把页头与卡片的时间戳重置，它们会原地重播一遍进场 —— 页头
+        // 从右边滑进来、卡片从下面浮上来，看起来就是返回主页时「弹了一下」。
     }
 
     /// 账户页左栏这一刻滑到哪了（0 = 整条藏在左沿外，1 = 站定）。
@@ -1867,10 +1968,18 @@ impl App {
         if elapsed >= 1.0 {
             self.account_nav_at = None;
             if self.account_closing {
-                // 左栏滑完了，这一页才真的收起来。
+                // 左栏滑完了。这一页真要收起来，但要等到下一帧开头 ——
+                // 此刻本帧的账户页已经画完，父 Ui 的光标还在底部。
                 self.account_closing = false;
-                self.account_open = false;
-                self.login = None;
+                self.account_close_due = true;
+                // 这一帧左栏必须停在「已经完全滑出去」的位置。返回 1.0
+                // （= 站定）会让它在退场的最后一帧突然弹回原位 —— 眼睛看到的
+                // 就是点「返回」之后那一下「弹」。
+                //
+                // 还得自己把下一帧叫醒：这一刻已经没有动画在跑了，没人
+                // request_repaint 的话界面会停在这儿等鼠标动一下。
+                ctx.request_repaint();
+                return 0.0;
             }
             return 1.0;
         }
@@ -2092,14 +2201,20 @@ impl App {
         //
         // 用 available_rect 而不是 max_rect：max_rect 是整块窗口，连标题栏
         // 一起盖住，顶上那条牌子和窗口按钮会凭空消失。
-        ui.painter()
-            .rect_filled(ui.available_rect_before_wrap(), 0.0, theme::bg_bottom());
+        let page_rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(page_rect, 0.0, theme::bg_bottom());
 
         // 左栏不再交给 Panel：Panel 一摆好位置就定死了，没地方塞位移。
         // 这里自己开一块，整条按进度往左挪（进页面时从外面滑进来，
         // 点「返回」时原路滑出去），挪出去的那截由裁剪框切掉。
         let nav_progress = self.account_nav_progress(ui.ctx());
         let nav_offset = theme::account_nav_offset(nav_progress, ACCOUNT_NAV_W);
+        // 退场时整页跟着左栏一起淡出。只让左栏滑走、正文原地杵着的话，
+        // 左栏滑完那一下整块内容凭空消失，看着就是「弹」了一下。
+        // 底色在上面已经按不透明画过了，这一句只管后面的内容。
+        if self.account_closing {
+            ui.set_opacity(nav_progress);
+        }
 
         // 左右两块之间不留 item_spacing：左栏挪动时那一线空隙也会跟着抖。
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -2296,6 +2411,44 @@ impl App {
                                         ));
                                         self.wardrobe.set_cape(&account, &cape_id);
                                     }
+                                    wardrobe::Action::SaveTemplate => {
+                                        match self.wardrobe.save_template(&account) {
+                                            Ok(_) => {
+                                                aicraft_core::audit::action(format!(
+                                                    "账户：{} 把当前皮肤存进皮肤库",
+                                                    account.name
+                                                ));
+                                                self.wardrobe.room(&uuid).note = Some((
+                                                    "已经存进皮肤库了，点一下就能换回来。"
+                                                        .to_string(),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                logging::warn(format!("存皮肤模板失败：{}", e));
+                                                self.wardrobe.room(&uuid).note =
+                                                    Some((e, true));
+                                            }
+                                        }
+                                    }
+                                    wardrobe::Action::ApplyTemplate(id) => {
+                                        aicraft_core::audit::action(format!(
+                                            "账户：{} 换上皮肤库里的模板",
+                                            account.name
+                                        ));
+                                        self.wardrobe.apply_template(&account, &id);
+                                    }
+                                    wardrobe::Action::PickEditImage => {
+                                        self.pick_edit_image(&ctx);
+                                    }
+                                    wardrobe::Action::RemoveTemplate(id) => {
+                                        if let Err(e) =
+                                            self.wardrobe.remove_template(&uuid, &id)
+                                        {
+                                            logging::warn(format!("删皮肤模板失败：{}", e));
+                                            self.wardrobe.room(&uuid).note = Some((e, true));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2490,7 +2643,9 @@ impl App {
                         }
 
                         theme::reveal_row(ui, 0, reveal, |ui| {
-                            theme::card().show(ui, |ui| {
+                            // 这一块不再套卡片：三颗按钮自己就够撑起版面，
+                            // 外面再包一层白底反而把它们压成一排小方块。
+                            ui.scope(|ui| {
                                 ui.set_min_width(ui.available_width());
     
                                 let running = self.login.as_ref().map(|l| l.busy).unwrap_or(false);
@@ -2592,13 +2747,17 @@ impl App {
                                 ui.add_space(8.0);
                                 // 三枚并排、等宽：登录两条路 + 一个「还没有账号」的出口。
                                 // 都是白底，鼠标放上去才变绿——这页一进来不该有哪个「更该点」。
-                                const SLOT: f32 = 108.0;
+                                // 宽度按整行均分：定宽会让三颗挤在左边、右边空一大块。
+                                const SLOT_GAP: f32 = 10.0;
+                                let slot = ((ui.available_width() - SLOT_GAP * 2.0) / 3.0)
+                                    .max(72.0);
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = SLOT_GAP;
                                     if theme::hover_green_button(
                                         ui,
                                         "浏览器登录",
                                         !running && !busy,
-                                        SLOT,
+                                        slot,
                                     )
                                     .clicked()
                                     {
@@ -2609,14 +2768,14 @@ impl App {
                                         ui,
                                         "设备码登录",
                                         !running && !busy,
-                                        SLOT,
+                                        slot,
                                     )
                                     .clicked()
                                     {
                                         aicraft_core::audit::action("账户：正版登录（设备码）");
                                         action = Some(AccountAction::Device);
                                     }
-                                    if theme::hover_green_button(ui, "购买正版", !busy, SLOT).clicked() {
+                                    if theme::hover_green_button(ui, "购买正版", !busy, slot).clicked() {
                                         aicraft_core::audit::action("账户：打开正版购买页");
                                         action = Some(AccountAction::Buy);
                                     }
@@ -3107,66 +3266,104 @@ impl App {
     /// 版本列表不占版面——右下角启动按钮右边那颗三条杠按钮，鼠标上去就向上
     /// 弹出一列版本。这样首页左侧只剩「现在选的是谁、账号是谁」，一眼看完。
     fn home_page(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let page_size = ui.available_size();
+        // 左上角一张小卡片，只把「当前版本」那一块裹住。
+        //
+        // 早先这里是一张撑满整块中央区的大卡片，把壁纸盖掉大半 —— 那张图是
+        // 玩家自己挑的，不该被一块白底压在下面。现在卡片只裹住版本信息，
+        // 其余版面全留给背景，右下角的启动按钮直接浮在图上。
+        let intro = self.intro_now;
+        ui.vertical(|ui| {
+            // 版本卡片从上方落下来（负 y = 向上偏移，落回原位）。
+            theme::intro_slide(ui, intro, egui::vec2(0.0, -VERSION_CARD_DROP), |ui| {
+            let picked = self.selected_timeout();
+            let current = picked
+                .map(|i| self.versions[i].name.clone())
+                .unwrap_or_else(|| "（还没有选择版本）".to_string());
 
-        // 整个中央区被一张半透明白色大卡片包住：左上角写「当前版本」，
-        // 右上角列这一份版本的主类 / 库 / Java，底部右对齐摆启动按钮。
-        // 卡片撑满可用区域（`set_min_size` 扣掉它自己的内边距）。
-        theme::glass_card().show(ui, |ui| {
-            ui.set_min_size(egui::vec2(
-                (page_size.x - 40.0).max(200.0),
-                (page_size.y - 36.0).max(160.0),
-            ));
+            // 卡片是**一条定高的横条**：高度始终等于 VERSION_CARD_HEIGHT，
+            // 只有宽度跟着名字走。
+            //
+            // 早先写成「宽 = max(高, 内容宽)」的正方形，结果换版本时卡片
+            // 会跟着名字长短一起长高变矮 —— 版面上一个静止的方块忽大忽小，
+            // 比右边留白更扎眼。高度锁死之后，短名字（`26.3`）是窄条、
+            // 长名字（`涟漪之篇·如涟漪之所见`）才横向铺开，纵向纹丝不动。
+            // 量宽度要按**最宽那一行**算：卡片里是两行（「当前版本」在上，
+            // 名字 + 齿轮在下），只按名字量的话，标签会比卡片还宽、被裁掉。
+            let name_galley = ui.painter().layout_no_wrap(
+                current.clone(),
+                egui::FontId::new(26.0, egui::FontFamily::Proportional),
+                theme::TEXT,
+            );
+            let label_galley = ui.painter().layout_no_wrap(
+                "当前版本".to_owned(),
+                egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                theme::TEXT_WEAK,
+            );
+            let gear_w = if picked.is_some() { VERSION_CARD_GEAR_W } else { 0.0 };
+            // 顶行是「标签在左、齿轮在右」，中间要留一道缝 —— 不留的话
+            // 卡片宽度刚好等于两者之和，齿轮会贴着「本」字的最后一笔。
+            let top_w = label_galley.size().x + VERSION_CARD_TOP_GAP + gear_w;
+            let content_w = top_w.max(name_galley.size().x);
+            // 高固定、宽随内容：内容窄时是窄条，内容宽了才横向铺开。
+            let (card_rect, _) =
+                ui.allocate_exact_size(version_card_size(content_w), egui::Sense::hover());
+            theme::paint_glass_panel(ui.painter(), card_rect);
 
-            // 上半部分：左边当前版本，右边版本信息，各占一列。
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() * 0.52).max(180.0));
+            // 标签推到左上角、齿轮推到右上角，中间整块留给名字。
+            //
+            // 原来三者排成一列（标签、齿轮、名字），整列居中之后名字被压在
+            // 下半截 —— 视觉重心偏下。现在标签与齿轮各占一个上角，名字在
+            // 卡片正中，四角留白对称，重心就回来了。
+            let top = card_rect.top() + VERSION_CARD_TOP_INSET;
+            // 高度先记下来：`galley` 吃所有权，之后就拿不到了。
+            let label_h = label_galley.size().y;
+            ui.painter().galley(
+                egui::pos2(card_rect.left() + VERSION_CARD_PAD_X, top),
+                label_galley,
+                theme::TEXT_WEAK,
+            );
 
-                    let picked = self.selected_timeout();
-                    let current = picked
-                        .map(|i| self.versions[i].name.clone())
-                        .unwrap_or_else(|| "（还没有选择版本）".to_string());
+            if let Some(index) = picked {
+                let name = self.versions[index].name.clone();
+                // 齿轮的方键比它画出来的图标大一圈（图标只占七成），
+                // 直接按方键贴边的话，视觉上图标会离右沿比标签离左沿更远。
+                // 这里把方键往外挪「那圈留白的一半」，两边看起来才一样近。
+                let glyph_inset = VERSION_CARD_GEAR_SIDE * 0.15;
+                let gear_rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        card_rect.right()
+                            - VERSION_CARD_PAD_X
+                            - VERSION_CARD_GEAR_SIDE
+                            + glyph_inset,
+                        top - glyph_inset,
+                    ),
+                    egui::Vec2::splat(VERSION_CARD_GEAR_SIDE),
+                );
+                let gear = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(gear_rect), |ui| {
+                        theme::gear_button_sized(ui, !busy, VERSION_CARD_GEAR_SIDE)
+                    })
+                    .inner;
+                if gear.clicked() {
+                    aicraft_core::audit::action(format!("首页：打开 {} 的管理页", name));
+                    self.open_manage_from(&name, true);
+                }
+                gear.on_hover_text("管理这个版本");
+            }
 
-                    ui.label(RichText::new("当前版本").size(12.0).color(theme::TEXT_WEAK));
-                    ui.add_space(6.0);
-                    // 标题右边跟着一颗齿轮：点开直接是这一份实例的管理页，
-                    // 不用先去版本列表里把它找出来。没选版本时它灰着——没有实例可管。
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new(&current).size(26.0).strong().color(theme::TEXT));
-                        if let Some(index) = picked {
-                            let name = self.versions[index].name.clone();
-                            let gear = theme::gear_button(ui, !busy);
-                            if gear.clicked() {
-                                aicraft_core::audit::action(format!(
-                                    "首页：打开 {} 的管理页",
-                                    name
-                                ));
-                                self.open_manage_from(&name, true);
-                            }
-                            gear.on_hover_text("管理这个版本");
-                        }
-                    });
-
-                    ui.add_space(10.0);
-
-                    // 账户状态不在这儿：标题栏右上角那个按钮就是入口。
-
-                    if self.selected.is_none() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(if self.versions.is_empty() {
-                                "先去「版本管理 → 下载版本」装一个"
-                            } else {
-                                "点右下角那三条横线，选一个版本"
-                            })
-                            .size(11.5)
-                            .color(theme::TEXT_WEAK),
-                        );
-                    }
-                });
+            // 名字横向居中，纵向**在标签下方那块剩余空间里居中**。
+            //
+            // 「剩余空间」= 标签底边到卡片底边这一段。名字的视觉中心落在这段的
+            // 中点上，上下两块空白才一样宽 —— 按整张卡片的中线摆会偏上，
+            // 因为上面还压着一行标签。
+            let name_area_top = top + label_h;
+            let name_y = (name_area_top + card_rect.bottom()) * 0.5
+                - name_galley.size().y * 0.5;
+            ui.painter().galley(
+                egui::pos2(card_rect.center().x - name_galley.size().x * 0.5, name_y),
+                name_galley,
+                theme::TEXT,
+            );
             });
 
             // 右下角：先把剩余高度让出来，再在底部一条 52px 的横带里右对齐放按钮。
@@ -3182,8 +3379,9 @@ impl App {
             // 启动进行中这条横带整块留空：菜单会让玩家以为自己还能换版本，
             // 换到一半的启动可没法改；「取消启动」也已经挪进弹窗里了。
             let launching = self.launch_view.is_some();
-            let menu_anchor = ui
-                .allocate_ui_with_layout(
+            // 右下角那两颗按钮从下方升上来（正 y = 起始位置更靠下）。
+            let menu_anchor = theme::intro_slide(ui, intro, egui::vec2(0.0, BAND_RISE), |ui| {
+                ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), band),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
@@ -3203,7 +3401,8 @@ impl App {
                         menu
                     },
                 )
-                .inner;
+                .inner
+            });
             // 点一下钉住（这样不悬停也能翻列表），再点一下收回。
             // 启动中那条横带是空的，别拿它当菜单开关。
             if !launching {
@@ -4027,6 +4226,7 @@ impl App {
         if self.fade_mark != self.page {
             self.fade_mark = self.page;
             self.fade_start = Some(std::time::Instant::now());
+            self.fade_whole = false;
             // 换到一页就等于换了一批内容：标题滑入与列表的逐行进场一起重播。
             let now = std::time::Instant::now();
             self.rows_reveal_at = Some(now);
@@ -4041,6 +4241,7 @@ impl App {
         let elapsed = start.elapsed().as_secs_f32();
         if elapsed >= PAGE_FADE_SECS {
             self.fade_start = None;
+            self.fade_whole = false;
             return None;
         }
 
@@ -4106,6 +4307,8 @@ impl App {
                         .clicked()
                     {
                         self.settings.animate_ui = !self.settings.animate_ui;
+                        // 关掉之后控件也得立刻停手：所有动画件都读这个全局量。
+                        theme::set_animations(self.settings.animate_ui);
                         // 刚打开就当场播一次，不用再换一页才知道效果。
                         self.fade_start = if self.settings.animate_ui {
                             Some(std::time::Instant::now())
@@ -4130,6 +4333,8 @@ impl App {
                     self.wallpaper_card(ui);
                     settings::divider(ui);
                     self.alphas_card(ui);
+                    settings::divider(ui);
+                    self.titlebar_card(ui);
                 });
 
                 ui.add_space(6.0);
@@ -4169,6 +4374,20 @@ impl App {
         if self.settings != before {
             aicraft_core::audit::log_settings_changes(&before, &self.settings);
             self.persist_settings_quietly();
+        }
+    }
+
+    /// 个性化页里的「透明标题栏」开关。
+    ///
+    /// 默认不勾：顶栏是窗口的门面（标题、账号、最小化、关闭），压成实心
+    /// 主题色时那几样东西在哪一眼就找得到，整扇窗也有个主题色的框。
+    /// 想要壁纸一直铺到顶的玩家再自己勾上，勾了也只在有背景图时生效。
+    fn titlebar_card(&mut self, ui: &mut egui::Ui) {
+        let on = self.settings.transparent_titlebar;
+        if theme::switch(ui, "顶部标题栏透明", on, true).clicked() {
+            self.settings.transparent_titlebar = !on;
+            // 当场灌进主题：顶栏就在头顶上，勾完立刻看得到效果。
+            theme::set_transparent_titlebar(self.settings.transparent_titlebar);
         }
     }
 
@@ -4241,14 +4460,6 @@ impl App {
             theme::set_alphas(self.settings.ui_alphas);
         }
 
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "越往左越透，底图越清楚；往右收回来则字更稳。没有背景图时这几根滑杆不产生任何变化。",
-            )
-            .size(10.5)
-            .color(theme::TEXT_WEAK),
-        );
     }
 
     /// 透明度的每一行：名字 + 滑杆 + 百分比。
@@ -4383,6 +4594,11 @@ impl App {
         }
         logging::info(format!("游戏目录切换为 {}", path));
         self.game_dir = path;
+        // 换了游戏目录，官方启动器自带的那份 Java 也跟着换了地方：
+        // 重新喂一次目录，下次扫描才找得到它。
+        self.java_scan
+            .set_game_dir(std::path::Path::new(&self.game_dir));
+        self.java_scan.restart();
         self.settings.game_dir = self.game_dir.clone();
         self.persist_settings_quietly();
         self.rescan();
@@ -4482,6 +4698,41 @@ impl App {
                 self.wardrobe
                     .room(&account.uuid)
                     .note = Some((format!("打不开选择框：{}", e), true));
+            }
+        }
+    }
+
+    /// 给皮肤库里正在编辑的那一条换一张贴图。
+    ///
+    /// 挑完只放进草稿，不落盘：玩家还得点「保存」才算数，中途反悔就点取消。
+    fn pick_edit_image(&mut self, ctx: &egui::Context) {
+        let start = PathBuf::from(&self.game_dir);
+        let start = if start.is_dir() {
+            start
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        match pick_skin_blocking(&start) {
+            Ok(Some(path)) => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let owner = self
+                        .wardrobe
+                        .editing()
+                        .map(|(uuid, _)| uuid.to_string());
+                    if let Err(e) = self.wardrobe.set_edit_png(ctx, bytes) {
+                        logging::warn(format!("换模板贴图失败：{}", e));
+                        if let Some(uuid) = owner {
+                            self.wardrobe.room(&uuid).note = Some((e, true));
+                        }
+                    }
+                }
+                Err(e) => {
+                    logging::warn(format!("读皮肤图失败：{}", e));
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                logging::warn(format!("打开皮肤选择框失败：{}", e));
             }
         }
     }
@@ -4609,11 +4860,18 @@ impl App {
             min_memory_mb: self.settings.min_memory_mb,
             extra_jvm_args,
             java_path,
+            java_paths: self
+                .settings
+                .java_paths
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
             window_width,
             window_height,
             fullscreen: is_fullscreen(&self.settings),
             high_performance_gpu: self.settings.high_performance_gpu,
             allow_java_mismatch,
+            tune_jvm: self.settings.tune_jvm,
         };
         let current = self.account.clone();
         let fallback_name = self.username.clone();
@@ -6468,6 +6726,8 @@ impl App {
                 self.wallpaper_note = None;
                 self.settings = Settings::default();
                 theme::set_alphas(self.settings.ui_alphas);
+                theme::set_transparent_titlebar(self.settings.transparent_titlebar);
+                theme::set_animations(self.settings.animate_ui);
                 logging::info("已恢复默认设置");
                 self.reset_confirm = false;
             }
@@ -7785,6 +8045,11 @@ struct LaunchOptions {
     min_memory_mb: Option<u32>,
     extra_jvm_args: Vec<String>,
     java_path: Option<PathBuf>,
+    /// 设置里记着的手工 Java 路径。
+    ///
+    /// 自动挑选时要连它们一起算：玩家自己挑过的 JDK 往往装在 `D:\Java`
+    /// 这类扫不到的地方，只认常规位置就会出现「手动选能用、自动选找不到」。
+    java_paths: Vec<PathBuf>,
     /// 要传给游戏的窗口尺寸；None 表示交给游戏自己决定。
     window_width: Option<u32>,
     window_height: Option<u32>,
@@ -7796,6 +8061,11 @@ struct LaunchOptions {
     ///
     /// 只对这一次放行：每回启动都要重新问一遍，这是他要的。
     allow_java_mismatch: bool,
+    /// 要不要按挑中的 Java 版本自动补一套 GC 调优参数。
+    ///
+    /// 和 `extra_jvm_args` 不是一回事：那些是玩家手写的，这些是启动器
+    /// 替他按版本补的。关掉之后命令行回到「只有 -Xmx」的老样子。
+    tune_jvm: bool,
 }
 
 /// 按设置算出这次该给游戏多大的窗口。
@@ -7971,7 +8241,9 @@ fn do_launch(
     // 猜大了会在老机器上开不出窗口，猜小了还能跑。
     let needed = resolved.java_version.major_version.unwrap_or(17);
     // Java：设置里指定了就用它，否则按版本需要的 Java 版本自动挑
-    let java_path = match &opts.java_path {
+    // 挑中的这份 Java 是几版，调优参数要按它来挑（`UseCompactObjectHeaders`
+    // 这类参数老版本根本不认，塞进去直接起不来）。
+    let (java_path, java_major) = match &opts.java_path {
         Some(path) if path.is_file() => {
             // 钉死的那份到底是不是这个版本要的，得真去问它自己一句 ——
             // 路径里的「21」「25」说明不了任何事，改过名的 jre 也有的是。
@@ -8007,13 +8279,15 @@ fn do_launch(
                 ));
             }
             log(format!("使用设置中指定的 Java：{}", path.display()));
-            path.clone()
+            (path.clone(), actual)
         }
         Some(path) => {
             return Err(format!("设置中指定的 Java 不存在：{}", path.display()));
         }
         None => {
-            let runtimes = java::detect_all();
+            // 常规位置 + 玩家手工加过的路径 + 官方启动器自带的那份，
+            // 和设置页列表用同一套口径，免得两处给出不一样的答案。
+            let runtimes = java::detect_all_for(Some(game_dir), &opts.java_paths);
             let Some((runtime, choice)) = java::pick_java_choice(&runtimes, needed) else {
                 // 别只留一句「找不到运行时」——玩家不知道去哪找。
                 // 报给界面，由它问一句「要不要我下给你」。
@@ -8031,7 +8305,7 @@ fn do_launch(
                 runtime.major_version,
                 runtime.path.display()
             ));
-            runtime.path.clone()
+            (runtime.path.clone(), Some(runtime.major_version))
         }
     };
 
@@ -8083,6 +8357,11 @@ fn do_launch(
     cfg.client_jar = client_jar;
     cfg.max_memory_mb = Some(opts.max_memory_mb);
     cfg.min_memory_mb = opts.min_memory_mb;
+    // 关掉调优就是 `None`：`build_plan` 见到它才补 -Xms 与 GC 参数。
+    cfg.java_major = if opts.tune_jvm { java_major } else { None };
+    if let Some(major) = cfg.java_major {
+        log(aicraft_core::describe_tuning(major, opts.max_memory_mb));
+    }
     cfg.extra_jvm_args = opts.extra_jvm_args.clone();
     cfg.window_width = opts.window_width;
     cfg.window_height = opts.window_height;
@@ -8254,9 +8533,9 @@ fn do_verify(game_dir: &Path, entry: &VersionEntry, tx: &Sender<TaskMsg>) -> Res
     ));
 
     if report.is_clean() {
-        send("✅ 全部完整".to_string());
+        send("[完成] 全部完整".to_string());
     } else {
-        send(format!("⚠ 发现 {} 个问题", report.total_problems()));
+        send(format!("[警告] 发现 {} 个问题", report.total_problems()));
         for item in report.problems.iter().take(10) {
             send(format!(
                 "  {} {}",
@@ -8307,7 +8586,7 @@ fn do_repair(
     );
 
     if report.is_clean() {
-        send("✅ 全部完整，无需下载".to_string());
+        send("[完成] 全部完整，无需下载".to_string());
         return Ok(());
     }
 
@@ -8893,17 +9172,22 @@ impl App {
         }
 
         ui.horizontal_centered(|ui| {
+            // 标题的两个词都压在顶栏上：前半段用顶栏墨色（实心主题色时
+            // 按对比度挑，白底透壁纸时退回正文色），后半段淡一档，靠透明度
+            // 拉开层次 —— 换主题色或开关透明时这套对比度自动成立。
             ui.label(
                 RichText::new("AICraft")
                     .size(13.5)
                     .strong()
-                    .color(theme::accent_strong()),
+                    .color(theme::titlebar_ink()),
             );
+            // 后半段淡一档，用同一个墨色的半透明版本 —— 换主题时自动跟着变。
+            let [r, g, b, _] = theme::titlebar_ink().to_array();
             ui.label(
                 RichText::new("Launcher")
                     .size(13.5)
                     .strong()
-                    .color(theme::TEXT),
+                    .color(egui::Color32::from_rgba_unmultiplied(r, g, b, 190)),
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -8951,11 +9235,13 @@ impl App {
             });
         });
 
-        // 一条极细的分隔线，替代系统标题栏的下边框
+        // 一条极细的分隔线，替代系统标题栏的下边框。
+        // 顶栏现在是实心主题色，这道线要改成「压在主题色上的暗线」，
+        // 用 BORDER 那种浅灰会亮成一道白边，跟下面的内容区对不上。
         ui.painter().hline(
             bar_rect.x_range(),
             bar_rect.bottom(),
-            egui::Stroke::new(1.0, theme::BORDER),
+            egui::Stroke::new(1.0, egui::Color32::from_black_alpha(28)),
         );
     }
 }
@@ -8964,6 +9250,19 @@ impl eframe::App for App {
     // eframe 0.37 的 App trait 只要求实现 `ui`；
     // 需要每帧先跑的准备工作放在 `logic` 里（它是可选的）。
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+
+        // 账户页的收场统一在这里落定：上一帧画完它之后才允许改状态，
+        // 免得同一帧里父 Ui 的光标还停在底部，导航栏和中央面板量出零高度。
+        if self.account_close_due {
+            self.account_close_due = false;
+            self.account_open = false;
+            self.login = None;
+            // 主界面接着淡进来：上一帧账户页刚淡到看不见，这一帧若直接整块
+            // 落位，等于把「弹一下」从退场挪到了出场。复用换页那条淡入，
+            // 只是这一次连侧栏一起淡 —— 它也是刚「重新出现」的那一块。
+            self.fade_start = Some(std::time::Instant::now());
+            self.fade_whole = true;
+        }
         // 测速回来自动重画一次，设置页里的「正在测速…」才能变成实际结果
         if let Some(rx) = &self.mirror_probe_rx
             && matches!(
@@ -9040,6 +9339,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let busy = self.busy.is_some();
+
+        // 启动入场：侧栏、版本卡片、右下按钮三块一起弹出。
+        // 进度在这一帧只算一次 —— 三块画在不同的 Panel 里，各自去读时间戳
+        // 的话，第一块算完就把它清掉了，后面两块会当场跳到终点。
+        self.intro_now = theme::intro_progress(&mut self.intro_at, self.settings.animate_ui, ui.ctx());
 
         // 背景图铺在最底下，之后各块半透明底色才压得住字。
         // 图没装好时这里什么都不画，界面跟没这功能时一样。
@@ -9135,16 +9439,38 @@ impl eframe::App for App {
             // 目录列表 / 版本列表 / 下载版本 任意一页，这一栏整体换成那三项，
             // 顶部一个「‹ 版本管理」回到一级。两层之间是一道分界线匀速往左
             // 推过去：退场那层被推出去、进场那层从右边顶进来。
+            // 启动入场：整栏从左沿外面滑进来。
+            //
+            // 底板**不能用 Panel 的 `fill`** —— 那一层是面板自己画的，
+            // 不在我们的 `with_visual_transform` 范围里，会留在原地不动，
+            // 变成「白底先出现、内容再滑进来」。所以 fill 给透明，
+            // 底板在闭包里自己画一遍，跟内容一起被挪。
+            let intro = self.intro_now;
+            // 淡入算一次给侧栏和正文共用：从账户页退回来时整块主界面
+            // 一起浮上来，只让正文淡、侧栏「啪」地出现，看着像两截拼的。
+            let fade = self.page_fade(ui.ctx());
             egui::Panel::left("nav")
                 .exact_size(NAV_WIDTH)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::panel())
+                        .fill(egui::Color32::TRANSPARENT)
                         .inner_margin(egui::Margin::symmetric(NAV_MARGIN, 10)),
                 )
                 .show(ui, |ui| {
+                    if let Some(progress) = fade
+                        && self.fade_whole
+                    {
+                        ui.set_opacity(fade_alpha_at(progress));
+                    }
+                    theme::intro_slide(ui, intro, egui::vec2(-NAV_WIDTH, 0.0), |ui| {
+                    // 底板必须**每帧**画，不能只在动画期间画 —— 动画一结束就不画，
+                    // 侧栏会当场变成透明的（Frame 的 fill 已经交给这里了）。
+                    // 画在这一层里，入场时它才跟内容一起被挪，不会「白底先出现、字再滑进来」。
+                    let panel_rect =
+                        ui.max_rect().expand2(egui::vec2(NAV_MARGIN as f32, 10.0));
+                    ui.painter().rect_filled(panel_rect, 0.0, theme::panel());
                     // 一级那六项。
                     let in_versions = self.page.in_versions_group();
                     let in_resources = self.page.in_resources_group();
@@ -9296,6 +9622,8 @@ impl eframe::App for App {
                     // 只占一次位，而且占的是没挪过的那块：两层滑出去的半截
                     // 不该算进面板宽度，否则窄窗口里正文会被挤到右边去。
                     ui.advance_cursor_after_rect(home);
+                    // 闭合 `intro_slide` 那层作用域。
+                    });
                 });
 
             egui::CentralPanel::default()
@@ -9308,17 +9636,12 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(22, 18)),
                 )
                 .show(ui, |ui| {
-                    // 过渡只作用在正文这一层：底纹、导航栏和标题栏都留在原地，
-                    // 翻页时它们不动，视线才不会跟着一起晃。
-                    match self.page_fade(ui.ctx()) {
-                        Some(progress) => {
-                            // 只做淡入：位移交给页头的横移，两处都动就成了
-                            // 上下左右一起晃，反而看不清是换了页还是页面在抖。
-                            ui.set_opacity(fade_alpha_at(progress));
-                            self.page_body(ui, busy);
-                        }
-                        None => self.page_body(ui, busy),
+                    // 只做淡入：位移交给页头的横移，两处都动就成了
+                    // 上下左右一起晃，反而看不清是换了页还是页面在抖。
+                    if let Some(progress) = fade {
+                        ui.set_opacity(fade_alpha_at(progress));
                     }
+                    self.page_body(ui, busy);
                 });
         }
 
@@ -9343,12 +9666,26 @@ mod tests {
         account_kind, account_kind_title, fade_alpha_at, game_crash_dir, game_log_dir, game_run_dir,
         java_verdict,
         launch_config_for, log_text, now_local, is_fullscreen, offline_name_usable, stale_offline_name,
-        offline_name_warning, page_after_manage_close, stop_game, wait_for_game_window, window_size,
-        JavaVerdict, Page,
+        offline_name_warning, page_after_manage_close, stop_game, version_card_size,
+        wait_for_game_window, window_size, JavaVerdict, Page,
     };
     use crate::theme;
     use aicraft_core::auth::store::StoredAccount;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_version_card_never_grows_taller_for_a_longer_name() {
+        // 换版本时卡片高度必须纹丝不动 —— 只有宽度跟着名字走。
+        // 早先它是「宽 = 高」的正方形，名字一长整块就跟着长高，
+        // 版面上一个静止的方块忽大忽小，很扎眼。
+        let short = version_card_size(0.0);
+        let long = version_card_size(400.0);
+        assert_eq!(short.y, long.y, "名字变长不该让卡片变高");
+        assert_eq!(short.y, super::VERSION_CARD_HEIGHT);
+        assert!(long.x > short.x, "名字变长该让卡片变宽");
+        // 名字再短也不能窄过最小宽度，否则「当前版本 + 齿轮」装不下。
+        assert_eq!(short.x, super::VERSION_CARD_MIN_WIDTH);
+    }
 
     #[test]
     fn leaving_the_manage_page_from_the_home_gear_goes_back_home() {

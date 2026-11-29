@@ -166,6 +166,12 @@ pub struct LaunchConfig {
     pub max_memory_mb: Option<u32>,
     /// 最小内存（MB）。
     pub min_memory_mb: Option<u32>,
+    /// 实际要用的那份 Java 的主版本；`None` 表示不补调优参数。
+    ///
+    /// 调优参数要按 Java 版本挑（压缩对象头从 24 起才有），所以光知道
+    /// 「这个版本要求 Java 21」不够 —— 玩家可以钉一个 Java 25 上去，
+    /// 参数得跟着**实际**那份走。设为 `None` 就回到「只有 `-Xmx`」的老样子。
+    pub java_major: Option<u32>,
     /// 额外 JVM 参数，追加在清单参数之后。
     pub extra_jvm_args: Vec<String>,
     /// 启动器自己注入的 JVM 参数，排在清单参数之后、玩家参数之前。
@@ -203,6 +209,7 @@ impl LaunchConfig {
             game_dir,
             max_memory_mb: Some(4096),
             min_memory_mb: None,
+            java_major: None,
             extra_jvm_args: Vec::new(),
             injected_jvm_args: Vec::new(),
             extra_game_args: Vec::new(),
@@ -390,6 +397,19 @@ pub fn build_plan(
     }
     if let Some(mb) = config.min_memory_mb {
         jvm_args.push(format!("-Xms{}M", mb));
+    } else if config.java_major.is_some() {
+        // 玩家没填最小内存：默认把初始堆顶上去。不给 -Xms 时堆从很小的
+        // 初始值一路往上长，每长一次都是一次扩容回收 —— 进图那几分钟的
+        // 顿挫多半就出在这儿。填过的照填的来，这里不覆盖。
+        let max_mb = config.max_memory_mb.unwrap_or(4096);
+        jvm_args.push(format!("-Xms{}M", crate::jvmtune::initial_heap_mb(max_mb)));
+    }
+
+    // 调优参数紧跟在堆大小后面、清单参数前面。这个位置是有讲究的：
+    // JVM 里后写的同名参数覆盖先写的，所以清单（以及玩家设置里的那串）
+    // 永远能盖住我们，而我们的又能盖住 JVM 自己的默认值。
+    if let Some(major) = config.java_major {
+        jvm_args.extend(crate::jvmtune::tuning_args(major, config.max_memory_mb.unwrap_or(4096)));
     }
 
     for entry in &version.jvm_args {
@@ -754,6 +774,60 @@ mod tests {
         // 游戏参数里用户名被替换
         let u = plan.game_args.iter().position(|a| a == "--username").unwrap();
         assert_eq!(plan.game_args[u + 1], "Steve");
+    }
+
+    /// 调优参数要排在 `-Xmx` 之后、清单参数之前。
+    ///
+    /// 位置错了不会报错，但玩家在设置里填的同名参数就盖不住我们 ——
+    /// 那才是最难查的那种「我明明写了却没生效」。
+    #[test]
+    fn tuning_arguments_sit_between_the_heap_and_the_manifest() {
+        let version = simple_version();
+        let mut cfg = LaunchConfig::new("C:\\mc");
+        cfg.max_memory_mb = Some(4096);
+        cfg.java_major = Some(25);
+        let plan = build_plan(&version, &Account::offline("A"), &cfg);
+
+        let xmx = plan.jvm_args.iter().position(|a| a == "-Xmx4096M").unwrap();
+        let g1 = plan
+            .jvm_args
+            .iter()
+            .position(|a| a == "-XX:+UseG1GC")
+            .expect("该带上 G1");
+        let manifest = plan
+            .jvm_args
+            .iter()
+            .position(|a| a == "-cp")
+            .expect("清单里的 -cp 得在");
+        assert!(xmx < g1, "调优参数要排在 -Xmx 后面");
+        assert!(g1 < manifest, "调优参数要排在清单参数前面");
+        // 没填最小内存时，默认补一个顶到上限的 -Xms
+        assert!(plan.jvm_args.iter().any(|a| a == "-Xms4096M"));
+    }
+
+    /// 关掉调优就回到老样子：只有 `-Xmx`，不塞 `-Xms` 也不塞 GC 参数。
+    #[test]
+    fn without_tuning_the_command_line_stays_plain() {
+        let version = simple_version();
+        let mut cfg = LaunchConfig::new("C:\\mc");
+        cfg.max_memory_mb = Some(2048);
+        let plan = build_plan(&version, &Account::offline("A"), &cfg);
+        assert!(plan.jvm_args.iter().any(|a| a == "-Xmx2048M"));
+        assert!(!plan.jvm_args.iter().any(|a| a.starts_with("-Xms")));
+        assert!(!plan.jvm_args.iter().any(|a| a == "-XX:+UseG1GC"));
+    }
+
+    /// 玩家自己填的最小内存优先于我们补的那个。
+    #[test]
+    fn a_hand_written_minimum_beats_our_default() {
+        let version = simple_version();
+        let mut cfg = LaunchConfig::new("C:\\mc");
+        cfg.max_memory_mb = Some(4096);
+        cfg.min_memory_mb = Some(1024);
+        cfg.java_major = Some(21);
+        let plan = build_plan(&version, &Account::offline("A"), &cfg);
+        assert!(plan.jvm_args.iter().any(|a| a == "-Xms1024M"));
+        assert!(!plan.jvm_args.iter().any(|a| a == "-Xms4096M"));
     }
 
     /// 指定窗口尺寸时，要给游戏传 `--width/--height`。

@@ -17,6 +17,7 @@ use std::sync::mpsc::{self, Receiver};
 use egui::{Sense, Vec2};
 
 use aicraft_core::auth::store::StoredAccount;
+use aicraft_core::skinlib::Library;
 use aicraft_core::skinservice::{self, Variant, Wardrobe};
 
 use crate::theme;
@@ -40,6 +41,14 @@ pub enum Action {
     Retry,
     /// 换披风；空串表示摘掉
     Cape(String),
+    /// 把身上这张皮肤连同当前模型存进本地皮肤库
+    SaveTemplate,
+    /// 换上皮肤库里的某一条（读图 → 上传）
+    ApplyTemplate(String),
+    /// 从皮肤库里删掉某一条
+    RemoveTemplate(String),
+    /// 给编辑中的那条换一张贴图（挑完由外面接着调 set_edit_png）
+    PickEditImage,
 }
 
 /// 这个账号为什么不能在这里改材质；能改就是 None。
@@ -61,6 +70,11 @@ struct Snapshot {
     wardrobe: Wardrobe,
     /// (宽, 高, RGBA)。取不到就留空，卡片上画个占位。
     skin: Option<(usize, usize, Vec<u8>)>,
+    /// 同一张图的原始 PNG 字节。
+    ///
+    /// 存进皮肤库、再上传回去，都要的是这一份原件 —— 拿解码后的像素重新编码
+    /// 一遍，等于替玩家的图重做一次压缩，没必要。
+    raw: Option<Vec<u8>>,
     /// 每一件披风的缩略图，连同它的名字与是否穿着。
     ///
     /// 一起在后台拉完：一张披风图只有几 KB，八件也就是几次往返。
@@ -111,11 +125,20 @@ pub struct Room {
     /// 上传皮肤时选的模型
     pub variant: Variant,
     skin: Option<(usize, usize, Vec<u8>)>,
+    /// 身上这张皮肤的原始 PNG；存进皮肤库要用它。
+    raw: Option<Vec<u8>>,
     /// 由 skin 生成的纹理；换皮肤后置空让它重建
     tex: Option<egui::TextureHandle>,
     capes: Vec<CapeArt>,
     /// 披风 id → 缩略图纹理。换过披风就整张清掉重烤。
     cape_tex: HashMap<String, egui::TextureHandle>,
+}
+
+impl Room {
+    /// 身上这张皮肤的贴图拿到了没有（存库要用它）。
+    pub fn has_skin(&self) -> bool {
+        self.raw.is_some()
+    }
 }
 
 impl Default for Room {
@@ -128,6 +151,7 @@ impl Default for Room {
             expanded: false,
             variant: Variant::Classic,
             skin: None,
+            raw: None,
             tex: None,
             capes: Vec::new(),
             cape_tex: HashMap::new(),
@@ -140,6 +164,7 @@ impl Room {
         self.loading = false;
         self.error = None;
         self.skin = snapshot.skin;
+        self.raw = snapshot.raw;
         // 单选框跟着身上这张皮肤走：换完手一抖点了别的模型，
         // 再上传出去就不是原来那个人了。读回来先对齐一次。
         if let Some(worn) = snapshot.wardrobe.active_skin().and_then(|skin| skin.variant) {
@@ -155,6 +180,7 @@ impl Room {
     fn fail(&mut self, message: String) {
         self.loading = false;
         self.error = Some(message);
+        self.raw = None;
         self.tex = None;
         self.cape_tex.clear();
     }
@@ -166,11 +192,60 @@ pub struct State {
     /// 现在展开着哪个账号
     pub active: Option<String>,
     rx: Option<Receiver<(String, Reply)>>,
+    /// 本地皮肤库：一个账号一个。第一次用到时才去读盘，没打开过账户页就不碰磁盘。
+    libraries: HashMap<String, Library>,
+    /// 皮肤库缩略图：账号 → （模板 id → 纹理）。存/删之后把那个账号的整张清掉重烤。
+    lib_tex: HashMap<String, HashMap<String, egui::TextureHandle>>,
+    /// 正在编辑的那一条模板。
+    editing: Option<Editor>,
+
+}
+
+/// 正在编辑的模板：名字、模型、要不要换一张贴图，都先放在这儿。
+///
+/// 改完之前一个字节都不落盘：玩家点「取消」，库里还是原来那条。
+pub struct Editor {
+    /// 哪张卡片的库（一人一库）。
+    pub uuid: String,
+    /// 库里那一条的 id。换过贴图或模型之后它会变。
+    pub id: String,
+    /// 改到一半的名字。
+    name: String,
+    /// 改到一半的模型。
+    variant: Variant,
+    /// 新挑的贴图。空着表示沿用库里那张。
+    png: Option<Vec<u8>>,
+    /// 新贴图裁出来的那张脸，给编辑行看个对照。
+    tex: Option<egui::TextureHandle>,
+    /// 名字输入框刚打开、光标还没放进去。
+    focus: bool,
 }
 
 impl State {
     pub fn new() -> State {
         State::default()
+    }
+
+
+    /// 某个账号的本地皮肤库（第一次调用时读盘）。
+    ///
+    /// 一人一库：皮肤跟着账号走，两个账号共用一个库会让人分不清「这条是给谁的」。
+    /// 第一次打开时顺便看看有没有老版本留下的「共用库」，有就整份收下。
+    pub fn library(&mut self, uuid: &str) -> &mut Library {
+        let root = aicraft_core::settings::data_dir();
+        self.libraries.entry(uuid.to_string()).or_insert_with(|| {
+            let mut library = Library::open(aicraft_core::skinlib::dir_for(&root, uuid));
+            // 旧版把所有账号的模板堆在 data_dir/skinlib 下，没记是谁存的。
+            // 第一个打开账户页的账号把它收下，之后就是各管各的。
+            library.adopt_legacy(&root.join("skinlib"));
+            library
+        })
+    }
+
+    /// 只看不读盘的那一版：这个账号还没打开过库就返回 None，
+    /// 别为了画一行字去建目录。
+    pub fn library_ref(&self, uuid: &str) -> Option<&Library> {
+        self.libraries.get(uuid)
     }
 
     /// 取（必要时新建）某个账号的衣柜。
@@ -312,6 +387,179 @@ impl State {
         });
     }
 
+    /// 把身上这张皮肤存进本地皮肤库。
+    ///
+    /// 存的是「贴图 + 现在选的模型」：同一张图配经典手臂和细手臂，在原版眼里
+    /// 是两张不同的皮肤，所以模型跟着一起存。名字先沿用「皮肤 N」，玩家想改
+    /// 再双击改。
+    pub fn save_template(&mut self, account: &StoredAccount) -> Result<String, String> {
+        let Some(room) = self.rooms.get(&account.uuid) else {
+            return Err("还没读到这个账号的皮肤".to_string());
+        };
+        let Some(bytes) = room.raw.clone() else {
+            return Err("身上这张皮肤的贴图还没下载下来，等一下再存".to_string());
+        };
+        let variant = room.variant;
+        let id = self.library(&account.uuid).save(&bytes, variant, None)?;
+        // 新存进来的那条还没有缩略图，清掉让下一帧重烤。
+        self.lib_tex.remove(&account.uuid);
+        Ok(id)
+    }
+
+    /// 换上皮肤库里的某一条：读图 → 按它自己的模型上传。
+    ///
+    /// 模型取模板自己记的那一个，不取卡片上当前选的 —— 玩家存的时候挑了
+    /// 细手臂，就是想让它一直细下去。
+    pub fn apply_template(&mut self, account: &StoredAccount, id: &str) {
+        if !skinservice::supports(account.api_root.as_deref()) {
+            return;
+        }
+        let Some(template) = self.library(&account.uuid).get(id).cloned() else {
+            self.room(&account.uuid).note = Some(("这条模板已经不在库里了".to_string(), true));
+            return;
+        };
+        let Some(bytes) = self.library(&account.uuid).read_png(id) else {
+            self.room(&account.uuid).note = Some(("这条模板的贴图文件读不到了".to_string(), true));
+            return;
+        };
+        let token = account.access_token.clone();
+        let uuid = account.uuid.clone();
+        // 单选框跟着走：换完之后卡片上显示的模型要和身上的一致。
+        self.room(&uuid).variant = template.variant;
+        self.room(&uuid).note = None;
+        self.spawn(&uuid, true, move || {
+            let wardrobe = skinservice::upload_skin(
+                &aicraft_core::auth::CurlHttp,
+                &token,
+                &bytes,
+                template.variant,
+            )?;
+            Ok(snapshot(wardrobe))
+        });
+    }
+
+    /// 从某个账号的皮肤库里删掉一条。
+    pub fn remove_template(&mut self, uuid: &str, id: &str) -> Result<(), String> {
+        self.library(uuid).remove(id)?;
+        if let Some(tex) = self.lib_tex.get_mut(uuid) {
+            tex.remove(id);
+        }
+        if let Some(editor) = self.editing.as_ref()
+            && editor.uuid == uuid
+            && editor.id == id
+        {
+            self.editing = None;
+        }
+        Ok(())
+    }
+
+    /// 正在编辑的是哪一条：账号、模板 id。
+    pub fn editing(&self) -> Option<(&str, &str)> {
+        self.editing
+            .as_ref()
+            .map(|editor| (editor.uuid.as_str(), editor.id.as_str()))
+    }
+
+    /// 打开某一条的编辑行：名字、模型都先按库里现有的填好。
+    pub fn begin_edit(&mut self, uuid: &str, id: &str) {
+        let Some(template) = self.library_ref(uuid).and_then(|lib| lib.get(id)) else {
+            return;
+        };
+        self.editing = Some(Editor {
+            uuid: uuid.to_string(),
+            id: id.to_string(),
+            name: template.name.clone(),
+            variant: template.variant,
+            png: None,
+            tex: None,
+            focus: true,
+        });
+    }
+
+    /// 编辑行绑定的那一份草稿。
+    pub fn editor(&mut self) -> Option<&mut Editor> {
+        self.editing.as_mut()
+    }
+
+    /// 名字输入框是不是刚打开、该把光标放进去了。
+    pub fn take_edit_focus(&mut self) -> bool {
+        self.editing
+            .as_mut()
+            .map(|editor| std::mem::take(&mut editor.focus))
+            .unwrap_or(false)
+    }
+
+    /// 给编辑中的那一条换一张贴图。
+    ///
+    /// 尺寸先过一遍官方那套检查：库里每一条将来都要能原样传上去，与其等到
+    /// 点「换上」才被服务端拒掉，不如现在就说。
+    pub fn set_edit_png(&mut self, ctx: &egui::Context, png: Vec<u8>) -> Result<(), String> {
+        aicraft_core::skinservice::check_skin_png(&png)?;
+        let Some(editor) = self.editing.as_mut() else {
+            return Ok(());
+        };
+        let name = format!("aicraft-edit-{}-{}", editor.uuid, editor.id);
+        editor.tex = skin_face_texture(ctx, &png, &name);
+        editor.png = Some(png);
+        Ok(())
+    }
+
+    /// 不改了，库里那条原样留着。
+    pub fn cancel_edit(&mut self) {
+        self.editing = None;
+    }
+
+    /// 改完了：贴图、模型、名字一起写回去。返回库里那一条的 id。
+    ///
+    /// 只改了名字时不碰贴图（读盘、重写都省了）；换了贴图或模型，id 会跟着
+    /// 变，所以要把缩略图缓存清掉，让下一帧按新 id 重烤。
+    pub fn commit_edit(&mut self) -> Result<String, String> {
+        let Some(editor) = self.editing.take() else {
+            return Ok(String::new());
+        };
+        let name = aicraft_core::skinlib::clean_name(&editor.name);
+        let name = if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        };
+        match editor.png {
+            Some(png) => {
+                let id = self
+                    .library(&editor.uuid)
+                    .replace(&editor.id, &png, editor.variant, name.as_deref())?;
+                self.lib_tex.remove(&editor.uuid);
+                Ok(id)
+            }
+            None => {
+                // 只改了名字和模型。模型变了 id 也要变，得走 replace 拿新 id。
+                let old = self
+                    .library_ref(&editor.uuid)
+                    .and_then(|lib| lib.get(&editor.id))
+                    .cloned()
+                    .ok_or_else(|| "这条模板已经不在库里了".to_string())?;
+                if old.variant == editor.variant {
+                    if let Some(name) = name {
+                        self.library(&editor.uuid).rename(&editor.id, &name)?;
+                    }
+                    return Ok(editor.id);
+                }
+                let png = self
+                    .library_ref(&editor.uuid)
+                    .and_then(|lib| lib.read_png(&editor.id))
+                    .ok_or_else(|| "这条模板的贴图文件读不到了".to_string())?;
+                let id = self.library(&editor.uuid).replace(
+                    &editor.id,
+                    &png,
+                    editor.variant,
+                    name.as_deref(),
+                )?;
+                self.lib_tex.remove(&editor.uuid);
+                Ok(id)
+            }
+        }
+    }
+
     /// 收结果。返回的 UUID 表示这个账号换了皮肤，外面要清掉旧头像。
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<String> {
         let rx = self.rx.take()?;
@@ -392,6 +640,53 @@ impl State {
         room.tex.as_ref().map(|tex| tex.id())
     }
 
+    /// 某个账号皮肤库里每一条的缩略图，按模板 id 交出去。
+    ///
+    /// 只在卡片展开时叫：库里有十几条也就十几张小纹理，一次全烤比
+    /// 「滚到哪张烤哪张」简单，而且滚动时不会一格一格地闪。
+    pub fn lib_textures(
+        &mut self,
+        ctx: &egui::Context,
+        uuid: &str,
+    ) -> HashMap<String, egui::TextureId> {
+        // 先把「有哪些条、贴图长什么样」一次问清楚，再动纹理缓存：
+        // 两处都挂在 self 上，一边借一边改过不了编译器。
+        let library = self.library(uuid);
+        let ids: Vec<String> = library.items().iter().map(|i| i.id.clone()).collect();
+        let pngs: Vec<(String, Option<Vec<u8>>)> = ids
+            .iter()
+            .map(|id| (id.clone(), library.read_png(id)))
+            .collect();
+        let cache = self.lib_tex.entry(uuid.to_string()).or_default();
+        if cache.len() != pngs.len() {
+            let mut fresh = HashMap::new();
+            for (id, bytes) in pngs {
+                if let Some(tex) = cache.remove(&id) {
+                    fresh.insert(id, tex);
+                    continue;
+                }
+                let Some(bytes) = bytes else {
+                    continue;
+                };
+                // 格子里放的是裁出来的那张脸，不是整张展开图 ——
+                // 64×64 的贴图缩到 44 像素，五官全糊成一团色块。
+                let Some(texture) = skin_face_texture(
+                    ctx,
+                    &bytes,
+                    &format!("aicraft-skinlib-{uuid}-{id}"),
+                ) else {
+                    continue;
+                };
+                fresh.insert(id, texture);
+            }
+            *cache = fresh;
+        }
+        cache
+            .iter()
+            .map(|(id, tex)| (id.clone(), tex.id()))
+            .collect()
+    }
+
     /// 把每件披风的缩略图都烤成纹理，按 id 交出去。
     ///
     /// 一次全烤：一张披风图几 KB，八件也只是八张小纹理。缺图的那几件直接
@@ -427,15 +722,15 @@ impl State {
 
 /// 档案 + 皮肤原图，一次凑齐。
 fn snapshot(wardrobe: Wardrobe) -> Snapshot {
-    let skin = wardrobe
+    let bytes = wardrobe
         .active_skin()
-        .and_then(|skin| skinservice::fetch_skin_png(&skin.url).ok())
-        .and_then(|bytes| {
-            aicraft_core::png::decode(&bytes)
-                .ok()
-                .filter(|image| image.width == 64 && image.height >= 32)
-                .map(|image| (image.width, image.height, image.rgba))
-        });
+        .and_then(|skin| skinservice::fetch_skin_png(&skin.url).ok());
+    let skin = bytes.as_ref().and_then(|bytes| {
+        aicraft_core::png::decode(bytes)
+            .ok()
+            .filter(|image| image.width == 64 && image.height >= 32)
+            .map(|image| (image.width, image.height, image.rgba))
+    });
     let capes = wardrobe
         .capes
         .iter()
@@ -454,6 +749,7 @@ fn snapshot(wardrobe: Wardrobe) -> Snapshot {
     Snapshot {
         wardrobe,
         skin,
+        raw: bytes,
         capes,
     }
 }
@@ -647,6 +943,19 @@ pub fn card(
     } else {
         HashMap::new()
     };
+    // 本地皮肤库：缩略图与条目。展开着才读，收起时一个文件都不碰。
+    let (lib_tex, lib_items, lib_error) = if expanded {
+        let tex = state.lib_textures(ctx, row.uuid);
+        let lib = state.library(row.uuid);
+        let items: Vec<(String, String, Variant)> = lib
+            .items()
+            .iter()
+            .map(|item| (item.id.clone(), item.name.clone(), item.variant))
+            .collect();
+        (tex, items, lib.error.clone())
+    } else {
+        (HashMap::new(), Vec::new(), None)
+    };
 
     let mut variant = Variant::Classic;
     let mut loading = false;
@@ -654,12 +963,14 @@ pub fn card(
     let mut error: Option<String> = None;
     let mut capes: Vec<(String, String, bool, f32)> = Vec::new();
     let mut has_wardrobe = false;
+    let mut has_skin = false;
     if let Some(room) = state.room_ref(row.uuid) {
         variant = room.variant;
         loading = room.loading;
         note = room.note.clone();
         error = room.error.clone();
         has_wardrobe = room.wardrobe.is_some();
+        has_skin = room.has_skin();
         for art in room.capes.iter() {
             capes.push((art.id.clone(), art.label.clone(), art.active, art.aspect()));
         }
@@ -834,12 +1145,17 @@ pub fn card(
                     ui.set_min_width((width - 170.0).max(200.0));
                     ui.add_space(7.0);
                     ui.horizontal(|ui| {
+                        // 间距自己排：默认的 9px 会让「模型」和第一个圆点、
+                        // 上一个选项的字和下一个圆点糊成一串。圆点跟它自己的
+                        // 文字是连在一起的，所以两段之间要留得比段内更宽。
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         ui.label(
                             egui::RichText::new("模型")
                                 .size(11.0)
                                 .color(theme::TEXT_FAINT),
                         );
                         for option in [Variant::Classic, Variant::Slim] {
+                            ui.add_space(MODEL_ROW_GAP);
                             if theme::radio(ui, picked_variant == option, option.label()).clicked() {
                                 picked_variant = option;
                             }
@@ -847,11 +1163,36 @@ pub fn card(
                     });
                     if row.editable {
                         ui.add_space(7.0);
+                        // 三颗按钮等宽铺满这一行。各按文字撑宽的话，
+                        // 「恢复默认皮肤」比「上传皮肤…」宽出一截，三颗挤在
+                        // 左边、右边空一块，看着是歪的。
+                        //
+                        // 宽度照着上面那句 set_min_width 算，不用
+                        // ui.available_width()：这一层 Ui 的 max_rect 比卡片
+                        // 本身宽，拿它算会把按钮撑出卡片右沿。
+                        let column_w = (width - 170.0).max(200.0);
+                        let button_w =
+                            ((column_w - SMALL_BUTTON_GAP * 2.0) / 3.0).max(0.0);
                         ui.horizontal(|ui| {
-                            if small_button(ui, "上传皮肤…", !busy && !loading).clicked() {
+                            ui.spacing_mut().item_spacing.x = SMALL_BUTTON_GAP;
+                            if small_button_w(ui, "上传皮肤…", !busy && !loading, button_w)
+                                .clicked()
+                            {
                                 action = Some(Action::Pick);
                             }
-                            if small_button(ui, "恢复默认皮肤", !busy && !loading).clicked() {
+                            if small_button_w(
+                                ui,
+                                "存进皮肤库",
+                                !busy && !loading && has_skin,
+                                button_w,
+                            )
+                            .clicked()
+                            {
+                                action = Some(Action::SaveTemplate);
+                            }
+                            if small_button_w(ui, "恢复默认皮肤", !busy && !loading, button_w)
+                                .clicked()
+                            {
                                 action = Some(Action::ResetSkin);
                             }
                         });
@@ -863,6 +1204,22 @@ pub fn card(
             if !row.editable {
                 return;
             }
+
+            // 皮肤库紧跟在皮肤按钮下面：它管的就是上面那块皮肤，
+            // 放到披风后面会被一串披风顶到看不见的地方。
+            ui.add_space(12.0);
+            library_section(
+                ui,
+                state,
+                row.uuid,
+                Shelf {
+                    items: &lib_items,
+                    tex: &lib_tex,
+                    error: lib_error.as_deref(),
+                    enabled: !busy && !loading,
+                },
+                &mut action,
+            );
     
             ui.add_space(12.0);
             let wearing_none = !capes.iter().any(|(_, _, active, _)| *active);
@@ -963,6 +1320,25 @@ fn is_skin_station(row: &Row<'_>) -> bool {
     !row.offline && !row.editable
 }
 
+/// 把一张皮肤贴图裁出那张脸，烤成一张纹理。
+///
+/// 格子里放的是脸，不是整张展开图 —— 64×64 缩到 44 像素，五官会糊成
+/// 一团色块。边长不固定：没有外层的脸是 32，带 3D 层的是 40（四周还留了
+/// 一圈），所以得从字节数反推。
+fn skin_face_texture(
+    ctx: &egui::Context,
+    png: &[u8],
+    name: &str,
+) -> Option<egui::TextureHandle> {
+    let head = aicraft_core::skin::head_from_skin_png(png).ok()?;
+    let side = ((head.len() / 4) as f64).sqrt() as usize;
+    if side < 8 || side * side * 4 != head.len() {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([side, side], &head);
+    Some(ctx.load_texture(name, image, egui::TextureOptions::NEAREST))
+}
+
 /// 正文该先让位给转圈吗。
 ///
 /// 只有「真要去拉档案」的账号才等：离线名字的皮肤是本地按 UUID 挑的，
@@ -971,7 +1347,273 @@ fn waits_for_wardrobe(row: &Row<'_>, loading: bool) -> bool {
     loading && row.editable
 }
 
-/// 卡片最底下那一行：左边「刷新令牌」，右边「从本机移除」。
+/// 皮肤库那一块：标题 + 一排排模板格子。
+///
+/// 库里存的是「贴图 + 手臂粗细」，所以同一张脸配经典手臂和细手臂是两条，
+/// 格子上得能看出区别 —— 名字下面缀一个「经典 / 细」的小字。
+/// 画一块库要用的东西，凑一起免得参数排成长队。
+struct Shelf<'a> {
+    /// 这个账号的模板：id、名字、模型。
+    items: &'a [(String, String, Variant)],
+    /// 模板 id → 缩略图纹理。
+    tex: &'a HashMap<String, egui::TextureId>,
+    /// 读索引时的抱怨，摆在标题下面。
+    error: Option<&'a str>,
+    /// 有请求在飞的时候整块置灰。
+    enabled: bool,
+}
+
+fn library_section(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    uuid: &str,
+    shelf: Shelf<'_>,
+    action: &mut Option<Action>,
+) {
+    let Shelf {
+        items,
+        tex,
+        error,
+        enabled,
+    } = shelf;
+    ui.label(egui::RichText::new("皮肤库").size(11.0).color(theme::TEXT_FAINT));
+    ui.add_space(4.0);
+
+    if let Some(text) = error {
+        ui.label(egui::RichText::new(text).size(11.0).color(theme::DANGER));
+        ui.add_space(4.0);
+    }
+
+    if items.is_empty() {
+        ui.label(
+            egui::RichText::new("还没有存过皮肤。穿上喜欢的皮肤，点「存进皮肤库」就能把它连模型一起收在这里。")
+                .size(11.0)
+                .color(theme::TEXT_FAINT),
+        );
+        return;
+    }
+
+    // 只认这张卡所属账号的那一条：别的账号在改别的库，不该在这儿冒出一行输入框。
+    let editing = state
+        .editing()
+        .filter(|(owner, _)| *owner == uuid)
+        .map(|(_, id)| id.to_string());
+    let (cols, gap) = cape_columns(ui.available_width());
+    for line in items.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (id, name, variant) in line {
+                let art = tex.get(id).copied();
+                let response = template_chip(ui, name, *variant, art, enabled);
+                if response.clicked() {
+                    *action = Some(Action::ApplyTemplate(id.clone()));
+                }
+                if response.double_clicked() {
+                    state.begin_edit(uuid, id);
+                }
+                egui::Popup::context_menu(&response)
+                    .frame(theme::popup_frame())
+                    .width(POPUP_W)
+                    .show(|ui| {
+                        ui.set_min_width(POPUP_W - 12.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if theme::popup_row(ui, "编辑", theme::TEXT) {
+                            state.begin_edit(uuid, id);
+                            ui.close();
+                        }
+                        if theme::popup_row(ui, "删除", theme::DANGER) {
+                            *action = Some(Action::RemoveTemplate(id.clone()));
+                            ui.close();
+                        }
+                    });
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    // 编辑行摆成两排：格子里塞输入框会把整排高度撑得参差，而且格宽只有 96，
+    // 名字长一点就看不见自己在打什么。上面名字与模型，下面三颗按钮。
+    if let Some(id) = editing {
+        let focus = state.take_edit_focus();
+        let existing = tex.get(&id).copied();
+        let mut commit = false;
+        let mut cancel = false;
+        let mut pick = false;
+        if let Some(editor) = state.editor() {
+            ui.horizontal(|ui| {
+                // 左边那张脸：换过图就显示新的，没换就还是库里那张。
+                let art = editor.tex.as_ref().map(|tex| tex.id()).or(existing);
+                face_frame(ui, art);
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("名字").size(11.0).color(theme::TEXT_FAINT));
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut editor.name)
+                                .desired_width(EDIT_NAME_W)
+                                .char_limit(aicraft_core::skinlib::NAME_MAX)
+                                .font(egui::FontId::new(11.5, egui::FontFamily::Proportional)),
+                        );
+                        if focus {
+                            edit.request_focus();
+                        }
+                        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            commit = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("模型").size(11.0).color(theme::TEXT_FAINT));
+                        // 和卡片上那行一样：圆点自带 9px，横排默认间距也是 9px，
+                        // 不隔开就读成一整串。
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for variant in [Variant::Classic, Variant::Slim] {
+                            ui.add_space(MODEL_ROW_GAP);
+                            if theme::radio(ui, editor.variant == variant, variant.label()).clicked() {
+                                editor.variant = variant;
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if small_button(ui, "换一张图…", enabled).clicked() {
+                    pick = true;
+                }
+                if small_button(ui, "保存", enabled).clicked() {
+                    commit = true;
+                }
+                if small_button(ui, "取消", true).clicked() {
+                    cancel = true;
+                }
+            });
+        }
+        if pick {
+            *action = Some(Action::PickEditImage);
+        } else if commit {
+            if let Err(e) = state.commit_edit() {
+                state.room(uuid).note = Some((e, true));
+            }
+        } else if cancel {
+            state.cancel_edit();
+        }
+    }
+}
+
+/// 编辑行左边那张脸：44 像素的方框，和格子里那圈一样大。
+fn face_frame(ui: &mut egui::Ui, art: Option<egui::TextureId>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(6), theme::BG_BOTTOM);
+    if let Some(art) = art {
+        painter.image(
+            art,
+            rect.shrink(2.0),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(6),
+        egui::Stroke::new(1.0, egui::Color32::from_black_alpha(30)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// 皮肤库里的一格：上面那张皮肤，下面名字与模型。
+fn template_chip(
+    ui: &mut egui::Ui,
+    name: &str,
+    variant: Variant,
+    art: Option<egui::TextureId>,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(chip_size(), Sense::click());
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    let hovered = response.hovered() && enabled;
+    let painter = ui.painter();
+    let corner = egui::CornerRadius::same(8);
+    painter.rect(
+        rect,
+        corner,
+        if hovered {
+            theme::accent_fill().gamma_multiply(0.10)
+        } else {
+            egui::Color32::TRANSPARENT
+        },
+        egui::Stroke::new(
+            1.0,
+            if hovered {
+                theme::accent_fill().gamma_multiply(0.45)
+            } else {
+                theme::BORDER
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    // 皮肤贴图本身是正方形，整张缩进格子里就是一眼能认出的那个角色。
+    let side = 44.0;
+    let frame = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + INNER + THUMB_H / 2.0),
+        Vec2::splat(side),
+    );
+    painter.rect_filled(frame, egui::CornerRadius::same(6), theme::BG_BOTTOM);
+    if let Some(art) = art {
+        painter.image(
+            art,
+            frame.shrink(2.0),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    painter.rect_stroke(
+        frame,
+        egui::CornerRadius::same(6),
+        egui::Stroke::new(1.0, egui::Color32::from_black_alpha(30)),
+        egui::StrokeKind::Inside,
+    );
+
+    let band = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + INNER, rect.top() + INNER + THUMB_H + NAME_GAP),
+        egui::pos2(rect.right() - INNER, rect.bottom() - INNER),
+    );
+    // 名字两行封顶，超出裁掉；模型缀在名字下面一行小字。
+    let color = if enabled { theme::TEXT_WEAK } else { theme::TEXT_FAINT };
+    let name_band = egui::Rect::from_min_max(band.min, egui::pos2(band.right(), band.bottom() - 13.0));
+    let mut job = egui::text::LayoutJob::simple(
+        name.to_string(),
+        egui::FontId::new(11.0, egui::FontFamily::Proportional),
+        color,
+        name_band.width(),
+    );
+    job.halign = egui::Align::Center;
+    // 一行放不下就补省略号：名字是玩家自己起的，长短不可控，
+    // 硬裁会把最后一个字切掉半截。
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
+    let top = name_band.top() + ((name_band.height() - galley.size().y) / 2.0).max(0.0);
+    painter.with_clip_rect(name_band.intersect(rect)).galley(
+        egui::pos2(name_band.center().x, top),
+        galley,
+        color,
+    );
+    painter.text(
+        egui::pos2(rect.center().x, band.bottom() - 6.0),
+        egui::Align2::CENTER_CENTER,
+        variant.label(),
+        egui::FontId::new(9.5, egui::FontFamily::Proportional),
+        theme::TEXT_FAINT,
+    );
+    response
+}
+/// 卡片最底下那一行：左边「刷新登录状态」，右边「从本机移除」。
 ///
 /// 正文还没回来的时候也要画这一行 —— 读档案只是一件事，玩家想撤回了
 /// 照样该有地方点，不该被一个转圈钉在原地等。
@@ -984,7 +1626,7 @@ fn actions_row(
 ) {
     ui.horizontal(|ui| {
         // 「用这个账号」不再单独占一颗按钮：卡片头部点一下就是它。
-        if row.can_refresh && small_button(ui, "刷新令牌", !busy && !loading).clicked() {
+        if row.can_refresh && small_button(ui, "刷新登录状态", !busy && !loading).clicked() {
             *action = Some(Action::Refresh);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1005,13 +1647,38 @@ fn actions_row(
 }
 
 fn small_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    small_button_w(ui, text, enabled, 0.0)
+}
+
+/// 同一套小按钮，但宽度可以定死。
+///
+/// 一排按钮各自按文字撑宽时，长的那颗会把短的挤成一小撮；要排得匀，
+/// 就得先算好每颗该多宽，再一起画。
+fn small_button_w(ui: &mut egui::Ui, text: &str, enabled: bool, width: f32) -> egui::Response {
     let button = egui::Button::new(egui::RichText::new(text).size(11.5))
         .fill(theme::BG_BOTTOM)
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
         .corner_radius(egui::CornerRadius::same(8))
-        .min_size(Vec2::new(0.0, 27.0));
+        .min_size(Vec2::new(width, 27.0));
     ui.add_enabled(enabled, button)
 }
+
+/// 一排小按钮之间的固定间距。
+const SMALL_BUTTON_GAP: f32 = 8.0;
+
+/// 「模型」那一行里，标签与选项、选项与选项之间的距离。
+///
+/// 比圆点和它自己文字之间的 9px 宽，否则读起来是一整串。
+const MODEL_ROW_GAP: f32 = 16.0;
+
+/// 编辑行里名字输入框的宽度。按可用宽度撑满会把「保存 / 取消」挤出卡片。
+const EDIT_NAME_W: f32 = 200.0;
+
+/// 皮肤库格子右键菜单的宽度。
+///
+/// 菜单项只有「编辑」「删除」两三个字，egui 按文字定宽会给出一个窄条，
+/// 左右几乎贴着边；给一个定宽让两项都撑开、右半边不空。
+const POPUP_W: f32 = 116.0;
 
 /// 一件披风：上面是那张披风图，下面是名字。
 ///
@@ -1297,6 +1964,35 @@ mod tests {
     }
 
     #[test]
+    fn an_editor_belongs_to_one_account() {
+        // 编辑行挂在「账号 + 模板」上：A 号在改，B 号的卡片不该跟着冒出来。
+        let mut state = State::new();
+        state.editing = Some(Editor {
+            uuid: "first".to_string(),
+            id: "id-1".to_string(),
+            name: "旧名字".to_string(),
+            variant: Variant::Classic,
+            png: None,
+            tex: None,
+            focus: true,
+        });
+        let (owner, id) = state.editing().expect("应当正在编辑");
+        assert_eq!(owner, "first");
+        assert_eq!(id, "id-1");
+        state.cancel_edit();
+        assert!(state.editing().is_none());
+    }
+
+    #[test]
+    fn editing_a_template_that_is_not_there_does_nothing() {
+        let mut state = State::new();
+        state.begin_edit("first", "nope");
+        assert!(state.editing().is_none());
+        // 没有草稿时点「保存」也不该报错：那一帧编辑行本来就没画出来。
+        assert_eq!(state.commit_edit().unwrap(), "");
+    }
+
+    #[test]
     fn a_removed_account_takes_its_room_with_it() {
         let mut state = State::new();
         state.expand("gone");
@@ -1332,6 +2028,61 @@ mod tests {
         assert_ne!(opened, theme::accent_fill());
     }
 
+
+    #[test]
+    fn the_library_grid_keeps_every_chip_inside_the_row() {
+        // 皮肤库格子跟披风格子共用一套尺寸：名字折两行、模型缀在下面，
+        // 高度必须和披风格一致，否则「披风」和「皮肤库」两块的行高会打架。
+        assert_eq!(chip_size().y, INNER * 2.0 + THUMB_H + NAME_GAP + NAME_H);
+
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let items = vec![
+            ("a".to_string(), "默认皮肤".to_string(), Variant::Classic),
+            ("b".to_string(), "一个特别特别长的皮肤名字".to_string(), Variant::Slim),
+        ];
+        let tex = HashMap::new();
+        let mut action = None;
+        let mut row_rects: Vec<egui::Rect> = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(360.0);
+                let before = ui.cursor().top();
+                library_section(
+                    ui,
+                    &mut state,
+                    "test-account",
+                    Shelf {
+                        items: &items,
+                        tex: &tex,
+                        error: None,
+                        enabled: true,
+                    },
+                    &mut action,
+                );
+                row_rects.push(egui::Rect::from_min_max(
+                    egui::pos2(0.0, before),
+                    egui::pos2(360.0, ui.cursor().top()),
+                ));
+            },
+        );
+        out.textures_delta.clear();
+
+        // 两块内容都得排出来：标题行 + 格子行 + 间距。
+        let block = row_rects[0];
+        assert!(block.height() > chip_size().y, "皮肤库整块应当高过一格：{block:?}");
+        // 长名字不许把格子撑宽：一格宽度是常量。
+        assert_eq!(chip_size().x, CHIP_W);
+        // 没点也没悬停，不该冒任何动作。
+        assert!(action.is_none());
+    }
     #[test]
     fn the_card_border_never_nudges_the_contents() {
         // 选中卡的描边 1.6，普通卡 1.0。要是把描边交给 Frame，它的宽度会被
@@ -1523,6 +2274,7 @@ mod tests {
                 capes: Vec::new(),
             },
             skin: None,
+            raw: None,
             capes: Vec::new(),
         };
         room.put(snapshot);

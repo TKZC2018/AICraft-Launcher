@@ -175,6 +175,21 @@ fn cmd_list(args: &[String]) -> i32 {
 }
 
 /// 加载并解析一个版本，返回 (ResolvedVersion, 旧格式参数)。
+/// 设置文件里记着的手工 Java 路径。
+///
+/// 命令行没有「添加 Java 路径」的界面，但玩家可能在图形界面里加过 —— 挑
+/// Java 时一并算上，免得同一个版本在界面里能启动、在这里却说找不到。
+fn manual_java_paths() -> Vec<PathBuf> {
+    let settings = aicraft_core::settings::Settings::load_or_default(
+        &aicraft_core::settings::default_path(),
+    );
+    settings
+        .java_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect()
+}
+
 fn load_version(
     game_dir: &Path,
     version_name: &str,
@@ -256,15 +271,38 @@ fn cmd_inspect(args: &[String]) -> i32 {
             .unwrap_or_else(|| "<无>".into())
     );
 
+    // 先挑 Java，再拼命令：调优参数要按挑中的版本补，顺序反了就补不出来。
+    // 和界面同一套口径：常规位置 + 手工路径 + 官方启动器自带的那份。
+    let runtimes = java::detect_all_for(Some(&game_dir), &manual_java_paths());
+    let picked = resolved
+        .java_version
+        .major_version
+        .and_then(|need| java::pick_java(&runtimes, need).cloned());
+
+    let settings = aicraft_core::settings::Settings::load_or_default(
+        &aicraft_core::settings::default_path(),
+    );
     let mut cfg = LaunchConfig::new(&game_dir);
     let inspect_mode = aicraft_core::detect_mode(&game_dir, version_name);
     cfg = cfg.with_instance_mode(&game_dir, version_name, inspect_mode);
     cfg.client_jar = client_jar;
+    cfg.max_memory_mb = Some(settings.memory_mb());
+    cfg.java_major = if settings.tune_jvm {
+        picked.as_ref().map(|r| r.major_version)
+    } else {
+        None
+    };
     println!(
         "实例模式: {}（游戏目录 {}）",
         inspect_mode.as_str(),
         cfg.game_dir.display()
     );
+    if let Some(major) = cfg.java_major {
+        println!(
+            "{}",
+            aicraft_core::describe_tuning(major, settings.memory_mb())
+        );
+    }
     let account = Account::offline("Steve");
     let plan = launch::build_plan(&resolved, &account, &cfg);
 
@@ -303,7 +341,6 @@ fn cmd_inspect(args: &[String]) -> i32 {
     // 该版本需要的 Java 是否可用
     if let Some(need) = resolved.java_version.major_version {
         println!("\n--- Java 匹配 ---");
-        let runtimes = java::detect_all();
         if runtimes.is_empty() {
             println!("  未探测到任何 Java");
         } else {
@@ -315,7 +352,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
                     r.source
                 );
             }
-            match java::pick_java(&runtimes, need) {
+            match &picked {
                 Some(r) => println!(
                     "  -> 选用 Java {} ({})",
                     r.major_version,
@@ -1010,7 +1047,7 @@ fn cmd_launch(args: &[String]) -> i32 {
             }
         },
         None => {
-            let runtimes = java::detect_all();
+            let runtimes = java::detect_all_for(Some(&game_dir), &manual_java_paths());
             match java::pick_java_choice(&runtimes, needed) {
                 Some((r, choice)) => {
                     if let Some(text) = choice.notice() {
@@ -1044,10 +1081,23 @@ fn cmd_launch(args: &[String]) -> i32 {
         let _ = aicraft_core::ensure_instance(&game_dir, &version_name);
     }
 
+    // 调优开关是玩家在设置里定的，命令行也照办，免得两边跑出两种命令行。
+    let settings = aicraft_core::settings::Settings::load_or_default(
+        &aicraft_core::settings::default_path(),
+    );
     let mut cfg = LaunchConfig::new(&game_dir);
     cfg = cfg.with_instance_mode(&game_dir, &version_name, mode);
     cfg.client_jar = client_jar;
     cfg.max_memory_mb = Some(xmx);
+    // 命令行工具也跟着设置走：关掉调优就和界面一样只传 -Xmx。
+    cfg.java_major = if settings.tune_jvm {
+        Some(runtime.major_version)
+    } else {
+        None
+    };
+    if let Some(major) = cfg.java_major {
+        println!("{}", aicraft_core::describe_tuning(major, xmx));
+    }
 
     // Java 版本对不上时的提示：同一个版本只提示一次。
     //

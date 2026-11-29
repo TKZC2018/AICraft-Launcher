@@ -31,11 +31,11 @@ dependencies = [
 
 [[package]]
 name = "aicraft-core"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "aicraft-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aicraft-core",
  "eframe",

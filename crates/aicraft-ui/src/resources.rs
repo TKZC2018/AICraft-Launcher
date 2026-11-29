@@ -26,6 +26,16 @@ const PAGE_CHOICES: [usize; 6] = [5, 10, 15, 20, 50, 100];
 /// 默认每页 20 条 —— 滚两屏的量，也是 Modrinth 自己的默认值。
 const DEFAULT_PAGE: usize = 20;
 
+/// 底部翻页这一行的高度。
+///
+/// 写成常量而不是让内容自己撑：列表要先扣掉「间距 + 这一行」，
+/// 扣错了这一行就会被挤出可视区 —— 之前扣的是 34、实际要画 40，
+/// 于是条子底边压到窗口外面，最后几个像素被裁掉。
+const PAGER_H: f32 = 32.0;
+
+/// 列表与翻页行之间的间距。
+const PAGER_GAP: f32 = 6.0;
+
 /// 结果卡片的高度。固定下来，滚动条才不会因为标题长短一跳一跳。
 const ROW_H: f32 = 82.0;
 
@@ -765,9 +775,18 @@ pub fn page(
     }
 
     // ---- 结果列表 ----
-    // 底下只留「第几到第几条 / 每页 / 上一页下一页」那一行的位置：6 像素
-    // 行前间距加一行按钮，34 够用。原先留给 40，滚到底会多出一条白边。
-    let list_height = (ui.available_height() - 34.0).max(120.0);
+    // 翻页条**按底边锚定**，不是「拿可用高度减去几个常量」。
+    //
+    // 减法那版对不上账：`available_height()` 与面板真正能画的底边之间还差着
+    // 一点（内边距、滚动区自己的留白），扣出来的数偏大，条子底边就被裁掉
+    // 几个像素。改成先量出整块可用区域，把条子钉在它的底边、列表吃剩下的，
+    // 这样无论内边距怎么改都不会再压出去。
+    let area = ui.available_rect_before_wrap();
+    let pager_rect = egui::Rect::from_min_max(
+        egui::pos2(area.left(), area.bottom() - PAGER_H),
+        area.max,
+    );
+    let list_height = (pager_rect.top() - PAGER_GAP - area.top()).max(120.0);
     // 逐行进场的当前时刻；None 表示这一批早就进场完了，逐行走普通画法。
     //
     // 这里不给延迟：结果是从网上一批批取回来的，到达时刻本来就不定；
@@ -817,8 +836,30 @@ pub fn page(
     theme::fade_scrolled(ui, &list_out);
 
     // ---- 翻页 ----
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    //
+    // 底板只垫**左边那一组**（「第 1–20 条 / 每页 / 20」），不铺满整行。
+    // 右边两颗翻页键自己就有白底，再垫一条长底板只会让整行看着像一根横杠，
+    // 把版面切出一道与内容无关的线。
+    ui.allocate_rect(pager_rect, egui::Sense::hover());
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(pager_rect.shrink2(egui::vec2(10.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    bar.set_clip_rect(pager_rect);
+    {
+        let ui = &mut bar;
+        ui.spacing_mut().item_spacing.x = 8.0;
+        // 左边这一组的底板：先量出它占多宽，再在它下面垫一块。
+        // 用 `scope` 包住是为了拿到它的矩形 —— 宽度由内容决定（「第 1–20 条」
+        // 会随着条数变长），写死宽度迟早对不上。
+        //
+        // 底必须画在**内容之下**，但矩形要等内容画完才知道。所以先在图形序列里
+        // 占一个空位（`Shape::Noop`），等 scope 出来量到矩形再回填 —— 位置还在
+        // 内容之前，自然就压在下面。直接 `add` 一块矩形的话它会盖在字上面。
+        let bg_slot = ui.painter().add(egui::Shape::Noop);
+        let group = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         let from = state.offset + 1;
         let to = (state.offset + state.hits.len()).min(state.total as usize);
         ui.label(
@@ -836,7 +877,9 @@ pub fn page(
             ui,
             "res-page-size",
             RichText::new(state.page_size.to_string()).size(11.5),
-            52.0,
+            // 64 而不是 52：要放下「100」三个数字 + 文字与箭头之间那道缝。
+            // 52 的时候箭头紧贴着数字，看着像压在一起。
+            64.0,
             |ui| {
                 for size in PAGE_CHOICES {
                     if theme::combo_value(ui, &mut state.page_size, size, &size.to_string())
@@ -851,6 +894,12 @@ pub fn page(
             },
         );
         theme::hand(combo);
+        });
+        let bg = group.response.rect.expand2(egui::vec2(10.0, 0.0));
+        ui.painter().set(
+            bg_slot,
+            egui::Shape::rect_filled(bg, egui::CornerRadius::same(10), theme::card_fill()),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let page = state.page_limit();
             let next_ok = state.offset + page < state.total as usize && !state.loading;
@@ -876,7 +925,7 @@ pub fn page(
                 action = Some(Action::Search(state.kind));
             }
         });
-    });
+    }
 
     action
 }

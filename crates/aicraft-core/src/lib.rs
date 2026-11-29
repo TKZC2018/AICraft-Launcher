@@ -16,6 +16,7 @@
 //! - [`resolve`]  版本合并（inheritsFrom / patches）
 //! - [`flatten`]  把继承链压平成一份自包含清单（HMCL 那种写法）
 //! - [`launch`]   classpath 与启动参数拼装
+//! - [`jvmtune`]  启动器替玩家补的 JVM 参数（G1 调优，按 Java 版本挑）
 //! - [`natives`]  平台本地库解压（自带 ZIP / DEFLATE 实现）
 //! - [`java`]     Java 运行时探测与选择
 //! - [`javadl`]   Java 运行时的自动下载与安装（缺哪个版本就下哪个）
@@ -45,6 +46,7 @@
 //! - [`png`]      最小 PNG 解码（只为皮肤头像）
 //! - [`skin`]     皮肤头像：查档案、下皮肤、裁出那张脸
 //! - [`skinservice`] 换皮肤、换披风（Minecraft 服务上的三个写端点）
+//! - [`skinlib`]  本地皮肤库：把常用的贴图与手臂粗细存在本机
 //!
 //! 典型用法：
 //!
@@ -75,6 +77,7 @@ pub mod logging;
 pub mod java;
 pub mod javadl;
 pub mod json;
+pub mod jvmtune;
 pub mod launch;
 pub mod loader;
 pub mod maven;
@@ -102,6 +105,7 @@ pub mod sha1;
 pub mod settings;
 pub mod sha256;
 pub mod skin;
+pub mod skinlib;
 pub mod skinservice;
 pub mod spawn;
 pub mod clipboard;
@@ -133,8 +137,11 @@ pub use instance::{
     InstanceMode, Item, detect_mode, ensure_instance, game_dir_for, list_dirs, list_files,
     remove_item, version_dir,
 };
-pub use java::{JavaChoice, JavaRuntime, detect_all, pick_java, pick_java_choice};
+pub use java::{
+    JavaChoice, JavaRuntime, bundled_runtimes, detect_all, detect_all_for, pick_java, pick_java_choice,
+};
 pub use launch::{Account, LaunchConfig, LaunchPlan, build_plan};
+pub use jvmtune::{describe as describe_tuning, tuning_args};
 pub use maven::MavenCoord;
 pub use natives::{ExtractReport, extract_natives};
 pub use repair::{
@@ -144,6 +151,7 @@ pub use resolve::{ResolvedVersion, resolve};
 pub use rules::{Features, OsInfo, RuleContext};
 pub use sha1::sha1_hex;
 pub use sha256::{sha256, sha256_hex};
+pub use skinlib::{Library as SkinLibrary, Template as SkinTemplate};
 pub use codec::{base64url_nopad, percent_decode, urlencode};
 pub use settings::{LauncherMode, Mirror, Settings, WindowMode, official_game_dir};
 pub use verify::{Problem, VerifyMode, VerifyReport, verify_version};

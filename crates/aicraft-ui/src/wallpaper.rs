@@ -15,8 +15,10 @@ use eframe::egui;
 
 /// 存进显存前的最长边。
 ///
-/// 屏幕很少超过 2560 宽，再大的图只会白占显存。
-pub const MAX_SIDE: u32 = 2560;
+/// 按 1080p 算：一张 1920×1080 的图展开成 RGBA 是 8.3 MB，2560 宽则要
+/// 14.7 MB —— 差出来的六个多 MB 全落在显存里，而这张图本来就有大半被
+/// 面板盖着。窗口最大也就 2560 宽，再大的图只是白占。
+pub const MAX_SIDE: u32 = 1920;
 
 /// 出厂自带的壁纸：1920×1080 的 JPEG，编进 exe 里。
 ///
@@ -30,8 +32,11 @@ pub const DEFAULT_IMAGE: &[u8] = include_bytes!("../assets/wallpaper.jpg");
 /// 内容跟着 exe 走，exe 没换就不用重解。
 pub const DEFAULT_KEY: &str = "builtin:0";
 
-/// 缓存文件的格式标记。改了解码方式就换一个，老缓存自动作废。
-const CACHE_MAGIC: &str = "aicraft-wallpaper-cache 1";
+/// 缓存文件的格式标记。改了解码方式或尺寸上限就换一个，老缓存自动作废。
+///
+/// 第 2 版：最长边从 2560 降到 1920。不换这一行，老用户会一直用着
+/// 上次缩好的大图 —— 缓存校验只看原图记号，看不出尺寸规则变了。
+const CACHE_MAGIC: &str = "aicraft-wallpaper-cache 2";
 
 /// 缓存 JPEG 的质量。背景图会被面板盖掉大半，82 已经看不出压缩痕迹。
 const CACHE_QUALITY: u8 = 82;
@@ -142,7 +147,7 @@ pub fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
     let scaled = if (to_w, to_h) == (width, height) {
         image.to_rgba8()
     } else {
-        // 箱式重采样：4K 缩到 2560 只要九十毫秒，三角形插值要八百多毫秒。
+        // 箱式重采样：4K 缩到 1920 只要九十毫秒，三角形插值要八百多毫秒。
         // 这张图本来就要被面板盖掉大半，两者放到全屏上看不出差别。
         ::image::imageops::thumbnail(&image, to_w, to_h)
     };
@@ -179,7 +184,7 @@ pub fn cache_path(dir: &Path) -> PathBuf {
 
 /// 把缩好的图存成 JPEG，连同它对应的原图记号一起写进同一个文件。
 ///
-/// 存的是「缩到最长边 2560 之后」的样子：下次启动直接解这份小的，
+/// 存的是「缩到最长边 MAX_SIDE 之后」的样子：下次启动直接解这份小的，
 /// 省掉读四兆原图和重采样这两步，实测从九百毫秒降到二十毫秒。
 ///
 /// 写失败不报错：缓存只是加速手段，没有它下次多花几百毫秒而已，
@@ -292,9 +297,10 @@ mod tests {
     #[test]
     fn only_oversized_images_are_scaled_down() {
         assert_eq!(fit_within(800, 600, MAX_SIDE), (800, 600));
+        // 5120×2880 缩到最长边 1920，等比下来正好是 1080。
         let (w, h) = fit_within(5120, 2880, MAX_SIDE);
         assert_eq!(w, MAX_SIDE);
-        assert_eq!(h, 1440);
+        assert_eq!(h, 1080);
     }
 
     /// 不是图片的字节直接拒绝，不要拿半张糊图去铺满屏幕。

@@ -70,6 +70,9 @@ pub struct JavaScan {
     pub note: Option<String>,
     /// 设置文件里记下的那些手工路径，扫描时一起探一遍。
     seeded: Vec<std::path::PathBuf>,
+    /// 游戏目录：官方启动器把自带的 Java 下在 `<游戏目录>/runtime/`，
+    /// 扫描要顺着它往下找，否则玩家明明有那份 Java 也显示不出来。
+    game_dir: Option<std::path::PathBuf>,
     rx: Option<Receiver<Vec<java::JavaRuntime>>>,
 }
 
@@ -97,6 +100,11 @@ impl JavaScan {
             .map(|path| std::path::PathBuf::from(path.trim()))
             .filter(|path| !path.as_os_str().is_empty())
             .collect();
+    }
+
+    /// 记下游戏目录。换目录（切换实例根目录）之后要重新喂一次。
+    pub fn set_game_dir(&mut self, game_dir: &std::path::Path) {
+        self.game_dir = Some(game_dir.to_path_buf());
     }
 
     pub fn add(&mut self, rt: java::JavaRuntime) -> bool {
@@ -131,15 +139,25 @@ impl JavaScan {
         }
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        let seeded = std::mem::take(&mut self.seeded);
+        // 留着不清：换游戏目录后会重扫一遍，那时还得再探它们一次。
+        let seeded = self.seeded.clone();
+        let game_dir = self.game_dir.clone();
         std::thread::spawn(move || {
-            let mut list = java::detect_all();
-            // 手工加进来的那些未必在扫描范围里，逐个探一遍再并进去。
-            let picked: Vec<java::JavaRuntime> =
-                seeded.iter().filter_map(|path| java::probe_java(path)).collect();
-            merge_into(&mut list, picked);
+            // 手工加进来的那些、官方启动器自带的那份，都在 `detect_all`
+            // 的视野之外，交给 `detect_all_for` 一并算进来。
+            let list = java::detect_all_for(game_dir.as_deref(), &seeded);
             let _ = tx.send(list);
         });
+    }
+
+    /// 丢掉旧结果重扫一遍。
+    ///
+    /// 换了游戏目录时用：官方启动器自带的 Java 在 `<游戏目录>/runtime/`
+    /// 底下，目录一换，那份 Java 也就换了地方。
+    pub fn restart(&mut self) {
+        self.runtimes = None;
+        self.rx = None;
+        self.start();
     }
 
     /// 收扫描结果，返回「这一帧有没有新东西要重画」。
@@ -495,6 +513,15 @@ pub fn page(
     section(ui, "JVM 参数");
     theme::card().show(ui, |ui| {
         ui.set_width(card_width);
+        // 自动调优和手写参数是两件事：前者由启动器按 Java 版本补，
+        // 后者是玩家自己钉死的。开关放在输入框上面，先说清楚要不要，
+        // 再让人决定补什么。
+        setting_row(ui, "自动优化 JVM 参数", |ui| {
+            if theme::switch(ui, "", settings.tune_jvm, true).clicked() {
+                settings.tune_jvm = !settings.tune_jvm;
+            }
+        });
+        ui.add_space(8.0);
         let mut resp = ui.add(
             egui::TextEdit::multiline(&mut settings.jvm_args)
                 .hint_text("-XX:+UseG1GC -Dfile.encoding=UTF-8")
@@ -502,14 +529,6 @@ pub fn page(
                 .desired_width(f32::INFINITY),
         );
         theme::input_menu(&mut resp, &mut settings.jvm_args, false);
-        ui.label(
-            RichText::new(
-                "按空白/换行切成参数，追加在版本自带的 JVM 参数之后；\
-             别把 -cp / -Xmx 也写进来，那两个由启动器管。",
-            )
-            .size(10.5)
-            .color(theme::TEXT_WEAK),
-        );
     });
 
     ui.add_space(14.0);
@@ -925,16 +944,6 @@ fn memory_body(ui: &mut egui::Ui, settings: &mut Settings) {
             .request_repaint_after(std::time::Duration::from_millis(150));
     }
 
-    ui.add_space(4.0);
-    let hint = if settings.auto_memory {
-        format!("自动按本机内存分配，现在是 {} MiB。", settings.memory_mb())
-    } else {
-        format!(
-            "手动指定 {} MiB，会作为 -Xmx 传给游戏。",
-            settings.max_memory_mb
-        )
-    };
-    ui.label(RichText::new(hint).size(10.5).color(theme::TEXT_WEAK));
 }
 
 /// 内存滑块的下限，与 [`aicraft_core::settings::Settings::clamp`] 同口径。
@@ -1204,6 +1213,20 @@ mod tests {
         // 空白项丢掉，剩一条等着扫描线程去探
         assert_eq!(scan.seeded.len(), 1);
         assert!(scan.seeded[0].ends_with("javaw.exe"));
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_hand_picked_paths() {
+        // 换游戏目录会重扫一遍。要是 `start` 把 seeded 取走了，重扫之后
+        // 玩家手工加的 Java 就从列表里消失——这正是要防的。
+        let mut scan = JavaScan::default();
+        scan.seed(&[r"C:\Java\jdk-21\bin\javaw.exe".to_string()]);
+        scan.runtimes = Some(Vec::new());
+        scan.restart();
+        assert_eq!(scan.seeded.len(), 1);
+        assert!(scan.runtimes().is_none(), "重扫期间该回到「正在扫描」");
+        // 线程在跑，别让它飘着影响后面的用例
+        scan.rx = None;
     }
 
     #[test]

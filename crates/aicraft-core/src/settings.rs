@@ -562,6 +562,12 @@ pub struct Settings {
     pub max_memory_mb: u32,
     /// 最小内存（MB）；None 表示不传 `-Xms`。
     pub min_memory_mb: Option<u32>,
+    /// 要不要让启动器补一套 G1 调优参数（见 [`crate::jvmtune`]）。
+    ///
+    /// 默认开启：不开的话，一台 4 GiB 堆、五十个模组的客户端就是在用
+    /// 通用 Java 程序的默认 GC 跑游戏，帧率明显吃亏。关掉就回到
+    /// 「只有 -Xmx」的老样子，玩家自己填的那串照旧生效。
+    pub tune_jvm: bool,
     /// 额外 JVM 参数原文，按空白/换行切成参数列表。
     pub jvm_args: String,
     /// 手动指定的 java.exe；None 表示自动挑选。
@@ -650,6 +656,11 @@ pub struct Settings {
     pub animate_ui: bool,
     /// 界面主题色（同样是界面偏好）。具体 RGB 由界面层决定，这里只存是哪一种。
     pub theme_color: ThemeColor,
+    /// 顶部标题栏要不要透出背景图（默认不透，压成实心主题色）。
+    ///
+    /// 它和 [`Self::ui_alphas`] 里那根「顶栏与侧边栏」是两回事：那根管的是
+    /// 侧栏的白底透多少，这根管的是标题栏要不要让壁纸从主题色底下透上来。
+    pub transparent_titlebar: bool,
 }
 
 impl Default for Settings {
@@ -664,6 +675,7 @@ impl Default for Settings {
             auto_memory: true,
             max_memory_mb: 4096,
             min_memory_mb: None,
+            tune_jvm: true,
             jvm_args: String::new(),
             java_path: None,
             java_paths: Vec::new(),
@@ -684,6 +696,7 @@ impl Default for Settings {
             ui_alphas: UiAlphas::default(),
             animate_ui: true,
             theme_color: ThemeColor::Lime,
+            transparent_titlebar: false,
         }
     }
 }
@@ -827,6 +840,7 @@ impl Settings {
             Some(min) => out.push_str(&format!("  \"min_memory_mb\": {},\n", min)),
             None => out.push_str("  \"min_memory_mb\": null,\n"),
         }
+        out.push_str(&format!("  \"tune_jvm\": {},\n", self.tune_jvm));
         out.push_str(&format!(
             "  \"jvm_args\": \"{}\",\n",
             json_escape(&self.jvm_args)
@@ -928,6 +942,10 @@ impl Settings {
         ));
         out.push_str(&format!("  \"animate_ui\": {},\n", self.animate_ui));
         out.push_str(&format!(
+            "  \"transparent_titlebar\": {},\n",
+            self.transparent_titlebar
+        ));
+        out.push_str(&format!(
             "  \"theme_color\": \"{}\"\n",
             json_escape(self.theme_color.id())
         ));
@@ -981,6 +999,9 @@ impl Settings {
         if let Some(n) = root.get("min_memory_mb").and_then(Json::as_i64) {
             s.min_memory_mb = Some(n.max(0) as u32);
         }
+        if let Some(flag) = root.get("tune_jvm").and_then(Json::as_bool) {
+            s.tune_jvm = flag;
+        }
         if let Some(text) = root.get("jvm_args").and_then(Json::as_str) {
             s.jvm_args = text.to_string();
         }
@@ -1024,6 +1045,10 @@ impl Settings {
         }
         if let Some(flag) = root.get("animate_ui").and_then(Json::as_bool) {
             s.animate_ui = flag;
+        }
+        // 老配置文件里没有这一项，缺省就是「不透明」——和加这个开关之前一样。
+        if let Some(flag) = root.get("transparent_titlebar").and_then(Json::as_bool) {
+            s.transparent_titlebar = flag;
         }
 
         // 认不出的主题色一律回到默认，别让一个手改坏的字符串把界面染成空白。
@@ -1390,6 +1415,30 @@ mod tests {
         );
     }
 
+    /// 调优默认开着：老配置里没这个键，读出来也该是「开」。
+    ///
+    /// 这条和标题栏那条不一样 —— 那个是为了「升级上来界面别变」，
+    /// 这个是为了「升级上来帧率别还是老样子」。两件事的方向本来就相反，
+    /// 所以默认值也相反，别被下一条的注释带偏。
+    #[test]
+    fn jvm_tuning_is_on_even_for_old_configs() {
+        assert!(Settings::default().tune_jvm);
+        let old = Settings::from_json("{\"theme_color\": \"cyan\"}").expect("应当能读");
+        assert!(old.tune_jvm);
+        // 显式关掉要能读出来，不能被「缺省就开」盖掉。
+        let off = Settings::from_json("{\"tune_jvm\": false}").expect("应当能读");
+        assert!(!off.tune_jvm);
+    }
+
+    /// 这个开关默认必须是关的：老玩家升级上来，标题栏该跟以前一模一样。
+    #[test]
+    fn the_title_bar_starts_opaque() {
+        assert!(!Settings::default().transparent_titlebar);
+        // 老配置文件里根本没有这个键，读出来也得是「不透明」。
+        let old = Settings::from_json("{\"theme_color\": \"cyan\"}").expect("应当能读");
+        assert!(!old.transparent_titlebar);
+    }
+
     #[test]
     fn json_roundtrip() {
         let s = Settings {
@@ -1402,6 +1451,7 @@ mod tests {
             auto_memory: false,
             max_memory_mb: 8192,
             min_memory_mb: Some(1024),
+            tune_jvm: false,
             jvm_args: "-Dfoo=\"bar\"\n-XX:+UseG1GC".to_string(),
             java_path: Some(PathBuf::from("C:\\Java\\bin\\java.exe")),
             java_paths: vec!["C:\\Java\\bin\\javaw.exe".to_string()],
@@ -1426,6 +1476,7 @@ mod tests {
             },
             animate_ui: false,
             theme_color: ThemeColor::Cyan,
+            transparent_titlebar: true,
         };
         let text = s.to_json();
         let back = Settings::from_json(&text).unwrap();
@@ -1439,6 +1490,7 @@ mod tests {
         assert!(!back.auto_memory);
         assert_eq!(back.max_memory_mb, 8192);
         assert_eq!(back.min_memory_mb, Some(1024));
+        assert!(!back.tune_jvm, "关掉的调优开关要能往返");
         assert_eq!(back.jvm_args, s.jvm_args);
         assert_eq!(back.java_path, s.java_path);
         assert_eq!(back.java_paths, s.java_paths);
@@ -1454,6 +1506,7 @@ mod tests {
         assert_eq!(back.background_image, "旅途.png");
         assert_eq!(back.ui_alphas, s.ui_alphas);
         assert!(!back.animate_ui);
+        assert!(back.transparent_titlebar, "透明标题栏要能往返");
         assert_eq!(back.theme_color, ThemeColor::Cyan);
         assert_eq!(back.fabric_mirror, Mirror::Bmclapi);
         assert_eq!(back.forge_mirror, Mirror::Official);

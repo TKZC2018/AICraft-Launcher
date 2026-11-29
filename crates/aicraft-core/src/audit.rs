@@ -109,6 +109,13 @@ pub fn settings_changes(before: &Settings, after: &Settings) -> Vec<String> {
             min_memory_text(after.min_memory_mb)
         ));
     }
+    if before.tune_jvm != after.tune_jvm {
+        changes.push(format!(
+            "JVM 调优：{} → {}",
+            on_off(before.tune_jvm),
+            on_off(after.tune_jvm)
+        ));
+    }
     if before.jvm_args != after.jvm_args {
         changes.push(format!(
             "JVM 参数：{} → {}",
@@ -249,6 +256,13 @@ pub fn settings_changes(before: &Settings, after: &Settings) -> Vec<String> {
                 alpha_percent(after_alpha)
             ));
         }
+    }
+    if before.transparent_titlebar != after.transparent_titlebar {
+        changes.push(format!(
+            "透明标题栏：{} → {}",
+            on_off(before.transparent_titlebar),
+            on_off(after.transparent_titlebar)
+        ));
     }
     if before.theme_color != after.theme_color {
         changes.push(format!(

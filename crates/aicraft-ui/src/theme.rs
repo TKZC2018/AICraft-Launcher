@@ -41,6 +41,21 @@ static ALPHA_CARD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 /// 现在有没有背景图。
 static WALLPAPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 顶栏要不要透出背景图。
+///
+/// 跟 [`WALLPAPER`] 分开存：有图不等于要透 —— 玩家可能只想让侧栏和卡片透，
+/// 顶栏留着实心当门面。默认关，跟加这个开关之前一模一样。
+static TITLEBAR_TRANSPARENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 透明顶栏允许透到的最淡一档（约 59%）。
+///
+/// 这个数是按对比度反推出来的，不是看着定的：顶栏透明后字用 [`TEXT`]，
+/// 而 TEXT 压在最暗的壁纸（纯黑）上时，只有这层白够厚，合成出来的底色
+/// 才还能让 TEXT 过 4.5:1。再淡一点，深色壁纸下标题就糊了。
+/// 见 `the_translucent_title_bar_stays_readable_on_any_wallpaper`。
+pub const TITLEBAR_MIN_ALPHA: u8 = 150;
+
 /// 有没有背景图（决定各大块底色要不要让出一点透明度）。
 pub fn wallpaper_active() -> bool {
     WALLPAPER.load(Ordering::Relaxed)
@@ -49,6 +64,35 @@ pub fn wallpaper_active() -> bool {
 /// 换背景图之后调一次：没图就把底色还原成不透明。
 pub fn set_wallpaper(active: bool) {
     WALLPAPER.store(active, Ordering::Relaxed);
+}
+
+/// 顶栏要不要透明。启动时和个性化页拨开关时各调一次。
+pub fn set_transparent_titlebar(on: bool) {
+    TITLEBAR_TRANSPARENT.store(on, Ordering::Relaxed);
+}
+
+/// 顶栏现在是不是透明的。
+pub fn titlebar_transparent() -> bool {
+    TITLEBAR_TRANSPARENT.load(Ordering::Relaxed)
+}
+
+/// 界面的过渡动画开不开（个性化页那个「界面切换时播放过渡动画」）。
+///
+/// 和 [`set_alphas`] 同一种做法：这类「全局拨一下、几十处控件都跟着变」的偏好
+/// 不该一路加参数传下去。控件层只关心结果，不管这个偏好存在哪。默认开。
+static ANIMATIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 开 / 关过渡动画。启动时、个性化页拨开关、恢复默认设置各调一次。
+pub fn set_animations(on: bool) {
+    ANIMATIONS.store(on, Ordering::Relaxed);
+}
+
+/// 过渡动画现在开不开。
+///
+/// 关掉之后各控件要「直接就位」：不是把时长缩到 0，而是干脆别问动画管理器要值，
+/// 否则这一帧还会停在半路上。
+pub fn animations_on() -> bool {
+    ANIMATIONS.load(Ordering::Relaxed)
 }
 
 /// 灌入三块不透明度。启动时和设置页拖动时各调一次。
@@ -60,9 +104,45 @@ pub fn set_alphas(alphas: aicraft_core::settings::UiAlphas) {
     ALPHA_CARD.store(alphas.card, Ordering::Relaxed);
 }
 
-/// 顶栏底色。和侧栏共用一根滑杆，所以它俩永远同步。
+/// 顶栏底色：主题色，且**永远不透明**。
+///
+/// 它跟侧栏不再共用那根滑杆了。侧栏是半透明的、让壁纸从底下透上来；
+/// 顶栏反过来压成实心主题色，等于给窗口围了一圈框 —— 上面那一行是
+/// 系统的门面（标题、账号、最小化、关闭），透出底下的图反而看不清。
+///
+/// 也正因为不透明，写在它上面的字不能再用 `TEXT*` 那套深灰：
+/// 用 [`ink_on_accent`]（压在主题色上的那个颜色）。
+///
+/// 玩家在「个性化」里勾了透明标题栏的话，这里换成跟侧栏一模一样的
+/// 半透明白 —— 同一根滑杆（`alpha_chrome`）、同一个 [`PANEL`] 底，
+/// 只是封底在 [`TITLEBAR_MIN_ALPHA`]，免得窗口按钮没地方落脚。
+///
+/// 没背景图时一律实心：底下没有图可透，半透明只会让顶栏和窗口外的
+/// 桌面糊在一起。
 pub fn panel_titlebar() -> Color32 {
-    wallpaper_tint(PANEL, ALPHA_CHROME.load(Ordering::Relaxed))
+    if !titlebar_shows_wallpaper() {
+        return accent_fill();
+    }
+    let alpha = ALPHA_CHROME.load(Ordering::Relaxed).max(TITLEBAR_MIN_ALPHA);
+    with_alpha(PANEL, alpha)
+}
+
+/// 顶栏现在是不是「白底透壁纸」那副样子。
+fn titlebar_shows_wallpaper() -> bool {
+    wallpaper_active() && titlebar_transparent()
+}
+
+/// 写在顶栏上的字该用什么颜色。
+///
+/// 实心主题色时是 [`ink_on_accent`]（按对比度现挑的那支）；换成半透明白
+/// 之后底下是壁纸，白字就不一定看得清了 —— 这时退回正文色 `TEXT`，
+/// 压在那一层白雾上，深浅壁纸都还站得住。
+pub fn titlebar_ink() -> Color32 {
+    if titlebar_shows_wallpaper() {
+        TEXT
+    } else {
+        ink_on_accent()
+    }
 }
 
 /// 侧栏（导航栏、账户页左栏、管理页左栏）底色，跟顶栏同一档。
@@ -83,13 +163,31 @@ pub fn card_fill() -> Color32 {
     wallpaper_tint(CARD, ALPHA_CARD.load(Ordering::Relaxed))
 }
 
+/// 玻璃块最多能有多实。
+///
+/// 超过这个数就不叫「玻璃」了：底下那张图是玩家自己挑的，
+/// 盖成一块死白等于白装了这个功能。
+const GLASS_MAX_ALPHA: u8 = 150;
+
+/// 把一个底色做成「玻璃」：跟着卡片滑杆的透明度走，但封顶在 [`GLASS_MAX_ALPHA`]。
+///
+/// 首页那几个浮在壁纸上的小控件（版本卡片、三条杠按钮）都走这一份，
+/// 免得各自写一个透明度、看着不像同一套东西。
+fn glass_tint(color: Color32) -> Color32 {
+    // 没壁纸时也回不透明：透出来的是页面底色，一块半透明的白压在浅灰蓝上
+    // 只会显出一层脏灰，和旁边那些不透明白卡片并排放着像两种材质。
+    wallpaper_tint(
+        color,
+        ALPHA_CARD.load(Ordering::Relaxed).min(GLASS_MAX_ALPHA),
+    )
+}
+
 /// 「玻璃」卡片的底色。
 ///
-/// 它本来就只有 150 的透明度，所以跟着卡片滑杆往下走、但不会比 150 更实——
-/// 玩家把卡片调回不透明时，首页这块大面板也不该突然变成一块死白。
+/// 跟着卡片滑杆往下走、但不会比 [`GLASS_MAX_ALPHA`] 更实——玩家把卡片调回
+/// 不透明时，首页这块面板也不该突然变成一块死白。
 pub fn glass_fill() -> Color32 {
-    let alpha = ALPHA_CARD.load(Ordering::Relaxed).min(150);
-    with_alpha(CARD, alpha)
+    glass_tint(CARD)
 }
 
 /// 有大块底色要画的公共判据：没背景图时一律不透明。
@@ -117,6 +215,19 @@ pub fn bg_bottom_faded(scale: f32) -> Color32 {
 fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     let [r, g, b, _] = color.to_array();
     Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+/// 两个颜色按 `t` 掺在一起：`t` 为 0 取 `a`，为 1 取 `b`。
+///
+/// 开关的沟槽要跟着圆点一起换色，而项目里原本没有颜色插值。`Color32` 是预乘的，
+/// 直接按通道加权会发灰，所以先拆成原色算完再绕回 `from_rgba_unmultiplied`。
+/// 这里两个入参都是实心色，alpha 一并给满。
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let [ar, ag, ab, _] = a.to_array();
+    let [br, bg, bb, _] = b.to_array();
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(mix(ar, br), mix(ag, bg), mix(ab, bb), 255)
 }
 /// 卡片底色
 pub const CARD: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
@@ -321,9 +432,59 @@ pub fn accent_strong() -> Color32 {
     accent().strong
 }
 
-/// 压在强调色填充上写字的颜色。
+/// 压在强调色填充上写字的颜色（调色板里手定的那个）。
 pub fn accent_ink() -> Color32 {
     accent().ink
+}
+
+/// 一段颜色的相对亮度（WCAG 定义）。
+fn relative_luminance(color: Color32) -> f32 {
+    let [r, g, b, _] = color.to_array();
+    let channel = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+/// 两色之间的 WCAG 对比度（1:1 到 21:1）。
+///
+/// 只给用例和 [`ink_on_accent`] 的判据用；界面不直接调它。
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// 压在 [`accent_fill`] 上最读得清的那支颜色：深色还是白色，按亮度现挑。
+///
+/// 顶栏现在是实心主题色，而主题色有十六种 —— 写死白色的话，薄荷绿上只有
+/// 2.5:1（勉强看一眼就累），黄色上更是 1.4:1（几乎看不见）；写死深色，
+/// 换成黑色主题又成了黑底黑字。所以按对比度挑，换什么主题都自动成立。
+///
+/// 算法就是标准的 WCAG 对比度公式，两个候选各算一遍取大的那个。
+/// 三个候选：正文色、纯黑、纯白。
+///
+/// **必须带上纯黑**：品红那套（`#C74EBD`）亮度正好卡在中间，白只有 4.00:1、
+/// 正文色 3.66:1，两个都不够门槛；纯黑却有 5.25:1。只用「深色 / 白色」
+/// 两支去挑，这套主题就没有合格解。
+pub fn ink_on_accent() -> Color32 {
+    let base = accent_fill();
+    let candidates = [TEXT, Color32::BLACK, Color32::WHITE];
+    candidates
+        .into_iter()
+        .max_by(|a, b| {
+            let ra = contrast_ratio(*a, base);
+            let rb = contrast_ratio(*b, base);
+            // 平手时优先正文色（比纯黑柔和），其次纯黑。
+            ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(TEXT)
 }
 
 /// 主题色的色块。`selected` 时套一圈深色描边并打勾，未选中只有一道浅边。
@@ -534,26 +695,30 @@ pub fn card() -> Frame {
         .shadow(soft_shadow())
 }
 
-/// 「玻璃」卡片：半透明白底，浮在浅灰蓝的页面上。
+/// 在一块给定矩形上画「玻璃」：半透明底 + 细白边 + 轻投影。
 ///
-/// 跟 `card()` 的差别只在透明度——首页右侧那块大面板用它，底下那层底色
-/// 会淡淡透上来，比纯白一块更轻。描边也压淡一点，免得半透明的边上
-/// 出现一道硬线。
-pub fn glass_card() -> Frame {
-    Frame::NONE
-        .fill(glass_fill())
-        .stroke(Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 190),
-        ))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::symmetric(20, 18))
-        .shadow(egui::epaint::Shadow {
+/// 不用 `Frame` 是因为首页那颗版本胶囊得**先算出宽度**才知道底该画多大：
+/// 宽度取决于名字有多长（短名字保证正方形、长名字横向铺开），
+/// `Frame` 那条路是「先排内容、再按内容量底」，胶囊反过来。
+pub fn paint_glass_panel(painter: &Painter, rect: Rect) {
+    let radius = CornerRadius::same(16);
+    // 投影先画：它比底板大一圈，后画会盖住底板边缘。
+    painter.add(
+        egui::epaint::Shadow {
             offset: [0, 4],
             blur: 18,
             spread: 0,
             color: Color32::from_black_alpha(10),
-        })
+        }
+        .as_shape(rect, radius),
+    );
+    painter.rect(
+        rect,
+        radius,
+        glass_fill(),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 190)),
+        StrokeKind::Inside,
+    );
 }
 
 /// 浅灰内凹块（日志区、设备码展示）
@@ -1438,13 +1603,22 @@ pub fn menu_button(ui: &mut Ui, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
     let lit = active || response.hovered();
-    let fill = if lit { accent_soft() } else { CARD };
+    // 这颗按钮浮在壁纸上，底色得跟旁边那张版本卡片一样半透明。
+    //
+    // 悬停/展开时换成主题浅绿，但透明度仍走 `glass_tint`：不然一悬停
+    // 就变成一块实心绿，跟卡片不是一套材质了。
+    let base = if lit { accent_soft() } else { CARD };
+    let fill = glass_tint(base);
+    // 描边也跟着透一点，否则边界比底色还实，看着像画了个框。
     let stroke = if lit { accent_fill() } else { BORDER };
     ui.painter().rect(
         rect,
         CornerRadius::same(12),
         fill,
-        Stroke::new(1.0, stroke),
+        Stroke::new(
+            1.0,
+            with_alpha(stroke, ALPHA_CARD.load(Ordering::Relaxed).min(GLASS_MAX_ALPHA)),
+        ),
         StrokeKind::Inside,
     );
 
@@ -1639,6 +1813,14 @@ fn input_menu_command(ctx: &egui::Context, id: Id, command: egui::ViewportComman
 
 /// 右键菜单的框：跟首页那个版本菜单一个调子，只是小一号。
 fn input_menu_frame() -> Frame {
+    popup_frame()
+}
+
+/// 右键小菜单的框：白底、细描边、圆角 8、四周 6px 留白。
+///
+/// 输入框的右键菜单和皮肤库格子的右键菜单共用这一份 —— 菜单项只有两三个字，
+/// 默认的框会窄到只剩文字、左右几乎贴着边。
+pub fn popup_frame() -> Frame {
     Frame::NONE
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
@@ -1650,6 +1832,19 @@ fn input_menu_frame() -> Frame {
             spread: 0,
             color: Color32::from_black_alpha(14),
         })
+}
+
+/// 小菜单里的一行：整宽、24 高，能带一点颜色（删除那类用 `DANGER`）。
+///
+/// 高度写死是因为默认按钮高度跟着字号走，两三个字的菜单项会矮成一排薄片；
+/// 宽度取 `available_width`，让每个菜单项左右对齐。
+pub fn popup_row(ui: &mut Ui, label: &str, color: Color32) -> bool {
+    let mut text = RichText::new(label).size(13.0);
+    if color != TEXT {
+        text = text.color(color);
+    }
+    ui.add_sized([ui.available_width(), 24.0], egui::Button::new(text))
+        .clicked()
 }
 
 /// 标题行里的「刷新」小图标：一段圆弧加个箭头。
@@ -1900,32 +2095,47 @@ pub fn back_button(ui: &mut Ui) -> Response {
 /// [`chevron_button`] 只管「开着 / 收着」两态；折叠动画里箭头得一路转过去，
 /// 走到一半卡住再跳一下最扎眼。`openness` 0 朝下、1 朝上。
 pub fn chevron_glyph(painter: &Painter, center: Pos2, openness: f32, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    let (tip, left, right) = chevron_points(center, openness);
+    painter.line_segment([left, tip], stroke);
+    painter.line_segment([tip, right], stroke);
+}
+
+/// 那条折线箭头的三个点：尖端与左右两端。
+///
+/// 单独拎出来是为了能测：尖端在中心上方还是下方，直接决定「箭头朝哪儿」，
+/// 而这件事只有三个坐标能说清楚，画到画布上再去数像素就太绕了。
+fn chevron_points(center: Pos2, openness: f32) -> (Pos2, Pos2, Pos2) {
     let half = 3.6;
     // reach 为正时尖端压在中心下面（箭头朝下），转成负的就翻上去了。
     let reach = half * 0.55 * (1.0 - 2.0 * openness.clamp(0.0, 1.0));
-    let stroke = Stroke::new(1.4, color);
-    let (tip, left, right) = (
+    (
         Pos2::new(center.x, center.y + reach),
         Pos2::new(center.x - half, center.y - reach),
         Pos2::new(center.x + half, center.y - reach),
-    );
-    painter.line_segment([left, tip], stroke);
-    painter.line_segment([tip, right], stroke);
+    )
 }
 
 /// 首页版本标题旁边那颗齿轮：点开就是这一份实例的管理页。
 ///
 /// 跟标题栏的窗口按钮同一套手感：平时只是一枚灰图标，悬停才浮出一块淡底。
 /// 图形直接复用侧边栏那枚「设置」——同一件事在哪儿都该长同一个样子。
-pub fn gear_button(ui: &mut Ui, enabled: bool) -> Response {
-    // 标题是 26 号字，字身本身就有二十来像素高。按钮只留 26 见方时，
-    // 齿轮缩在里头只有 17 像素，跟旁边的字一比就显得怯生生的。
-    const SIDE: f32 = 34.0;
-    const GLYPH: f32 = 24.0;
+/// 首页那颗齿轮：点开就是这一份实例的管理页。
+///
+/// 边长由调用方给 —— 两处用法差得不少：
+///
+/// - 标题旁那颗要 34：标题是 26 号字，齿轮比它小一号才压得住。
+/// - 版本胶囊里那颗只放得下 26：它是卡片里的附属动作，占 34 会把整张卡
+///   撑成一条长条，胶囊就不方了。
+///
+/// 图标按边长的七成画，缩到 26 仍认得出是齿轮。
+pub fn gear_button_sized(ui: &mut Ui, enabled: bool, side: f32) -> Response {
+    let side = side.max(18.0);
+    let glyph = side * 0.7;
     // 灰着的时候连点击都不该收：`Sense::click()` 照样会认下这一下，
     // 调用方一个疏忽就跳进了一个「没有版本可管」的管理页。
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(SIDE), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), sense);
     let response = if enabled {
         response.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -1944,12 +2154,11 @@ pub fn gear_button(ui: &mut Ui, enabled: bool) -> Response {
     } else {
         TEXT_WEAK
     };
-    // 字号 26 的标题旁边，齿轮得比侧边栏那枚再大一点点才压得住；
     // 上抬 1px 是因为文字的视觉中心在字身中线上方一点，正中对齐看着偏低。
     nav_glyph(
         ui.painter(),
         rect.center() - Vec2::new(0.0, 1.0),
-        GLYPH,
+        glyph,
         NavGlyph::Settings,
         color,
     );
@@ -2065,16 +2274,72 @@ pub fn combo_centered(
 ///
 /// 跟着按钮那一帧的状态走，别用「点击之后」的 `open` —— 那样点下去那半秒里
 /// 按钮下沿还直着、浮层上沿已经圆回来，接缝处会错开一拍。
-fn popup_corner_radius(open: bool, radius: CornerRadius) -> CornerRadius {
-    if open {
+///
+/// 浮层翻到按钮上方时，接缝换到了浮层的**下沿**，要削的也就是下面那两角。
+fn popup_corner_radius(open: bool, above: bool, radius: CornerRadius) -> CornerRadius {
+    if !open {
+        return radius;
+    }
+    if above {
+        CornerRadius {
+            sw: 0,
+            se: 0,
+            ..radius
+        }
+    } else {
         CornerRadius {
             nw: 0,
             ne: 0,
             ..radius
         }
-    } else {
-        radius
     }
+}
+
+/// 浮层长在按钮的哪一侧。
+///
+/// 页面底部的下拉框（资源下载的「每页」）下面已经没有位置了，egui 会把浮层
+/// 顶到按钮上方；可动画还按「从下沿拉出来」走，接缝、削角、滑入方向全是反的，
+/// 看着就像浮层从按钮里倒着长出来。所以方向得先定下来，动画再跟着走。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Below,
+    Above,
+}
+
+impl Side {
+    /// 贴着按钮的那条边（也是浮层「从框里拉出来」的裁剪线）。
+    fn seam(self, button: Rect) -> f32 {
+        match self {
+            Side::Below => button.bottom(),
+            Side::Above => button.top(),
+        }
+    }
+
+    fn pivot(self) -> egui::Align2 {
+        match self {
+            Side::Below => egui::Align2::LEFT_TOP,
+            Side::Above => egui::Align2::LEFT_BOTTOM,
+        }
+    }
+}
+
+/// 下拉框大概能撑多高。
+///
+/// 只看滚动区的上限：菜单项少的时候浮层比这矮，按上限算最多是「本来放得下
+/// 却翻上去了」；反过来估小了会在底部露出一截被窗口切掉的菜单，那才是真的
+/// 点不着。宁可多翻一次。
+fn menu_height_hint(ui: &Ui) -> f32 {
+    ui.spacing().combo_height + ui.spacing().menu_margin.sum().y
+}
+
+/// 浮层该不该翻到按钮上方。
+///
+/// 下面放不下、上面放得下才翻；两边都放不下（窗口本来就比菜单矮）就留在下面，
+/// 让滚动区自己去截 —— 翻上去也一样截，至少朝下的方向是玩家习惯的。
+fn flip_up(button: Rect, screen: Rect, height: f32) -> bool {
+    let below = screen.bottom() - button.bottom();
+    let above = button.top() - screen.top();
+    below < height && above > below
 }
 
 fn combo_impl(
@@ -2101,7 +2366,32 @@ fn combo_impl(
         .unwrap_or(0.0);
     let seam_square = open || prev_t > 0.004;
 
-    let response = combo_button(ui, selected_text.into(), width, open, seam_square, centered);
+    // 浮层往哪边长，按钮画之前就得知道 —— 削平的是**接缝那一侧**的两个角：
+    // 往下弹削下沿，翻上去削上沿。这一步原来放在按钮之后，于是翻上去时按钮
+    // 还是照旧削下沿、上沿留圆角，接缝处就露出一道月牙。
+    //
+    // 浮层多高要等画完才知道，所以先拿上一次展开时量到的高度；没量过就按
+    // 滚动区上限估一个。估高了最多多翻一次，估矮了会在窗口底边露半截菜单。
+    let height_id = button_id.with("combo-height");
+    let last_height = ctx
+        .data(|d| d.get_temp::<f32>(height_id))
+        .unwrap_or_else(|| menu_height_hint(ui));
+    // 箭头翻到哪儿，跟着浮层这一帧之前的进度走：按钮在浮层之前画，
+    // 这一帧的进度还没算出来。收起时 `prev_t` 从 1 落回 0，箭头正好一路翻回去。
+    let arrow_open = if open { 1.0 } else { prev_t.clamp(0.0, 1.0) };
+    // 方向由按钮自己算：得先按真实尺寸把它摆出来，才知道它离窗口底边多远。
+    let (response, side) = combo_button(
+        ui,
+        selected_text.into(),
+        width,
+        ComboLook {
+            open,
+            seam_square,
+            arrow_open,
+            centered,
+        },
+        last_height,
+    );
 
     if response.clicked() {
         // 点按钮永远是「开 / 关」。
@@ -2115,23 +2405,28 @@ fn combo_impl(
     ctx.data_mut(|d| d.insert_temp(open_id, open));
 
     // 每帧都要推进一次，哪怕已经收起：最后那几帧全靠它把弹出层画完。
-    // 紧贴按钮下沿：留缝的话浮层像悬在半空，从框里拉出来的感觉就断了。
-    let pos = response.rect.left_bottom();
+    // 紧贴按钮那条边：留缝的话浮层像悬在半空，从框里拉出来的感觉就断了。
+    //
+    // 按钮贴着窗口下沿时下面没有位置了，浮层翻到按钮上方去 —— 否则 egui 会
+    // 把它硬顶上去，而动画还按「从下沿拉出来」走，接缝和滑入方向全反着。
+    // 方向由按钮自己定（它知道自己的真实矩形），这里只管照着画。
+    let pos = Pos2::new(response.rect.left(), side.seam(response.rect));
     let layer = SpringLayer::new(area_id, anim_id, open, pos)
-        .pivot(Align2::LEFT_TOP)
+        .pivot(side.pivot())
         .width(width)
-        // 从按钮下沿那条线后面拉出来，而不是悬在缝里淡入。
-        .pull_from(response.rect.bottom(), true);
+        // 从按钮那条边后面拉出来，而不是悬在缝里淡入。
+        .pull_from(side.seam(response.rect), side == Side::Below);
     spring_layer(&ctx, layer, |ui| {
         egui::containers::menu::menu_style(ui.style_mut());
-        // 上沿两个角削平，和按钮的下沿对齐成一条直线：两块拼在一起才像同一个
+        // 接缝那侧两个角削平，和按钮的边对齐成一条直线：两块拼在一起才像同一个
         // 控件展开，各自留圆角就露出「两个东西」。收起时也照样削着 —— 浮层还在
-        // 往上收，一圆回来接缝就断，两侧还会翘出两枚小三角。
+        // 往回收，一圆回来接缝就断，两侧还会翘出两枚小三角。
         let corner = popup_corner_radius(
             seam_square,
+            side == Side::Above,
             ui.style().visuals.menu_corner_radius,
         );
-        egui::Frame::popup(ui.style())
+        let frame = egui::Frame::popup(ui.style())
             .corner_radius(corner)
             .show(ui, |ui| {
                 // 弹出层至少和按钮一样宽。左右各扣掉菜单边距和一道描边 ——
@@ -2147,6 +2442,9 @@ fn combo_impl(
                         menu_contents(ui);
                     });
             });
+        // 量下这一帧浮层多高，下一帧翻不翻上去就按它算 —— 估的那个数
+        // 是按滚动区上限来的，菜单项少的时候会把本来放得下的浮层翻上去。
+        ctx.data_mut(|d| d.insert_temp(height_id, frame.response.rect.height()));
     });
 
     response
@@ -2415,23 +2713,55 @@ pub fn combo_value<T: PartialEq + Clone>(ui: &mut Ui, current: &mut T, value: T,
     response
 }
 
-/// `combo` 的那颗按钮：白底细边，右边一枚小三角，样子和 `ComboBox` 一模一样。
+/// 按钮里文字与右端箭头之间那道缝。
+///
+/// 原来只是把 `icon_width` 从可用宽度里减掉，剩下的全给文字，于是窄按钮上
+/// （资源下载页那个「每页 20」只有 52 宽）两者刚好贴在一起，箭头几乎压在数字上。
+/// 缝写成一个常量，宽度够不够一眼能看出来。
+///
+/// 放在模块级而不是函数里：宽度公式和验证它的用例得用同一个数，
+/// 各写一份的话，改了实现忘了改用例，用例就会「通过」却验错了东西。
+const ARROW_GAP: f32 = 7.0;
+
+/// `combo` 的那颗按钮：白底细边，右边一枚小箭头，样子和 `ComboBox` 一模一样。
 ///
 /// `centered` 时字落在按钮正中；否则照旧从左边距起笔。
 ///
 /// `seam_square` 说下沿要不要削平：不光是展开时，收起动画没走完之前也得削着。
 /// 浮层还在下面、按钮下沿已经圆回去的话，接缝两侧会露出两枚小三角。
+///
+/// `arrow_open` 是右端那枚箭头的展开程度（0 = 朝下、1 = 朝上）。它取的是
+/// **上一帧**的浮层进度：按钮画在浮层之前，这一帧的进度还没算出来。
+/// 一帧的滞后在 0.17 秒的动画里看不出来，而箭头跟着真实进度连续翻面，
+/// 比「点一下就从下跳到上」自然得多。
+/// 下拉框按钮这一帧的外观：开没开、接缝削不削、箭头翻到哪儿。
+///
+/// 攒成一个结构体是因为这些数总是同进同出，一个一个摆成参数的话，
+/// 八个位置参数读起来全是 bool，调用处谁在哪儿都看不出来。
+#[derive(Clone, Copy, Debug)]
+struct ComboLook {
+    open: bool,
+    seam_square: bool,
+    arrow_open: f32,
+    centered: bool,
+}
+
 fn combo_button(
     ui: &mut Ui,
     text: egui::WidgetText,
     width: f32,
-    open: bool,
-    seam_square: bool,
-    centered: bool,
-) -> Response {
+    look: ComboLook,
+    popup_height: f32,
+) -> (Response, Side) {
+    let ComboLook {
+        open,
+        seam_square,
+        arrow_open,
+        centered,
+    } = look;
     let pad = ui.spacing().button_padding;
     let arrow_w = ui.spacing().icon_width;
-    let inner_w = (width - pad.x * 2.0 - arrow_w).max(24.0);
+    let inner_w = (width - pad.x * 2.0 - arrow_w - ARROW_GAP).max(20.0);
 
     // 先按不换行量一遍：文字比给定宽度短，按钮就跟着文字长；
     // 长了才截断，行高才不会因为换行而变。
@@ -2453,10 +2783,17 @@ fn combo_button(
     };
 
     let size = Vec2::new(
-        (pad.x * 2.0 + galley.size().x + arrow_w).max(width),
+        (pad.x * 2.0 + galley.size().x + ARROW_GAP + arrow_w).max(width),
         (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    // 浮层往哪边长：按钮摆好之后才知道它离窗口底边多远。
+    let side = if flip_up(rect, ui.ctx().content_rect(), popup_height) {
+        Side::Above
+    } else {
+        Side::Below
+    };
 
     let visuals = if open {
         ui.style().visuals.widgets.open
@@ -2464,13 +2801,21 @@ fn combo_button(
         *ui.style().interact(&response)
     };
 
-    // 接缝没散之前把下沿两个角削平：浮层就贴在这条边上，留圆角会在接缝处
-    // 露出两道月牙形的缺口，看着像「浮层掉在按钮下面」而不是「从框里长出来」。
+    // 接缝没散之前把**接缝那一侧**的两个角削平：浮层往下弹时贴的是按钮下沿，
+    // 翻上去时贴的是上沿。留圆角会在接缝处露出两道月牙形的缺口，看着像
+    // 「浮层掉在按钮旁边」而不是「从框里长出来」。
     let corner = if seam_square {
-        CornerRadius {
-            sw: 0,
-            se: 0,
-            ..visuals.corner_radius
+        match side {
+            Side::Below => CornerRadius {
+                sw: 0,
+                se: 0,
+                ..visuals.corner_radius
+            },
+            Side::Above => CornerRadius {
+                nw: 0,
+                ne: 0,
+                ..visuals.corner_radius
+            },
         }
     } else {
         visuals.corner_radius
@@ -2486,9 +2831,9 @@ fn combo_button(
     );
 
     let text_left = if centered {
-        // 居中的是**文字区**（右边那截留给三角），不是整颗按钮：拿整颗按钮
-        // 的中线去对，字长的时候会一头撞上三角。宽了就退回左边距起笔再截断，
-        // 不然截断后剩下的那截会被裁掉脑袋。
+        // 居中的是**文字区**（右边那截留给箭头和它的缝），不是整颗按钮：
+        // 拿整颗按钮的中线去对，字长的时候会一头撞上箭头。宽了就退回左边距
+        // 起笔再截断，不然截断后剩下的那截会被裁掉脑袋。
         (rect.left() + pad.x + (inner_w - galley.size().x) * 0.5).max(rect.left() + pad.x)
     } else {
         rect.left() + pad.x
@@ -2502,22 +2847,22 @@ fn combo_button(
         .with_clip_rect(text_clip)
         .galley(text_pos, galley, visuals.fg_stroke.color);
 
-    // 小三角照抄 egui 的 `paint_default_icon`：宽 0.7、高 0.45 的居中三角。
+    // 右端那枚箭头用折线画，而不是 egui 默认的实心小三角：
+    // 它要跟着浮层的展开进度一路翻面，实心三角只能整块旋转，
+    // 转起来像一枚在原地打滚的图钉；折线箭头能像 `chevron_glyph` 那样
+    // 把尖端从下方挪到上方，中途那几帧是「正在翻」而不是「正在转」。
     let arrow_rect = Rect::from_center_size(
         Pos2::new(rect.right() - pad.x - arrow_w * 0.5, rect.center().y),
         Vec2::splat(arrow_w),
     );
-    let triangle = Rect::from_center_size(
+    chevron_glyph(
+        painter,
         arrow_rect.center(),
-        Vec2::new(arrow_rect.width() * 0.7, arrow_rect.height() * 0.45),
-    );
-    painter.add(Shape::rotated_triangle(
-        triangle,
-        0.0,
+        arrow_open,
         visuals.fg_stroke.color,
-    ));
+    );
 
-    response
+    (response, side)
 }
 
 /// 账户头像：有皮肤就画那张脸，没有就画个首字母占位。
@@ -2774,17 +3119,38 @@ pub fn text_button(ui: &mut Ui, text: &str, selected: bool) -> Response {
     hand(response)
 }
 
+/// 开关拨动的时长（秒）。
+///
+/// 再快就只剩「跳一下」，看不出弹回来的那半下；0.30 秒够圆点冲到头的时候
+/// 往回蹭一截，又不会让人以为卡住了。
+pub const SWITCH_ANIM_SECS: f32 = 0.30;
+
+/// 开关的弹性曲线：前段冲得快，末端冲过头一点再收回来。
+///
+/// 形状就是 `egui::emath::easing::back_out`（`1 + (S+1)u³ + S·u²`，`u = t-1`），
+/// 只是把过冲系数 S 从 1.7 抬到 2.2：开关的行程只有 15px，1.7 那点点过冲肉眼
+/// 看不出来，2.2 的峰值约 15%（2.3px），刚好让圆点顶到沟槽边上再退回来。
+/// 见 `the_switch_bounce_overshoots_then_settles`。
+fn switch_bounce(t: f32) -> f32 {
+    const S: f32 = 2.2;
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    (1.0 + (S + 1.0) * t * t * t + S * t * t).clamp(-0.5, 1.5)
+}
+
 /// 一个开关：左边是文字，右边是沟槽 + 圆点。
 ///
 /// 这一版只画，不改值——调用方拿到 `clicked()` 自己去处理。因为用在
 /// 「按下去就不可逆」的地方，得先弹确认框，不能让开关自己先翻过去。
 ///
-/// `on` 就是当前显示的样子：确认之前它不会因为点了就动。
+/// `on` 就是当前显示的样子：确认之前它不会因为点了就动。真翻了，圆点会带着
+/// 一点过冲弹过去，沟槽底色跟着从灰到强调色一起走 —— 方向和收尾都交给
+/// `animate_bool_with_time_and_easing`，关掉动画时则一步到位。
 pub fn switch(ui: &mut Ui, text: &str, on: bool, enabled: bool) -> Response {
     const TRACK_W: f32 = 34.0;
     const TRACK_H: f32 = 19.0;
     const KNOB: f32 = 15.0;
     const ROW_H: f32 = 26.0;
+    const KNOB_INSET: f32 = 2.0;
 
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
@@ -2795,27 +3161,50 @@ pub fn switch(ui: &mut Ui, text: &str, on: bool, enabled: bool) -> Response {
         ui.interact(rect, response.id, Sense::hover())
     };
 
+    // 圆点走到哪一档：0 在左（关）、1 在右（开），途中会略微越过这两头。
+    //
+    // 只在「会动」的时候问动画管理器要值：过渡动画关掉、或者开关本身不可点，
+    // 都直接取目标档，否则这一帧还会停在曲线的半路上，等于没关掉动画。
+    let travel = if enabled && animations_on() {
+        ui.ctx().animate_bool_with_time_and_easing(
+            response.id.with("switch-travel"),
+            on,
+            SWITCH_ANIM_SECS,
+            switch_bounce,
+        )
+    } else if on {
+        1.0
+    } else {
+        0.0
+    };
+
     let track = Rect::from_min_size(
         Pos2::new(rect.right() - TRACK_W, rect.center().y - TRACK_H / 2.0),
         Vec2::new(TRACK_W, TRACK_H),
     );
+    // 底色用钳住的进度：过冲那两像素不该让颜色越过目标色再退回来。
+    let settled = travel.clamp(0.0, 1.0);
     let fill = if !enabled {
         Color32::from_rgb(0xE6, 0xEC, 0xF3)
-    } else if on {
-        accent_fill()
-    } else if response.hovered() {
-        Color32::from_rgb(0xC9, 0xD6, 0xE4)
     } else {
-        Color32::from_rgb(0xDD, 0xE5, 0xEF)
+        let off = if response.hovered() {
+            Color32::from_rgb(0xC9, 0xD6, 0xE4)
+        } else {
+            Color32::from_rgb(0xDD, 0xE5, 0xEF)
+        };
+        mix_color(off, accent_fill(), settled)
     };
     ui.painter()
         .rect_filled(track, CornerRadius::same((TRACK_H / 2.0) as u8), fill);
 
-    let knob_x = if on {
-        track.right() - KNOB / 2.0 - 2.0
-    } else {
-        track.left() + KNOB / 2.0 + 2.0
-    };
+    // 两头的落位各留 2px 边，过冲时再钳回「圆点刚好贴着沟槽内沿」：
+    // 曲线会越过目标一点点，但圆点绝不能从胶囊里探出头去。
+    let left_x = track.left() + KNOB / 2.0 + KNOB_INSET;
+    let right_x = track.right() - KNOB / 2.0 - KNOB_INSET;
+    let knob_x = (left_x + (right_x - left_x) * travel).clamp(
+        track.left() + KNOB / 2.0,
+        track.right() - KNOB / 2.0,
+    );
     ui.painter().circle_filled(
         Pos2::new(knob_x, track.center().y),
         KNOB / 2.0,
@@ -2849,6 +3238,66 @@ pub fn switch(ui: &mut Ui, text: &str, on: bool, enabled: bool) -> Response {
 /// 再长就像在拖影，再短就只剩「闪一下」——0.18 秒刚好够眼睛跟上它去了哪一行。
 pub const NAV_SLIDE_SECS: f32 = 0.18;
 
+// ---- 启动入场 ----
+
+/// 启动时那三块（侧栏、版本卡片、右下按钮）一起弹出来的时长（秒）。
+///
+/// 三块同时起跑、同时落位，所以只有一个时长。
+///
+/// 0.9 秒：原先 0.5 秒，配上三次缓出之后**真正在动的时间只有头 0.25 秒**——
+/// 剩下那截位移已经走掉九成，眼睛只看到「唰一下就到了」。拉长之后起手慢下来，
+/// 才看得出是从侧边推出来、从上面落下来的。再长（1.2 以上）尾巴会拖得发闷，
+/// 玩家会以为启动器卡住。
+pub const INTRO_SECS: f32 = 0.9;
+
+/// 启动入场这一刻的进度：0 = 还在起点，1 = 到位，None = 早就演完了。
+///
+/// 播完就把时间戳抹掉：之后每帧都返回 None，调用方直接走普通画法，
+/// 不再为了一次性动画反复算补间。
+pub fn intro_progress(
+    slot: &mut Option<std::time::Instant>,
+    animate: bool,
+    ctx: &egui::Context,
+) -> Option<f32> {
+    if !animate {
+        *slot = None;
+        return None;
+    }
+    let elapsed = slot.as_ref()?.elapsed().as_secs_f32();
+    if elapsed >= INTRO_SECS {
+        *slot = None;
+        return None;
+    }
+    ctx.request_repaint();
+    Some((elapsed / INTRO_SECS).clamp(0.0, 1.0))
+}
+
+/// 入场位移：从 `from` 处滑到原位。
+///
+/// 三次缓出，和页头横移同一支曲线 —— 起步快、尾巴慢慢收，落位那一下不会
+/// 像被按了暂停。
+pub fn intro_offset(progress: f32, from: Vec2) -> Vec2 {
+    let t = progress.clamp(0.0, 1.0);
+    let rest = 1.0 - t;
+    from * (rest * rest * rest)
+}
+
+/// 把一块内容画成「从 `from` 处滑到位」：`progress` 为 None 时就是普通画法。
+///
+/// 位移交给 `with_visual_transform`：只挪画出来的东西，点击区域留在原位。
+/// 入场只演开头那一下，这段时间里点不到正在飞的那一块，比让点击区跟着飞更不容易出错。
+pub fn intro_slide<R>(
+    ui: &mut Ui,
+    progress: Option<f32>,
+    from: Vec2,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let Some(progress) = progress else {
+        return add(ui);
+    };
+    let shift = egui::emath::TSTransform::from_translation(intro_offset(progress, from));
+    ui.with_visual_transform(shift, add).inner
+}
 // ---- 列表逐行进场 ----
 //
 // 版本列表、下载版本、资源下载三个列表共用这一套：每行按序号排队淡入，
@@ -3624,9 +4073,16 @@ pub fn account_chip(
     skin: Option<&egui::TextureHandle>,
 ) -> Response {
     let font = FontId::new(12.0, egui::FontFamily::Proportional);
-    let galley =
-        ui.painter()
-            .layout_no_wrap(name.to_owned(), font, if muted { TEXT_WEAK } else { TEXT });
+    // 名字压在顶栏上：颜色跟着顶栏走（实心主题色时按对比度挑，
+    // 白底透壁纸时退回正文色），未配置那种「淡一点」靠半透明实现。
+    let base_ink = titlebar_ink();
+    let ink = if muted {
+        let [r, g, b, _] = base_ink.to_array();
+        Color32::from_rgba_unmultiplied(r, g, b, 170)
+    } else {
+        base_ink
+    };
+    let galley = ui.painter().layout_no_wrap(name.to_owned(), font, ink);
     // 高度 28：比窗口按钮（26）略高一点，视觉上它才是这一段的「主」。
     let height = 28.0;
     let width = galley.size().x + height + 10.0;
@@ -3638,17 +4094,19 @@ pub fn account_chip(
     // 外壳却圆成半圆，两者放在一起就是一个圆肚里嵌着一块方砖，很不协调。
     // 6px 让外框也跟着"只是磨了个角"，跟头像属于同一族弧度。
     const CHIP_ROUNDING: u8 = 6;
-    let fill = if response.hovered() {
-        CARD_HOVER
-    } else {
-        PANEL
+    // 胶囊是「浮在主题色上的一层膜」：亮主题色上蒙一层白，深主题色上蒙一层黑。
+    // 一律用白的话，白色/黄色主题下等于什么都没有，胶囊会消失。
+    let veil = |a: u8| {
+        let [r, g, b, _] = titlebar_ink().to_array();
+        Color32::from_rgba_unmultiplied(r, g, b, a)
     };
+    let fill = if response.hovered() { veil(46) } else { veil(24) };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(CHIP_ROUNDING), fill);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(CHIP_ROUNDING),
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, veil(60)),
         StrokeKind::Inside,
     );
 
@@ -3664,8 +4122,7 @@ pub fn account_chip(
         avatar.right() + 6.0,
         rect.center().y - galley.size().y / 2.0,
     );
-    ui.painter()
-        .galley(text_pos, galley, if muted { TEXT_WEAK } else { TEXT });
+    ui.painter().galley(text_pos, galley, ink);
 
     hand(response)
 }
@@ -3683,11 +4140,15 @@ pub fn window_button(ui: &mut Ui, icon: WindowIcon, is_close: bool) -> Response 
     let size = Vec2::new(36.0, 26.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
+    // 这些键的配色得跟着顶栏走：实心主题色时按对比度挑墨色，白底透壁纸
+    // 时退回正文色；悬停铺一层同色的半透明（关闭键仍走红，跟系统一致）。
     if response.hovered() {
         let fill = if is_close {
             DANGER
         } else {
-            Color32::from_rgb(0xEE, 0xF2, 0xF7)
+            // 悬停底色跟着墨色走：深色主题色上不能铺白（看不见）。
+            let [r, g, b, _] = titlebar_ink().to_array();
+            Color32::from_rgba_unmultiplied(r, g, b, 34)
         };
         ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
     }
@@ -3695,7 +4156,7 @@ pub fn window_button(ui: &mut Ui, icon: WindowIcon, is_close: bool) -> Response 
     let color = if response.hovered() && is_close {
         Color32::WHITE
     } else {
-        TEXT_WEAK
+        titlebar_ink()
     };
     let c = rect.center();
     let stroke = Stroke::new(1.3, color);
@@ -3747,13 +4208,92 @@ mod tests {
             background: 110,
             card: 140,
         });
-        assert_eq!(panel_titlebar(), PANEL);
+        // 顶栏是主题色、且不依赖壁纸开关：它永远实心。
+        assert_eq!(panel_titlebar(), accent_fill());
+        assert_eq!(panel_titlebar().a(), 255);
         assert_eq!(panel(), PANEL);
         assert_eq!(bg_bottom(), BG_BOTTOM);
         assert_eq!(card_fill(), CARD);
-        assert_eq!(panel_titlebar().a(), 255);
 
         with_a_wallpaper_each_panel_keeps_its_own_alpha();
+    }
+
+    /// 下拉框右端那枚箭头，要靠尖端位置表达「朝下 / 朝上」。
+    ///
+    /// 收起时尖端必须在中心之下（箭头朝下），展开时在上（朝上）；
+    /// 中途那一下必须穿过中心附近 —— 穿不过去就是「跳到另一边」而不是翻面。
+    #[test]
+    fn the_combo_chevron_flips_through_its_own_centre() {
+        let c = Pos2::new(100.0, 50.0);
+        let (closed_tip, _, _) = chevron_points(c, 0.0);
+        let (open_tip, _, _) = chevron_points(c, 1.0);
+        assert!(closed_tip.y > c.y, "收起时尖端该在中心之下");
+        assert!(open_tip.y < c.y, "展开时尖端该在中心之上");
+
+        let (mid_tip, _, _) = chevron_points(c, 0.5);
+        assert!(
+            (mid_tip.y - c.y).abs() < 0.01,
+            "走到一半时尖端应当正好穿过中心，实际 {}",
+            mid_tip.y
+        );
+
+        // 越界要钳住：进度是动画算出来的，偶尔会溢出一点点。
+        let (over_tip, _, _) = chevron_points(c, 2.0);
+        let (under_tip, _, _) = chevron_points(c, -1.0);
+        assert!((over_tip.y - open_tip.y).abs() < 1e-6);
+        assert!((under_tip.y - closed_tip.y).abs() < 1e-6);
+    }
+
+    /// 入场位移是单调收敛的：起点满偏移，终点必须精确落在 0。
+    ///
+    /// 落位那一帧差几个像素，卡片和按钮就会永远差一点点没对齐；
+    /// 这条用例盯的就是那个尾巴。
+    #[test]
+    fn the_intro_slide_ends_exactly_in_place() {
+        let from = Vec2::new(-146.0, 0.0);
+        let start = intro_offset(0.0, from);
+        assert!((start - from).length() < 0.01, "起点该是完全偏移，实际 {start:?}");
+        let end = intro_offset(1.0, from);
+        assert!(end.length() < 1e-6, "终点必须归零，实际 {end:?}");
+        // 中途单调变小：不许先冲过头再回来（那会看着弹一下）。
+        let mut prev = start.length();
+        for step in 1..=10 {
+            let now = intro_offset(step as f32 / 10.0, from).length();
+            assert!(now <= prev + 1e-6, "第 {step} 步位移变大了：{prev} -> {now}");
+            prev = now;
+        }
+    }
+
+    /// 关掉动画时一帧都不播：`intro_progress` 要立刻返回 None。
+    #[test]
+    fn the_intro_stays_silent_when_animations_are_off() {
+        let ctx = egui::Context::default();
+        let mut slot = Some(std::time::Instant::now());
+        assert!(intro_progress(&mut slot, false, &ctx).is_none());
+        assert!(slot.is_none(), "关掉动画时要把时间戳抹掉，别留着下帧再算");
+    }
+
+    /// 顶栏是实心主题色，压在它上面的字必须每套主题都读得清。
+    ///
+    /// 这条用例把十六种主题挨个走一遍，算 [`ink_on_accent`] 与 [`accent_fill`]
+    /// 的对比度。4.5:1 是 WCAG AA 对小字的门槛；挑色逻辑要是退化成「一律白色」，
+    /// 黄色那套会掉到 1.4:1，这条用例会当场失败。
+    #[test]
+    fn every_theme_keeps_the_title_bar_text_readable() {
+        for color in aicraft_core::settings::ThemeColor::ALL {
+            ACTIVE_THEME.store(accent_index(color), Ordering::Relaxed);
+            let ink = ink_on_accent();
+            let fill = accent_fill();
+            let ratio = contrast_ratio(ink, fill);
+            assert!(
+                ratio >= 4.5,
+                "{:?} 上顶栏文字对比度只有 {:.2}:1",
+                color,
+                ratio
+            );
+        }
+        // 收尾：还原成默认色，别影响同进程里别的用例。
+        ACTIVE_THEME.store(0, Ordering::Relaxed);
     }
 
     /// 跟上面那个用例共用同一组全局原子量，所以并到同一个测试里跑：
@@ -3765,8 +4305,10 @@ mod tests {
             background: 160,
             card: 240,
         });
-        // 顶栏与侧栏共用一根滑杆：读的是同一个原子量。
-        assert_eq!(panel_titlebar().a(), 200);
+        // 顶栏不跟滑杆走了：它压成实心主题色，有没有壁纸都一样。
+        assert_eq!(panel_titlebar(), accent_fill());
+        assert_eq!(panel_titlebar().a(), 255);
+        // 侧栏仍旧跟着那根滑杆。
         assert_eq!(panel().a(), 200);
         assert_eq!(bg_bottom().a(), 160);
         assert_eq!(card_fill().a(), 240);
@@ -3775,6 +4317,65 @@ mod tests {
         // 收尾：把全局状态还原，免得影响同进程里别的用例。
         set_wallpaper(false);
         set_alphas(aicraft_core::settings::UiAlphas::default());
+        with_a_transparent_titlebar_the_wallpaper_shows_through();
+        the_translucent_title_bar_stays_readable_on_any_wallpaper();
+    }
+
+    /// 勾了「透明标题栏」之后：顶栏跟着那根滑杆透，但不会透到墨色压不住字。
+    ///
+    /// 跟上面两个用例共用同一组全局原子量，所以并进同一条链路跑 ——
+    /// `cargo test` 默认多线程，几个用例同时改全局状态会互相踩。
+    fn with_a_transparent_titlebar_the_wallpaper_shows_through() {
+        set_wallpaper(true);
+        set_alphas(aicraft_core::settings::UiAlphas {
+            chrome: 200,
+            background: 160,
+            card: 240,
+        });
+        set_transparent_titlebar(true);
+        // 滑杆 200 比封底实，就按滑杆来：换成跟侧栏一样的半透明白，
+        // 壁纸从底下透上来。比的是「同一支色换成这个 alpha」——Color32
+        // 是预乘的，直接比 RGB 会看到被 alpha 缩过的值，那不是换了颜色。
+        assert_eq!(panel_titlebar(), with_alpha(PANEL, 200));
+        // 白底透壁纸之后，字不能再是「主题色上最清楚的那个」：
+        // 薄荷绿主题会挑白字，压在亮壁纸透上来的白雾上就没了。
+        assert_eq!(titlebar_ink(), TEXT);
+
+        // 把滑杆拉到最透，顶栏也得留住封底 —— 否则窗口按钮没地方落脚。
+        set_alphas(aicraft_core::settings::UiAlphas {
+            chrome: 0,
+            background: 160,
+            card: 240,
+        });
+        assert_eq!(panel_titlebar().a(), TITLEBAR_MIN_ALPHA);
+
+        // 没背景图时，勾了也白勾：底下没图可透，得退回实心，
+        // 墨色也跟着回到「压在主题色上」那一套。
+        set_wallpaper(false);
+        assert_eq!(panel_titlebar(), accent_fill());
+        assert_eq!(titlebar_ink(), ink_on_accent());
+
+        // 收尾：把全局状态还原，免得影响同进程里别的用例。
+        set_transparent_titlebar(false);
+        set_alphas(aicraft_core::settings::UiAlphas::default());
+        set_wallpaper(false);
+    }
+
+    /// 半透明顶栏最坏的情况：底下压着一张纯黑壁纸。
+    ///
+    /// 这时合成出来的底色就是那层白自己被 alpha 缩过的样子，是顶栏
+    /// 能遇到的最暗的底。正文色压在这上面还得过 4.5:1，否则深色壁纸
+    /// 下标题就糊了 —— [`TITLEBAR_MIN_ALPHA`] 就是按这条反推的。
+    fn the_translucent_title_bar_stays_readable_on_any_wallpaper() {
+        let bar = with_alpha(PANEL, TITLEBAR_MIN_ALPHA);
+        // Color32 是预乘的：bar 的 RGB 已经是「白 × alpha」之后的值，
+        // 直接拿它当压在纯黑上的合成结果即可。
+        let over_black = Color32::from_rgb(bar.r(), bar.g(), bar.b());
+        let ratio = contrast_ratio(TEXT, over_black);
+        assert!(
+            ratio >= 4.5,
+            "半透明顶栏压在纯黑壁纸上时，正文色只有 {ratio:.2}:1，读不清"
+        );
     }
 
     /// 无头跑一帧：把输入框摆上去，可选地送一次右键按下/抬起。
@@ -4368,14 +4969,14 @@ mod tests {
     fn the_seam_stays_square_while_the_popup_is_still_going_back() {
         // 纯函数这一层先钉死：不削的时候四角原样返回，削的时候只动上沿。
         let base = CornerRadius::same(6);
-        let round = popup_corner_radius(false, base);
+        let round = popup_corner_radius(false, false, base);
         assert_eq!(
             (round.nw, round.ne, round.sw, round.se),
             (6, 6, 6, 6),
             "不削的时候四角都该是圆的，实际 {:?}",
             round
         );
-        let squared = popup_corner_radius(true, base);
+        let squared = popup_corner_radius(true, false, base);
         assert_eq!(
             (squared.nw, squared.ne, squared.sw, squared.se),
             (0, 0, 6, 6),
@@ -4517,6 +5118,216 @@ mod tests {
             "收完之后按钮下沿得圆回来，实际 {:?}",
             settled.corner_radius
         );
+    }
+
+    /// 按钮下面放不下时，浮层得翻到上方去，而不是被窗口挤着硬顶上去。
+    #[test]
+    fn a_combo_at_the_bottom_edge_flips_up() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        // 贴着底边：下面只剩 20px，放不下 200px 的菜单，上面还有 240px。
+        let low = Rect::from_min_size(Pos2::new(10.0, 260.0), Vec2::new(120.0, 24.0));
+        assert!(flip_up(low, screen, 200.0), "底下放不下就该翻上去");
+        // 页面中段：下面放得下，老老实实往下弹。
+        let mid = Rect::from_min_size(Pos2::new(10.0, 60.0), Vec2::new(120.0, 24.0));
+        assert!(!flip_up(mid, screen, 200.0), "下面放得下就别翻");
+        // 上下一样高（正中）：翻上去也不多一块地方，就别翻。
+        let middle = Rect::from_min_size(Pos2::new(10.0, 138.0), Vec2::new(120.0, 24.0));
+        assert!(!flip_up(middle, screen, 200.0), "翻上去也不赚时别翻");
+    }
+
+    /// 真把下拉框摆到窗口底边上跑一遍：浮层得整个落在按钮上方，不越出窗口。
+    #[test]
+    fn a_combo_near_the_bottom_grows_upwards() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let mut time = 0.0_f64;
+        // 每帧都重新摆一遍按钮（egui 的布局不跨帧记），再把按钮矩形带出来。
+        let frame = |time: f64, events: Vec<egui::Event>| {
+            let mut at = Rect::NOTHING;
+            let mut id = Id::NULL;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    // 把按钮顶到窗口底边：下面只剩二十来个像素。
+                    let room = ui.available_height();
+                    ui.add_space((room - 40.0).max(0.0));
+                    let mut picked = 0;
+                    let resp = combo(ui, "bottom-combo", "20", 120.0, |ui| {
+                        for n in [5, 10, 15, 20, 50, 100] {
+                            ui.selectable_value(&mut picked, n, n.to_string());
+                        }
+                    });
+                    at = resp.rect;
+                    id = ui.make_persistent_id("bottom-combo").with("combo-popup");
+                },
+            );
+            // 无头环境没人收纹理增量，不主动清掉会 panic。
+            out.textures_delta.clear();
+            (at, id)
+        };
+        let (rect, popup_id) = frame(time, Vec::new());
+        let center = rect.center();
+        time += 0.016;
+        frame(
+            time,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        time += 0.016;
+        frame(
+            time,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..25 {
+            time += 0.016;
+            frame(time, Vec::new());
+        }
+        let popup = ctx.memory(|m| m.area_rect(popup_id)).expect("该有浮层");
+        assert!(
+            popup.bottom() <= rect.top() + 1.0,
+            "浮层该整个落在按钮上方，按钮顶 {} 浮层底 {}",
+            rect.top(),
+            popup.bottom()
+        );
+        assert!(
+            popup.top() >= screen.top() - 1.0,
+            "翻上去也不能顶出窗口，浮层顶 {}",
+            popup.top()
+        );
+    }
+
+    /// 翻上去时，按钮削平的是**上沿**两个角 —— 接缝换到上面去了。
+    ///
+    /// 早先按钮不看方向、一律削下沿，翻上去时上沿还圆着，接缝处就露出一道
+    /// 月牙形的缺口，看着像浮层和按钮各是各的。
+    #[test]
+    fn a_flipped_combo_squares_its_top_edge() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let mut frames: Vec<egui::FullOutput> = Vec::new();
+        let mut time = 0.0_f64;
+        let mut step = |time: f64, events: Vec<egui::Event>| {
+            let mut rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let room = ui.available_height();
+                    ui.add_space((room - 40.0).max(0.0));
+                    let mut picked = 0;
+                    let resp = combo(ui, "top-combo", "20", 120.0, |ui| {
+                        for n in [5, 10, 15, 20, 50, 100] {
+                            ui.selectable_value(&mut picked, n, n.to_string());
+                        }
+                    });
+                    rect = resp.rect;
+                },
+            );
+            out.textures_delta.clear();
+            frames.push(out);
+            rect
+        };
+        let rect = step(time, Vec::new());
+        let center = rect.center();
+        time += 0.016;
+        step(
+            time,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        time += 0.016;
+        step(
+            time,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..25 {
+            time += 0.016;
+            step(time, Vec::new());
+        }
+
+        // 从最后几帧里挑出按钮那一块：中心对得上、宽高也和按钮一致。
+        fn rects(shape: &Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                Shape::Rect(r) => out.push(r.clone()),
+                Shape::Vec(v) => {
+                    for s in v {
+                        rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        for clipped in &frames.last().unwrap().shapes {
+            rects(&clipped.shape, &mut all);
+        }
+        let button = all
+            .iter()
+            .find(|r| (r.rect.center() - rect.center()).length() < 1.5)
+            .expect("按钮得画出来");
+        assert_eq!(
+            (button.corner_radius.nw, button.corner_radius.ne),
+            (0, 0),
+            "翻上去时按钮上沿该是直角，实际 {:?}",
+            button.corner_radius
+        );
+        assert!(
+            button.corner_radius.sw > 0 && button.corner_radius.se > 0,
+            "下沿该保持圆角，实际 {:?}",
+            button.corner_radius
+        );
+    }
+
+    /// 翻上去时，浮层贴的是按钮的**上沿**，削平的是下沿两个角。
+    #[test]
+    fn a_flipped_popup_meets_the_button_from_above() {
+        let button = Rect::from_min_size(Pos2::new(10.0, 260.0), Vec2::new(120.0, 24.0));
+        assert_eq!(Side::Above.seam(button), button.top());
+        assert_eq!(Side::Below.seam(button), button.bottom());
+        assert_eq!(Side::Above.pivot(), Align2::LEFT_BOTTOM);
+        assert_eq!(Side::Below.pivot(), Align2::LEFT_TOP);
+
+        let radius = CornerRadius::same(6);
+        let above = popup_corner_radius(true, true, radius);
+        assert_eq!((above.sw, above.se), (0, 0), "接缝在下沿");
+        assert_eq!((above.nw, above.ne), (6, 6));
+        let below = popup_corner_radius(true, false, radius);
+        assert_eq!((below.nw, below.ne), (0, 0), "接缝在上沿");
+        // 收起途中两边都得保持削平，别圆回去。
+        assert_eq!(popup_corner_radius(true, true, radius), above);
     }
 
     /// 点一下按钮就展开、点别处就收起 —— 这套开关逻辑是手写的，得自己验。
@@ -4732,7 +5543,8 @@ mod tests {
                     rect = resp.rect;
                     let spacing = ui.spacing();
                     let pad = spacing.button_padding.x;
-                    let inner: f32 = (160.0 - pad * 2.0 - spacing.icon_width).max(24.0);
+                    let inner: f32 =
+                        (160.0 - pad * 2.0 - spacing.icon_width - ARROW_GAP).max(20.0);
                     expected = rect.left() + pad + inner * 0.5;
                 },
             );
@@ -5313,7 +6125,7 @@ mod tests {
                     time: Some(0.0),
                     ..Default::default()
                 },
-                |ui| rect = gear_button(ui, enabled).rect,
+                |ui| rect = gear_button_sized(ui, enabled, 34.0).rect,
             );
             out.textures_delta.clear();
             rect
@@ -5341,7 +6153,7 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ui| clicked |= gear_button(ui, enabled).clicked(),
+                    |ui| clicked |= gear_button_sized(ui, enabled, 34.0).clicked(),
                 );
                 out.textures_delta.clear();
             }
@@ -5524,5 +6336,153 @@ mod tests {
 
         assert_eq!(answer, Answer::Pending, "一帧都没点，不该有答案");
         assert_eq!(buttons, 2, "取消与确认两颗键都得画出来，实际 {buttons} 颗");
+    }
+
+    /// 两条开关用例都会改全局的「有没有动画」，串起来跑，免得互相踩。
+    static SWITCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 无头跑一帧开关，返回圆点的横坐标。
+    ///
+    /// 圆点是这一帧最后一个 `Shape::Circle`（沟槽是 `Rect`，文字是 `Text`），
+    /// 位置就是它的 `center.x`。没画出来就返回 `NaN`，让断言自己炸。
+    fn run_switch_frame(ctx: &egui::Context, on: bool, step: u32) -> f32 {
+        let mut knob_x = f32::NAN;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 60.0))),
+                time: Some(step as f64 * 0.016),
+                ..Default::default()
+            },
+            |ui| {
+                switch(ui, "测试开关", on, true);
+            },
+        );
+        // 不落地贴图，否则 egui 会在 drop 时抱怨有未应用的 delta。
+        out.textures_delta.clear();
+        for shape in &out.shapes {
+            if let Shape::Circle(circle) = &shape.shape {
+                knob_x = circle.center.x;
+            }
+        }
+        knob_x
+    }
+
+    /// 弹性曲线的形状：两头正好落在 0 和 1，中途明显冲过 1，然后一路收回。
+    ///
+    /// 这条只管纯函数，跑得快；真画出来的那份见
+    /// [`the_switch_knob_overshoots_then_settles`]。
+    #[test]
+    fn the_switch_bounce_overshoots_then_settles() {
+        assert_eq!(switch_bounce(0.0), 0.0, "起点必须精确落在关位");
+        assert_eq!(switch_bounce(1.0), 1.0, "终点必须精确落在开位");
+
+        let samples: Vec<f32> = (0..=200).map(|i| switch_bounce(i as f32 / 200.0)).collect();
+        let peak = samples.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(
+            peak > 1.10,
+            "要看得见「弹」，峰值至少得过 1.10，实际 {peak:.4}"
+        );
+        // 圆点只有 15px 的行程，过冲再大就从胶囊里探出去了。
+        assert!(
+            peak < 1.20,
+            "峰值压 1.20 以下，否则圆点会撞出沟槽，实际 {peak:.4}"
+        );
+
+        // 过了最高点就该一路收回，不能在末端抖。
+        let peak_at = samples.iter().position(|v| *v == peak).expect("总有峰值");
+        for pair in samples[peak_at..].windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-6,
+                "过了峰值该单调收尾，{} -> {} 又抬了头",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// 真画一帧：关变开时圆点得先冲过终点、再退回来落位。
+    ///
+    /// 这条防两种坏法：一是动画压根没接上（一帧就跳到位），二是过冲失控
+    /// （圆点顶出胶囊）。两者在真窗口里都是一闪而过，只能靠逐帧量坐标抓。
+    #[test]
+    fn the_switch_knob_overshoots_then_settles() {
+        let _guard = SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_animations(true);
+
+        let ctx = egui::Context::default();
+        // 先关着跑几帧，把动画的起点稳下来。
+        let mut start = f32::NAN;
+        for step in 0..3 {
+            start = run_switch_frame(&ctx, false, step);
+        }
+        assert!(start.is_finite(), "关位也该画出圆点来");
+
+        // 再打开，逐帧记下圆点走到哪。0.30 秒的动画，27 帧足够跑完。
+        let mut xs = Vec::new();
+        for step in 3..30 {
+            xs.push(run_switch_frame(&ctx, true, step));
+        }
+        assert!(xs.iter().all(|x| x.is_finite()), "每一帧都得有圆点");
+
+        let end = *xs.last().expect("跑过就有值");
+        let peak = xs.iter().cloned().fold(f32::MIN, f32::max);
+
+        // 关位到开位是 15px：`TRACK_W - KNOB - 2 * KNOB_INSET`。
+        assert!(
+            (end - start - 15.0).abs() < 0.51,
+            "收尾该正好挪 15px，实际 {:.2}px",
+            end - start
+        );
+        assert!(
+            peak - end > 0.5,
+            "圆点得越过终点一点才算弹，实际只多 {:.2}px",
+            peak - end
+        );
+        assert!(
+            peak - end <= 2.01,
+            "过冲最多 2px，再多就顶出沟槽了，实际 {:.2}px",
+            peak - end
+        );
+        // 冲过终点之后就只往回退，不会再往右窜第二次 —— 那才叫弹回来。
+        let peak_at = xs.iter().position(|x| *x == peak).expect("总有峰值");
+        for pair in xs[peak_at..].windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 0.01,
+                "过了峰值该一路收回，{:.2} -> {:.2} 又往右窜了",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// 「界面切换时播放过渡动画」关掉之后，开关不能还停在半路上。
+    ///
+    /// 关掉动画不是把时长缩到 0，而是干脆不问动画管理器要值 ——
+    /// 这条用例盯的就是那个分支真的走了。
+    #[test]
+    fn the_switch_lands_at_once_when_animations_are_off() {
+        let _guard = SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+
+        set_animations(true);
+        let off = run_switch_frame(&ctx, false, 0);
+        assert!(off.is_finite(), "关位也该画出圆点来");
+
+        set_animations(false);
+        let on = run_switch_frame(&ctx, true, 1);
+        let still = run_switch_frame(&ctx, true, 2);
+        set_animations(true);
+
+        assert!(
+            (on - off - 15.0).abs() < 0.01,
+            "动画关着时圆点该当帧到位，实际挪了 {:.2}px",
+            on - off
+        );
+        assert!(
+            (still - on).abs() < 0.01,
+            "到位之后就别再动了，{} -> {}",
+            on,
+            still
+        );
     }
 }

@@ -1095,7 +1095,7 @@ const ICON_SLOT_WIDTH: f32 = 40.0 + 11.0;
 /// 还没取到就画一块圆角灰底：先在列表里占住位子，等图像到了直接换上去，
 /// 免得整行文字左右横跳。取不到（jar 里没图标）时同样留这块灰底 ——
 /// 一列参差不齐的缩进比一片灰块更难看。
-fn icon_slot(ui: &mut egui::Ui, icons: &crate::icons::Cache, key: &str, ready: bool) {
+fn icon_slot(ui: &mut egui::Ui, icons: &mut crate::icons::Cache, key: &str, ready: bool) {
     // 40px：模组的图标本身就是这些图标包的名片（REI 的 9 格、architectury 的
     // 铁砧、Sodium 的草方块），26px 时只能看出「这里有个东西」。
     // 图标走 64px 纹理，缩到 40 也不糊。

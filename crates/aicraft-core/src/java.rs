@@ -101,7 +101,12 @@ pub fn console_java(path: &Path) -> PathBuf {
 
 /// 从 java 可执行文件读取版本信息。
 pub fn probe_java(java_path: &Path) -> Option<JavaRuntime> {
-    let output = crate::spawn::silent(java_path).arg("-version").output().ok()?;
+    // 一律用同目录的 `java.exe` 去问，哪怕给进来的是 `javaw.exe`。
+    // `javaw` 是窗口子系统：装坏了的 JDK（缺 `lib/jvm.cfg`、被搬过家）
+    // 会让它弹一个**没有父窗口的错误对话框**，`output()` 于是永远等下去，
+    // 整个启动器跟着卡死。`java.exe` 走控制台，同样的错误只是打一行字。
+    let probe = console_java(java_path);
+    let output = crate::spawn::silent(&probe).arg("-version").output().ok()?;
     // java -version 把版本信息写到 stderr
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -230,43 +235,149 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// 探测本机所有 Java，按安装目录去重后、按版本降序返回。
+/// 探测本机所有 Java，按版本去重后、按版本降序返回。
 ///
-/// 同一份 JDK 里 `java.exe` 和 `javaw.exe` 都在 `bin/` 下，路径不同但其实是
-/// 同一个东西；`javapath` 那种转发链接还会再指一遍。只按可执行文件路径去重
-/// 会在设置页里列出三行一模一样的「Java 25」，所以这里按**安装目录**合并：
-/// 同一目录只留一条，优先留真实路径（不是 `javapath`）、优先留 `javaw.exe`。
+/// 只扫常规位置（JAVA_HOME、PATH、常见安装目录、启动器自己下的那几个）。
+/// 玩家手工加过的路径、官方启动器自带的那份都在别处，要一并算进来请用
+/// [`detect_all_for`] —— 启动游戏和设置页都该走那一条，否则就会出现
+/// 「设置里手动选能用、自动选择找不到」这种自相矛盾。
 pub fn detect_all() -> Vec<JavaRuntime> {
-    let mut found: Vec<JavaRuntime> = Vec::new();
+    detect_all_for(None, &[])
+}
 
-    for (path, source) in candidate_paths() {
-        let mut rt = match probe_java(&path) {
-            Some(rt) => rt,
-            None => continue,
+/// 手工加进设置里的 Java，探测结果里给它的来源标签。
+pub const MANUAL_SOURCE: &str = "设置中的路径";
+
+/// 官方启动器自带的那份 Java，探测结果里给它的来源标签。
+pub const BUNDLED_SOURCE: &str = "官方启动器自带";
+
+/// 探测本机所有 Java，外加「这台机器上确实有、但常规位置扫不到」的那些。
+///
+/// 两处补充：
+///
+/// - `game_dir`：官方启动器把 Mojang 自带的运行时下在 `<游戏目录>/runtime/`
+///   里，26.x 清单指向的 `java-runtime-epsilon` 就在那儿。不扫这里，玩家
+///   明明有这份 Java，「自动选择」也看不见它。
+/// - `manual`：设置里记下的手工路径（玩家自己挑过的那几个 JDK）。以前只有
+///   设置页的列表认它们，真正启动时却把常规位置重扫一遍，于是「手动选能用、
+///   自动选找不到」—— 最气人的那种不一致。
+pub fn detect_all_for(game_dir: Option<&Path>, manual: &[PathBuf]) -> Vec<JavaRuntime> {
+    // 顺序即优先级：同一个版本撞车时，先探到的那条留下（转发链接除外）。
+    // 玩家自己挑过的那份排最前 —— 他选它，多半就是因为别处那份跑不动。
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    for path in manual {
+        if let Some(path) = normalize_java_path(path) {
+            candidates.push((path, MANUAL_SOURCE.to_string()));
+        }
+    }
+    if let Some(game_dir) = game_dir {
+        for path in bundled_runtimes(game_dir) {
+            candidates.push((path, BUNDLED_SOURCE.to_string()));
+        }
+    }
+    candidates.extend(candidate_paths());
+
+    let mut found = detect_from(candidates);
+    found.sort_by_key(|rt| std::cmp::Reverse(rt.major_version));
+    found
+}
+
+/// 把候选路径逐个问一遍版本，顺手按安装合并。
+fn detect_from(candidates: Vec<(PathBuf, String)>) -> Vec<JavaRuntime> {
+    let mut found: Vec<JavaRuntime> = Vec::new();
+    for (path, source) in candidates {
+        let Some(mut rt) = probe_java(&path) else {
+            continue;
         };
         rt.source = source;
+        merge_one(&mut found, rt);
+    }
+    found
+}
 
-        // 同一份 Java 会以多种面貌出现：`javaw.exe` 与 `java.exe` 只差文件名；
-        // `javapath\javaw.exe` 是转发链接，canonicalize 之后可能指向真实 JDK，
-        // 也可能只是同版本的另一处安装。所以按「主版本 + 完整版本串」合并，
-        // 比路径可靠得多——路径会被链接、盘符大小写、短名 8.3 搅乱。
-        let key = (rt.major_version, rt.version_string.clone());
-        if let Some(slot) = found
-            .iter()
-            .position(|k: &JavaRuntime| (k.major_version, k.version_string.clone()) == key)
-        {
+/// 并进列表：同一份 Java 只留一条，转发链接让位真实路径。
+///
+/// 同一份 Java 会以多种面貌出现：`javaw.exe` 与 `java.exe` 只差文件名；
+/// `javapath\javaw.exe` 是转发链接，canonicalize 之后可能指向真实 JDK，
+/// 也可能只是同版本的另一处安装。所以按「主版本 + 完整版本串」合并，
+/// 比路径可靠得多——路径会被链接、盘符大小写、短名 8.3 搅乱。
+fn merge_one(found: &mut Vec<JavaRuntime>, rt: JavaRuntime) {
+    let slot = found.iter().position(|k: &JavaRuntime| {
+        k.major_version == rt.major_version && k.version_string == rt.version_string
+    });
+    match slot {
+        Some(slot) => {
             // 已有的那条如果是转发链接，就让真实路径顶替它。
             let better = found[slot].is_redirector_path() && !rt.is_redirector_path();
             if better {
                 found[slot] = rt;
             }
+        }
+        None => found.push(rt),
+    }
+}
+
+/// 把「玩家给的路径」规整成能直接问版本的可执行文件。
+///
+/// 玩家点「添加 Java 路径」时挑的是 `java.exe`、`javaw.exe`，还是 JDK 根
+/// 目录，我们控制不了；设置文件也可能被人手改过。三种写法都认，认不出返回
+/// `None`，让调用方跳过而不是报错。
+pub fn normalize_java_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    for exe in ["javaw.exe", "java.exe"] {
+        let candidate = path.join("bin").join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 官方启动器下在 `<游戏目录>/runtime/` 里的那些 Java。
+///
+/// 布局是 `runtime/<组件>/<平台>/<组件>/bin/java(w).exe`，组件名随版本变
+/// （`java-runtime-delta`、`java-runtime-epsilon`…），所以不按名字猜，直接
+/// 往下找 `bin/java.exe`，深度封顶，免得在玩家自己塞进去的杂目录里空转。
+pub fn bundled_runtimes(game_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_bundled(&game_dir.join("runtime"), 0, &mut out);
+    out
+}
+
+/// `bundled_runtimes` 的递归部分。
+///
+/// 见到 `bin` 目录就把里面的可执行文件收下、不再往下走：Java 安装目录底下
+/// 还有 `lib`、`conf`、`legal` 一大堆，翻进去只是白费时间。
+fn collect_bundled(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    /// 官方布局：`runtime/<组件>/<平台>/<组件>/bin`，最深四层。
+    const MAX_DEPTH: usize = 4;
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
             continue;
         }
-        found.push(rt);
+        let is_bin = path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("bin"));
+        if !is_bin {
+            collect_bundled(&path, depth + 1, out);
+            continue;
+        }
+        for exe in ["javaw.exe", "java.exe"] {
+            let candidate = path.join(exe);
+            if candidate.is_file() {
+                out.push(candidate);
+            }
+        }
     }
-
-    found.sort_by_key(|rt| std::cmp::Reverse(rt.major_version));
-    found
 }
 
 /// 挑选 Java 的结果，附带匹配程度，供上层决定是否提示用户。
@@ -486,5 +597,70 @@ mod tests {
         let list = vec![redirector, real.clone()];
         let (r, _) = pick_java_choice(&list, 25).unwrap();
         assert_eq!(r.path, real.path);
+    }
+
+    #[test]
+    fn a_jdk_root_is_as_good_as_its_executable() {
+        let dir = crate::testutil::fresh_dir("javanorm");
+        // 目录还没建出 bin：认不出来，跳过而不是报错
+        assert!(normalize_java_path(&dir).is_none());
+
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // 只放 java.exe 时挑它
+        std::fs::write(bin.join("java.exe"), b"").unwrap();
+        assert_eq!(
+            normalize_java_path(&dir).unwrap(),
+            bin.join("java.exe"),
+            "给 JDK 根目录时要补出 bin/java.exe"
+        );
+        // 两个都在时优先 javaw.exe —— 和扫描那边的口径一致
+        std::fs::write(bin.join("javaw.exe"), b"").unwrap();
+        assert_eq!(normalize_java_path(&dir).unwrap(), bin.join("javaw.exe"));
+        // 直接给可执行文件就原样用
+        assert_eq!(
+            normalize_java_path(&bin.join("java.exe")).unwrap(),
+            bin.join("java.exe")
+        );
+    }
+
+    #[test]
+    fn the_official_runtimes_are_found_wherever_mojang_put_them() {
+        let dir = crate::testutil::fresh_dir("javabundled");
+        let game = dir.join("game");
+        // 官方布局：runtime/<组件>/<平台>/<组件>/bin/java.exe
+        let nested = game.join("runtime/java-runtime-epsilon/windows-x64/java-runtime-epsilon/bin");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("java.exe"), b"").unwrap();
+        // 另一份带 javaw 的（Delta 那代）
+        let delta = game.join("runtime/java-runtime-delta/windows-x64/java-runtime-delta/bin");
+        std::fs::create_dir_all(&delta).unwrap();
+        std::fs::write(delta.join("javaw.exe"), b"").unwrap();
+        // 陷阱：不在 bin/ 里的同名文件不算 Java
+        std::fs::write(game.join("runtime/java.exe"), b"").unwrap();
+
+        let mut found = bundled_runtimes(&game);
+        found.sort();
+        let mut want = vec![nested.join("java.exe"), delta.join("javaw.exe")];
+        want.sort();
+        assert_eq!(found, want);
+        // 没有 runtime 目录时安静地返回空表
+        assert!(bundled_runtimes(&dir.join("nope")).is_empty());
+    }
+
+    #[test]
+    fn a_hand_picked_java_wins_over_the_one_found_by_scanning() {
+        // 手工路径排在最前面：同版本撞车时，玩家自己选的那份不能被顶掉。
+        let mut found = Vec::new();
+        let mut manual = rt(21);
+        manual.path = PathBuf::from(r"D:\Java\jdk-21\bin\javaw.exe");
+        manual.source = MANUAL_SOURCE.to_string();
+        merge_one(&mut found, manual.clone());
+        merge_one(&mut found, rt(21));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, manual.path);
+        // 不同版本的照常各占一行，并且不会被降序打乱以外的东西动到
+        merge_one(&mut found, rt(17));
+        assert_eq!(found.len(), 2);
     }
 }
