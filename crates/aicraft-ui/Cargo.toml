@@ -2,7 +2,7 @@
 
 [package]
 name = "aicraft-ui"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 # 跟 core 不一样：eframe / egui 0.37 自己就要求 1.95，写低了解析依赖时
 # cargo 会直接拒绝构建。core 与 cli 仍然是 1.75（它们零外部依赖）。
