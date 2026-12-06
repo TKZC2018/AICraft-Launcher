@@ -53,7 +53,7 @@ pub fn icon_path(entries: &[ZipEntry], read: &dyn Fn(&ZipEntry) -> Option<Vec<u8
 /// 返回的是**原始图片字节**（png / jpg / webp 都有可能），交给调用方解码。
 pub fn from_jar(jar: &Path) -> io::Result<Option<Vec<u8>>> {
     let entries = natives::read_zip_entries(jar)?;
-    let read = |entry: &ZipEntry| entry.read_data(jar).ok();
+    let read = |entry: &ZipEntry| entry.read_data_within(jar, MAX_ICON_BYTES).ok();
     let Some(path) = icon_path(&entries, &read) else {
         return Ok(None);
     };
@@ -63,7 +63,7 @@ pub fn from_jar(jar: &Path) -> io::Result<Option<Vec<u8>>> {
     if entry.uncompressed_size > MAX_ICON_BYTES {
         return Ok(None);
     }
-    let Ok(bytes) = entry.read_data(jar) else {
+    let Ok(bytes) = entry.read_data_within(jar, MAX_ICON_BYTES) else {
         return Ok(None);
     };
     Ok(Some(bytes))

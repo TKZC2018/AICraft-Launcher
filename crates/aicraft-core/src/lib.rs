@@ -23,6 +23,7 @@
 //! - [`meminfo`]  本机物理内存（设置页的内存条与推荐值）
 //! - [`screen`]   屏幕工作区尺寸（「最大化窗口」要靠它算宽高）
 //! - [`modicon`]  从模组 jar 里取出作者放的图标（管理页的模组列表）
+//! - [`modmeta`]  从模组 jar 里读出它自己声明的 id 与英文名
 //! - [`modupdate`] 按文件哈希认出模组并检查更新（管理页的「更新」）
 //! - [`codec`]    Base64URL / 百分号编码（正版登录的 PKCE 与表单）
 //! - [`sha256`]   SHA-256（PKCE 的 code_challenge）
@@ -32,6 +33,7 @@
 //! - [`settings`] 启动器设置（版本下载源 / 并发 / 内存 / JVM / Java 路径）
 //! - [`gpu`]      让游戏跑在独显上（显卡首选项注册表）
 //! - [`spawn`]    不弹控制台地起子进程
+//! - [`sysbin`]   系统自带小工具的绝对路径（别让当前目录里的同名 exe 抢先）
 //! - [`clipboard`] 把文字放进系统剪贴板（走系统自带的 clip.exe）
 //! - [`speed`]    下载限速（总配额在并发流之间均分）
 //! - [`cancel`]   下载取消令牌（跨线程共享的开关）
@@ -47,6 +49,8 @@
 //! - [`skin`]     皮肤头像：查档案、下皮肤、裁出那张脸
 //! - [`skinservice`] 换皮肤、换披风（Minecraft 服务上的三个写端点）
 //! - [`skinlib`]  本地皮肤库：把常用的贴图与手臂粗细存在本机
+//! - [`modissue`] 启动失败时读日志：模组冲突 / 缺前置说清楚是哪一条
+//! - [`modzh`]    模组的中文名与百科条目（由脚本从 mcmod.cn 生成，别手改）
 //!
 //! 典型用法：
 //!
@@ -84,17 +88,22 @@ pub mod maven;
 pub mod mcdr;
 pub mod meminfo;
 pub mod modicon;
+pub mod modmeta;
+pub mod modissue;
 pub mod resourcepack;
 pub mod modupdate;
 pub mod curseforge;
 pub mod modnames;
+pub mod modzh;
 pub mod modpack;
 pub mod modrinth;
+pub mod modslug;
 pub mod natives;
 pub mod packicon;
 pub mod packexport;
 pub mod png;
 pub mod prune;
+pub mod redact;
 pub mod repair;
 pub mod resolve;
 pub mod rules;
@@ -110,7 +119,9 @@ pub mod skinservice;
 pub mod spawn;
 pub mod clipboard;
 pub mod speed;
+pub mod sysbin;
 pub mod transport;
+pub mod upgrade;
 pub mod verify;
 pub mod version;
 
@@ -128,7 +139,8 @@ pub use auth::{AuthError, AuthErrorKind, MinecraftAccount};
 pub use auth::store::{AccountStore, StoredAccount};
 pub use install::{
     InstallKind, InstallPlan, InstallProgress, InstallReport, InstallItem, VersionManifest,
-    VersionSummary, execute_install, fetch_manifest, fetch_manifest_in,
+    VersionSummary, execute_install, fetch_control_document, fetch_manifest,
+    fetch_manifest_in, fetch_manifest_preferring_official,
     fetch_version_json_in, installed_count, installed_instances, instance_official_id,
     instances_of, is_installed, is_valid_instance_name,
     parse_manifest, plan_install, plan_install_as, rename_instance,

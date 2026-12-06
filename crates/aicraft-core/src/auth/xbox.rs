@@ -15,27 +15,50 @@
 
 use crate::json::{self, Json};
 
+use super::store::seconds_field;
 use super::{json_escape, AuthError, AuthErrorKind, Http};
 
 const XBL_AUTH: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_AUTH: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
 const MC_LOGIN: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
 const MC_PROFILE: &str = "https://api.minecraftservices.com/minecraft/profile";
+/// 这个账号名下有哪些授权。档案 404 之后靠它区分「没买 / Game Pass / 有授权没档案」。
+const MC_ENTITLEMENTS: &str = "https://api.minecraftservices.com/entitlements/mcstore";
 
 /// Xbox Live 令牌及其对应的 user hash。
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` 手写：令牌只打长度（见 [`crate::redact`]）。
+#[derive(Clone, PartialEq)]
 pub struct XboxTokens {
     pub token: String,
     /// XSTS 返回的 `DisplayClaims.xui[0].uhs`，登录 Minecraft 时要用。
     pub user_hash: String,
 }
 
+impl std::fmt::Debug for XboxTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XboxTokens")
+            .field("token", &crate::redact::Masked(&self.token))
+            .field("user_hash", &self.user_hash)
+            .finish()
+    }
+}
+
 /// Minecraft 服务令牌。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MinecraftToken {
     pub access_token: String,
     /// 有效期（秒），微软一般给 86400。
     pub expires_in: u64,
+}
+
+impl std::fmt::Debug for MinecraftToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MinecraftToken")
+            .field("access_token", &crate::redact::Masked(&self.access_token))
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 /// 玩家的 Minecraft 档案。
@@ -65,11 +88,19 @@ pub fn authenticate(
         return Err(AuthError::http_at("换 Xbox Live 令牌", resp.status, &resp.body));
     }
 
-    let json = parse_body(&resp.body)?;
+    xbox_token_response("Xbox Live", &resp.body)
+}
+
+/// 两跳 Xbox 令牌接口的响应长得一模一样：`Token` 加 `DisplayClaims.xui[0].uhs`。
+///
+/// 从前 authenticate 与 authorize 各抄一份解析，改一处漏一处就会让其中一跳
+/// 悄悄退回旧行为。`label` 只用于报错时区分是哪一跳。
+fn xbox_token_response(label: &str, body: &str) -> Result<XboxTokens, AuthError> {
+    let json = parse_body(body)?;
     let token = str_at(&json, &["Token"])
-        .ok_or_else(|| AuthError::protocol("Xbox Live 响应里没有 Token"))?;
+        .ok_or_else(|| AuthError::protocol(format!("{} 响应里没有 Token", label)))?;
     let uhs = str_at(&json, &["DisplayClaims", "xui", "0", "uhs"])
-        .ok_or_else(|| AuthError::protocol("Xbox Live 响应里没有 user hash"))?;
+        .ok_or_else(|| AuthError::protocol(format!("{} 响应里没有 user hash", label)))?;
 
     Ok(XboxTokens {
         token: token.to_string(),
@@ -94,16 +125,7 @@ pub fn authorize(http: &dyn Http, xbl: &XboxTokens) -> Result<XboxTokens, AuthEr
         return Err(AuthError::http_at("换 XSTS 令牌", resp.status, &resp.body));
     }
 
-    let json = parse_body(&resp.body)?;
-    let token = str_at(&json, &["Token"])
-        .ok_or_else(|| AuthError::protocol("XSTS 响应里没有 Token"))?;
-    let uhs = str_at(&json, &["DisplayClaims", "xui", "0", "uhs"])
-        .ok_or_else(|| AuthError::protocol("XSTS 响应里没有 user hash"))?;
-
-    Ok(XboxTokens {
-        token: token.to_string(),
-        user_hash: uhs.to_string(),
-    })
+    xbox_token_response("XSTS", &resp.body)
 }
 
 /// 用 XSTS 令牌换 Minecraft 访问令牌。
@@ -131,17 +153,16 @@ pub fn login_with_xbox(
 
     Ok(MinecraftToken {
         access_token: token.to_string(),
-        expires_in: json
-            .get("expires_in")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(86_400)
-            .max(0) as u64,
+        expires_in: seconds_field(json.get("expires_in"), 86_400),
     })
 }
 
 /// 取玩家的 Minecraft 档案。
 ///
-/// **404 是正常结果**，含义是「这个账号没买游戏」，不能当成网络错误。
+/// **404 是正常结果**，不能当成网络错误。但它的含义不止「没买」：
+/// 有的账号买了却还没有档案（名字没设置过），有的账号只有 Game Pass 的
+/// 授权、Java 版还没落到账号上。三种情况的下一步完全不同，所以这里再去
+/// `entitlements/mcstore` 问一句「你名下有什么」。
 pub fn fetch_profile(http: &dyn Http, token: &MinecraftToken) -> Result<Profile, AuthError> {
     let auth = format!("Bearer {}", token.access_token);
     let resp = http
@@ -149,11 +170,7 @@ pub fn fetch_profile(http: &dyn Http, token: &MinecraftToken) -> Result<Profile,
         .map_err(AuthError::network)?;
 
     if resp.status == 404 {
-        return Err(AuthError::new(
-            AuthErrorKind::NotEntitled,
-            "这个账号还没有购买 Minecraft",
-            resp.body,
-        ));
+        return Err(not_entitled(http, token, resp.body));
     }
     if !resp.is_success() {
         return Err(AuthError::http_at("读取 Minecraft 档案", resp.status, &resp.body));
@@ -169,6 +186,85 @@ pub fn fetch_profile(http: &dyn Http, token: &MinecraftToken) -> Result<Profile,
         id: id.to_string(),
         name: name.to_string(),
     })
+}
+
+/// 404 之后再去问一句「这个账号名下到底有什么」，把三种情况分开。
+///
+/// `entitlements/mcstore` 是 Minecraft 服务自己的授权清单接口，和买没买、
+/// Game Pass 有没有生效都看它。查不出来（离线、状态码不对、正文不是 JSON）
+/// 时不许猜 —— 猜错比说得含糊更伤人，所以退回原来那句模糊话术。
+fn not_entitled(http: &dyn Http, token: &MinecraftToken, body: String) -> AuthError {
+    match holdings(http, token) {
+        Holdings::Bought => AuthError::new(
+            AuthErrorKind::ProfileMissing,
+            "这个账号有 Java 版授权，但 Minecraft 服务上没有它的档案",
+            body,
+        ),
+        Holdings::GamePassOnly => AuthError::new(
+            AuthErrorKind::GamePassNotActive,
+            "这个账号只有 Game Pass 的授权，Java 版还没落到账号上",
+            body,
+        ),
+        Holdings::Nothing => AuthError::new(
+            AuthErrorKind::NotEntitled,
+            "这个账号没有 Java 版授权（没买，或 Game Pass 已过期/还没生效）",
+            body,
+        ),
+        Holdings::Unknown => AuthError::new(
+            AuthErrorKind::NotEntitled,
+            "这个账号还没有购买 Minecraft（没能确认是否有 Game Pass 授权）",
+            body,
+        ),
+    }
+}
+
+/// `mcstore` 回的东西，我们只分辨这四种。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holdings {
+    /// 名下有正版授权（`product_minecraft` / `game_minecraft`）。
+    Bought,
+    /// 只看到 Game Pass 那类条目，正版授权还没落到账号上。
+    GamePassOnly,
+    /// 一条都没有。
+    Nothing,
+    /// 查不出来 —— 这时任何具体结论都是编的。
+    Unknown,
+}
+
+fn holdings(http: &dyn Http, token: &MinecraftToken) -> Holdings {
+    let auth = format!("Bearer {}", token.access_token);
+    let resp = match http.get(MC_ENTITLEMENTS, &[("Authorization", auth.as_str())]) {
+        Ok(resp) => resp,
+        Err(_) => return Holdings::Unknown,
+    };
+    if !resp.is_success() {
+        return Holdings::Unknown;
+    }
+    let Ok(json) = json::parse(&resp.body) else {
+        return Holdings::Unknown;
+    };
+    let mut bought = false;
+    let mut game_pass = false;
+    if let Some(Json::Array(items)) = json.get("items") {
+        for item in items {
+            let Some(name) = item.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower == "product_minecraft" || lower == "game_minecraft" {
+                bought = true;
+            } else if lower.contains("pass") {
+                game_pass = true;
+            }
+        }
+    }
+    if bought {
+        Holdings::Bought
+    } else if game_pass {
+        Holdings::GamePassOnly
+    } else {
+        Holdings::Nothing
+    }
 }
 
 /// 解析响应体；解析失败按协议错误处理。
@@ -239,6 +335,26 @@ mod tests {
         assert!(body.contains(r#""RelyingParty":"rp://api.minecraftservices.com/""#));
     }
 
+    /// 两跳共用一份解析之后，缺字段的报错得说清是哪一跳。
+    #[test]
+    fn both_token_hops_share_one_parser() {
+        let missing_token = xbox_token_response("XSTS", r#"{"DisplayClaims":{"xui":[{"uhs":"u"}]}}"#)
+            .unwrap_err();
+        assert!(missing_token.detail.contains("XSTS"));
+        assert!(missing_token.detail.contains("Token"));
+
+        let missing_uhs = xbox_token_response("Xbox Live", r#"{"Token":"t"}"#).unwrap_err();
+        assert!(missing_uhs.detail.contains("Xbox Live"));
+        assert!(missing_uhs.detail.contains("user hash"));
+    }
+
+    /// 空 uhs 数组也是「没有」：`xui[0]` 越界不能当成空字符串放行。
+    #[test]
+    fn an_empty_claim_list_is_not_a_user_hash() {
+        let err = xbox_token_response("Xbox Live", r#"{"Token":"t","DisplayClaims":{"xui":[]}}"#)
+            .unwrap_err();
+        assert!(err.detail.contains("user hash"));
+    }
     #[test]
     fn login_sends_xbl3_identity_token() {
         let mock = MockHttp::new(vec![ok(r#"{"access_token":"mc-token","expires_in":86400}"#)]);
@@ -274,22 +390,87 @@ mod tests {
         assert_eq!(profile.name, "Notch");
     }
 
-    #[test]
-    fn profile_404_means_not_entitled() {
-        let mock = MockHttp::new(vec![HttpResponse {
+    fn mc_token() -> MinecraftToken {
+        MinecraftToken {
+            access_token: "mc-token".to_string(),
+            expires_in: 86_400,
+        }
+    }
+
+    /// 404 之后那一次 `entitlements/mcstore` 的应答。
+    fn not_found() -> HttpResponse {
+        HttpResponse {
             status: 404,
             body: r#"{"error":"NOT_FOUND","errorMessage":"The server has not found anything matching the request URI"}"#.to_string(),
-        }]);
-        let err = fetch_profile(
-            &mock,
-            &MinecraftToken {
-                access_token: "mc-token".to_string(),
-                expires_in: 86_400,
-            },
-        )
-        .unwrap_err();
+        }
+    }
+
+    fn holdings_reply(items: &str) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            body: format!(r#"{{"items":[{}]}}"#, items),
+        }
+    }
+
+    #[test]
+    fn profile_404_means_not_entitled_when_nothing_is_held() {
+        let mock = MockHttp::new(vec![not_found(), holdings_reply("")]);
+        let err = fetch_profile(&mock, &mc_token()).unwrap_err();
         assert_eq!(err.kind, AuthErrorKind::NotEntitled);
-        assert!(err.detail.contains("购买"));
+        assert!(err.detail.contains("Java 版授权"));
+        assert_eq!(mock.log.borrow()[1].1, MC_ENTITLEMENTS);
+    }
+
+    #[test]
+    fn game_pass_only_is_not_reported_as_never_bought() {
+        // 这条是重点：Game Pass 玩家拿到的 404 和「没买」一模一样，
+        // 但让一个付过钱的人去买第二份，比说得含糊更糟。
+        let mock = MockHttp::new(vec![
+            not_found(),
+            holdings_reply(r#"{"name":"product_game_pass_ultimate","signature":"x"}"#),
+        ]);
+        let err = fetch_profile(&mock, &mc_token()).unwrap_err();
+        assert_eq!(err.kind, AuthErrorKind::GamePassNotActive);
+        assert!(err.detail.contains("Game Pass"));
+    }
+
+    #[test]
+    fn a_held_licence_without_a_profile_says_so() {
+        let mock = MockHttp::new(vec![
+            not_found(),
+            holdings_reply(r#"{"name":"product_minecraft"},{"name":"game_minecraft"}"#),
+        ]);
+        let err = fetch_profile(&mock, &mc_token()).unwrap_err();
+        assert_eq!(err.kind, AuthErrorKind::ProfileMissing);
+        assert!(err.detail.contains("档案"));
+    }
+
+    #[test]
+    fn a_real_licence_wins_over_a_game_pass_entitlement() {
+        // 两个都有时必须按「已买」算：否则让买家去查订阅，越查越糊涂。
+        let mock = MockHttp::new(vec![
+            not_found(),
+            holdings_reply(
+                r#"{"name":"product_game_pass_ultimate"},{"name":"product_minecraft"}"#,
+            ),
+        ]);
+        let err = fetch_profile(&mock, &mc_token()).unwrap_err();
+        assert_eq!(err.kind, AuthErrorKind::ProfileMissing);
+    }
+
+    #[test]
+    fn an_unreadable_entitlement_list_is_not_guessed() {
+        // 查不出来就说查不出来。这里 mock 只剩一个 500，第二步会拿到它。
+        let mock = MockHttp::new(vec![
+            not_found(),
+            HttpResponse {
+                status: 500,
+                body: String::from("boom"),
+            },
+        ]);
+        let err = fetch_profile(&mock, &mc_token()).unwrap_err();
+        assert_eq!(err.kind, AuthErrorKind::NotEntitled);
+        assert!(err.detail.contains("没能确认"));
     }
 
     #[test]

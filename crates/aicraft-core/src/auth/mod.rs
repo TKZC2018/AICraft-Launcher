@@ -18,6 +18,7 @@
 //!   想登录就自己注册一个 Azure 应用，编译时用 `AICRAFT_CLIENT_ID` 提供。
 
 use std::hash::{BuildHasher, Hasher};
+use std::sync::{Mutex, OnceLock};
 
 use crate::json;
 use crate::launch::Account;
@@ -75,9 +76,13 @@ pub trait Http {
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, FetchError>;
 
+    /// 发一个表单 `POST`（OAuth 的 `/token`、`/devicecode` 都用它）。
+    ///
+    /// 走的是 [`Http::send_once`]：这类请求重发一次就可能把已经生效的
+    /// 操作再提交一遍，见那个方法的说明。
     fn post_form(&self, url: &str, pairs: &[(&str, &str)]) -> Result<HttpResponse, FetchError> {
         let body = crate::codec::urlencode_pairs(pairs);
-        self.send(
+        self.send_once(
             "POST",
             url,
             Some("application/x-www-form-urlencoded"),
@@ -86,8 +91,12 @@ pub trait Http {
         )
     }
 
+    /// 发一个 JSON `POST`（Xbox / XSTS / Minecraft 登录三跳）。
+    ///
+    /// 同样只在网络上试一次：XSTS 令牌是一次性的，重发只会在服务端
+    /// 撞到「已被消费」。
     fn post_json(&self, url: &str, body: &str) -> Result<HttpResponse, FetchError> {
-        self.send(
+        self.send_once(
             "POST",
             url,
             Some("application/json"),
@@ -98,6 +107,23 @@ pub trait Http {
 
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, FetchError> {
         self.send("GET", url, None, headers, None)
+    }
+
+    /// 只发一次，网络抖了也不重试。
+    ///
+    /// 登录流程里的 `POST` 几乎都是一次性的：`refresh_token` 用一次就作废，
+    /// 设备码轮询一次一个状态。重试换不来成功，只会把「网络断了」变成
+    /// 「凭证失效，请重新登录」。默认实现退回 [`Http::send`]（测试的假实现
+    /// 本来就不重试），真实实现换成 [`crate::transport::send_once`]。
+    fn send_once(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, FetchError> {
+        self.send(method, url, content_type, headers, body)
     }
 }
 
@@ -114,6 +140,17 @@ impl Http for CurlHttp {
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, FetchError> {
         transport::send(method, url, content_type, headers, body)
+    }
+
+    fn send_once(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, FetchError> {
+        transport::send_once(method, url, content_type, headers, body)
     }
 }
 
@@ -146,8 +183,17 @@ pub enum AuthErrorKind {
     NoXboxRegion,
     /// 未成年账号，需要家长在微软家庭组里同意（XErr 2148916238）。
     ChildAccount,
-    /// 账号没买 Minecraft（profile 404）。
+    /// 账号没买 Minecraft，也没有生效中的 Game Pass（profile 404 + 授权清单为空）。
     NotEntitled,
+    /// 名下有 Game Pass，但 Java 版的授权还没落到账号上。
+    ///
+    /// Game Pass 是可以「已领取但没生效」的：微软那边要过一会儿，或者玩家
+    /// 领的是不含 Java 版的档位。这句提示要能让人去查订阅，而不是去重新买。
+    GamePassNotActive,
+    /// 有 Java 版授权，但 Minecraft 服务上还没有档案（名字没设置过）。
+    ///
+    /// 和「没买」是两件事：这个号能进游戏，只是还没建档案。
+    ProfileMissing,
     /// Mojang 还没有批准这个 Azure 应用调用 Minecraft 服务。
     ///
     /// 微软账号、Xbox Live、XSTS 全都过了，最后一步
@@ -163,7 +209,10 @@ pub enum AuthErrorKind {
 }
 
 /// 登录错误：分类 + 给用户看的一句话 + 原始响应。
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` 手写：`body` 是服务端原样响应，里头可能就是 `access_token`，
+/// 所以只打长度（见 [`crate::redact::withheld`]）；要看内容请直接读字段。
+#[derive(Clone, PartialEq)]
 pub struct AuthError {
     pub kind: AuthErrorKind,
     /// 可以直接展示给用户的说明。
@@ -192,7 +241,6 @@ impl AuthError {
     pub fn network_message(message: impl Into<String>) -> Self {
         AuthError::new(AuthErrorKind::Network, message, String::new())
     }
-
 
     /// 把 HTTP 错误响应翻译成具体原因。
     ///
@@ -301,8 +349,14 @@ impl AuthError {
 
 /// 取一段响应正文塞进错误说明里。HTML 页面（CDN/代理拦截）只留头一行，
 /// 免得把整页标签糊到用户脸上。
+///
+/// 这段文字会进 `detail`，而 `detail` 是**直接显示给玩家**的。OAuth 出错时
+/// 正文里也可能夹着刚签发的东西（`/authentication/login_with_xbox` 的 4xx
+/// 响应就带着 `Token`），所以先过一遍 [`crate::redact::redact_body`]。
+/// 它只认 JSON 里那几种键名，是兜底而不是保证 —— 但比原样贴出去好。
 fn body_snippet(body: &str) -> String {
-    let trimmed = body.trim();
+    let redacted = crate::redact::redact_body(body);
+    let trimmed = redacted.trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -321,10 +375,22 @@ impl std::fmt::Display for AuthError {
     }
 }
 
+impl std::fmt::Debug for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthError")
+            .field("kind", &self.kind)
+            .field("detail", &self.detail)
+            .field("body", &crate::redact::withheld(&self.body))
+            .finish()
+    }
+}
+
 impl std::error::Error for AuthError {}
 
 /// 登录成功后的 Minecraft 账户。
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` 手写：令牌只打长度（见 [`crate::redact`]）。
+#[derive(Clone, PartialEq)]
 pub struct MinecraftAccount {
     pub username: String,
     /// 32 位无连字符 UUID。
@@ -332,6 +398,17 @@ pub struct MinecraftAccount {
     pub access_token: String,
     /// Minecraft 令牌的过期时间（unix 秒），用来判断要不要续期。
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for MinecraftAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MinecraftAccount")
+            .field("username", &self.username)
+            .field("uuid", &self.uuid)
+            .field("access_token", &crate::redact::Masked(&self.access_token))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl MinecraftAccount {
@@ -390,7 +467,10 @@ impl LoginPhase {
 }
 
 /// 用微软令牌走完 Xbox → Minecraft 三跳，并确认游戏已购买。
-pub fn complete_login(http: &dyn Http, tokens: &msa::MsaTokens) -> Result<MinecraftAccount, AuthError> {
+pub fn complete_login(
+    http: &dyn Http,
+    tokens: &msa::MsaTokens,
+) -> Result<MinecraftAccount, AuthError> {
     complete_login_with(http, tokens, |_| {})
 }
 
@@ -439,35 +519,88 @@ pub(crate) fn json_escape(value: &str) -> String {
 
 /// 取 `n` 字节随机数。
 ///
-/// std 没有 RNG，而 `unsafe_code = "forbid"` 排除了直接调系统 API。
-/// 这里的熵来自 `RandomState` 的进程级随机种子（std 从操作系统取），
-/// 混入时间与 pid 后过一道 SipHash。
+/// 熵只有一个来源：操作系统。做法是开几个短命线程，每个线程各拿一次
+/// `RandomState` —— std 会给**每个线程**单独向系统要一对 128 位密钥，
+/// 所以线程数就是熵的份数；同一个线程里连取几次只是把其中一半加一，
+/// 多取无用。
 ///
-/// **这不是密码学安全的 CSPRNG**，但对 PKCE 的 verifier 与防 CSRF 的
-/// state 来说，攻击者需要预测 128 位种子，已经不现实了。将来如果要用它
-/// 生成长期密钥，得换成正经实现。
+/// 那些 SipHash 的输出一个字节都不会直接出门：它们连同 pid、时间一起过
+/// SHA-256 收成 32 字节种子，之后所有随机流都由 `HMAC-SHA256(种子, 计数器)`
+/// 展开。这是 HKDF 展开段的标准形状 —— 拿到几十兆输出也推不回种子，
+/// 更推不出别的块。
+///
+/// 种子在进程内只收一次（`OnceLock`），之后的调用只是把计数器往前推。
 pub fn random_bytes(n: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(n + 16);
-    let mut counter: u64 = 0;
+    let mut out = Vec::with_capacity(n + 32);
+    let mut stream = stream()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     while out.len() < n {
-        counter += 1;
-
-        let mut first = std::collections::hash_map::RandomState::new().build_hasher();
-        first.write_u64(counter);
-        first.write_u64(std::process::id() as u64);
-        if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            first.write_u128(elapsed.as_nanos());
-        }
-        out.extend_from_slice(&first.finish().to_le_bytes());
-
-        let mut second = std::collections::hash_map::RandomState::new().build_hasher();
-        second.write_u64(counter ^ 0x9E37_79B9_7F4A_7C15);
-        out.extend_from_slice(&second.finish().to_le_bytes());
+        // 计数器 + 一个域分隔串：将来同一个种子要是还要展开成别的用途
+        // （另一套协议、另一种密钥），换掉这 8 个字节就不会撞车。
+        let mut message = [0u8; 16];
+        message[..8].copy_from_slice(&stream.block.to_le_bytes());
+        message[8..].copy_from_slice(b"aicraft1");
+        out.extend_from_slice(&crate::sha256::hmac(&stream.seed, &message));
+        stream.block += 1;
     }
 
     out.truncate(n);
     out
+}
+
+/// 进程级随机流：32 字节种子 + 已经发到第几块。
+struct Stream {
+    seed: [u8; 32],
+    block: u64,
+}
+
+fn stream() -> &'static Mutex<Stream> {
+    static STREAM: OnceLock<Mutex<Stream>> = OnceLock::new();
+    STREAM.get_or_init(|| {
+        Mutex::new(Stream {
+            seed: harvest(),
+            block: 0,
+        })
+    })
+}
+
+/// 向系统要一把种子：几个线程各取一次 `RandomState`，混上 pid 与时间，
+/// 过 SHA-256 收成 32 字节。
+fn harvest() -> [u8; 32] {
+    const LANES: usize = 4;
+
+    let handles: Vec<_> = (0..LANES)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+                hasher.write_u64(0);
+                hasher.finish()
+            })
+        })
+        .collect();
+    let mut lanes = Vec::with_capacity(LANES + 1);
+    for handle in handles {
+        if let Ok(lane) = handle.join() {
+            lanes.push(lane);
+        }
+    }
+
+    // 线程起不来（极端受限的环境）时，至少还有本线程这一份。
+    let mut own = std::collections::hash_map::RandomState::new().build_hasher();
+    own.write_u64(1);
+    lanes.push(own.finish());
+
+    let mut feed = Vec::with_capacity(lanes.len() * 8 + 24);
+    for lane in lanes {
+        feed.extend_from_slice(&lane.to_le_bytes());
+    }
+    feed.extend_from_slice(&std::process::id().to_le_bytes());
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        feed.extend_from_slice(&elapsed.as_nanos().to_le_bytes());
+    }
+    crate::sha256::sha256(&feed)
 }
 
 impl From<FetchError> for AuthError {
@@ -490,6 +623,32 @@ mod tests {
     }
 
     #[test]
+    fn a_token_in_the_error_body_never_reaches_the_player() {
+        // `/authentication/login_with_xbox` 的 4xx 正文里带着 Token。
+        // 这段文字会直接显示给玩家，所以必须先过一遍 redact_body。
+        let body = r#"{"error":"bad","Token":"eyJhbGciOiJIUzI1NiJ9.secret"}"#;
+        let snippet = body_snippet(body);
+        assert!(
+            !snippet.contains("secret"),
+            "令牌不该出现在提示里：{}",
+            snippet
+        );
+        assert!(snippet.contains("bad"), "错误码本身要留着：{}", snippet);
+    }
+
+    #[test]
+    fn a_page_in_the_body_is_cut_before_it_floods_the_message() {
+        let page = format!("<html>{}</html>", "字".repeat(2000));
+        let snippet = body_snippet(&page);
+        // 240 个字符 + 括号 + 省略，总之不该是两千字一整页
+        assert!(
+            snippet.chars().count() < 260,
+            "{} 字",
+            snippet.chars().count()
+        );
+    }
+
+    #[test]
     fn random_bytes_has_requested_length_and_varies() {
         let a = random_bytes(32);
         let b = random_bytes(32);
@@ -497,6 +656,28 @@ mod tests {
         assert_eq!(b.len(), 32);
         assert_ne!(a, b);
         assert_ne!(a, vec![0u8; 32]);
+    }
+
+    #[test]
+    fn no_two_blocks_of_random_bytes_are_the_same() {
+        // 4096 个 16 字节块：撞上一对就说明计数器或熵出了问题。
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4096 {
+            assert!(seen.insert(random_bytes(16)), "同一个块被发了两次");
+        }
+    }
+
+    #[test]
+    fn different_threads_get_different_bytes() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| random_bytes(16)))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for handle in handles {
+            let bytes = handle.join().expect("线程不该 panic");
+            assert_eq!(bytes.len(), 16);
+            assert!(seen.insert(bytes), "两个线程拿到了同一串");
+        }
     }
 
     #[test]

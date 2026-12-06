@@ -563,7 +563,7 @@ fn proxy_version(jar: &Path) -> Option<String> {
             let entry = entries
                 .iter()
                 .find(|entry| entry.name.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))?;
-            entry.read_data(jar).ok()
+            entry.read_data_within(jar, MAX_MANIFEST_BYTES).ok()
         })?;
     let text = String::from_utf8_lossy(&text);
     let mut title = "";
@@ -675,7 +675,7 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 fn jar_version(jar: &Path) -> Option<String> {
     if let Ok(entries) = crate::natives::read_zip_entries(jar) {
         if let Some(entry) = entries.iter().find(|entry| entry.name == "version.json") {
-            if let Ok(data) = entry.read_data(jar) {
+            if let Ok(data) = entry.read_data_within(jar, MAX_MANIFEST_BYTES) {
                 if let Some(id) = version_id(&data) {
                     return Some(id);
                 }
@@ -691,6 +691,12 @@ fn version_id(data: &[u8]) -> Option<String> {
     root.get("id").and_then(Json::as_str).map(str::to_string)
 }
 
+/// 清单与 `version.json` 都只有几 KB，给一个宽松的上限。
+///
+/// 这两个文件是启动器为了认服务端类型去读的，来源是别人给的 jar；
+/// 中央目录里写的长度不作数，所以真正读的时候还得按这个数再卡一次。
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
 /// 直接读第一个本地文件头；名字对得上才解压。
 fn first_local_entry(jar: &Path, want: &str) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
@@ -700,11 +706,22 @@ fn first_local_entry(jar: &Path, want: &str) -> Option<Vec<u8>> {
     if &header[0..4] != b"PK\x03\x04" {
         return None;
     }
+    let file_len = file.metadata().ok()?.len();
     let name_len = u16::from_le_bytes([header[26], header[27]]) as u64;
     let extra_len = u16::from_le_bytes([header[28], header[29]]) as u64;
     let method = u16::from_le_bytes([header[8], header[9]]);
     let compressed_size = u32::from_le_bytes([header[18], header[19], header[20], header[21]]) as u64;
     let uncompressed_size = u32::from_le_bytes([header[22], header[23], header[24], header[25]]) as u64;
+    // 长度是文件自己写的：比文件还大就别当真，否则下一行的 vec 分配
+    // 在 Rust 里是 abort（分配失败不可捕获），一个坏 jar 就能关掉启动器。
+    if compressed_size > file_len || compressed_size > crate::natives::MAX_ENTRY_BYTES {
+        return None;
+    }
+    // 解开后多大同样是文件自己说的：压缩后 1 KB、解开 4 GB 的包就在这里被挡住，
+    // 不然下面的 inflate 会一路把内存顶上去。
+    if uncompressed_size > MAX_MANIFEST_BYTES {
+        return None;
+    }
 
     let mut name = vec![0u8; name_len as usize];
     file.read_exact(&mut name).ok()?;
@@ -721,7 +738,12 @@ fn first_local_entry(jar: &Path, want: &str) -> Option<Vec<u8>> {
     file.read_exact(&mut compressed).ok()?;
     match method {
         0 => Some(compressed),
-        8 => crate::natives::deflate::inflate(&compressed, uncompressed_size as usize).ok(),
+        8 => crate::natives::deflate::inflate_within(
+            &compressed,
+            uncompressed_size as usize,
+            MAX_MANIFEST_BYTES,
+        )
+        .ok(),
         _ => None,
     }
 }
@@ -1416,43 +1438,16 @@ where
     download_vanilla_jar(plan, dir, cancel, on_progress, on_log)
 }
 
-/// 取一份文本：先试镜像地址、再试官方地址。
+/// 取版本清单。**先官方、官方不通才用镜像**。
 ///
-/// BMCLAPI 在负载高的时候会直接 reset 连接（curl 退出码 35），一次失败不说明
-/// 这条路不通，所以每条地址都多试一遍再放弃。
-fn fetch_text_with_fallback(url: &str, mirror: crate::settings::Mirror) -> Result<String, String> {
-    let mirrored = mirror.rewrite(url);
-    let mut candidates = Vec::new();
-    if mirrored != url {
-        candidates.push(mirrored);
-    }
-    candidates.push(url.to_string());
-
-    let mut errors = Vec::new();
-    for candidate in candidates {
-        for attempt in 0..2 {
-            match crate::transport::fetch_text(&candidate) {
-                Ok(text) => return Ok(text),
-                Err(e) => {
-                    if attempt == 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(400));
-                        continue;
-                    }
-                    errors.push(format!("{}: {}", candidate, e));
-                }
-            }
-        }
-    }
-    Err(errors.join("；"))
-}
-
-/// 取版本清单。选了镜像就先走 BMCLAPI，不通再退回官方。
+/// 从前这里是「镜像优先、官方兜底」：BMCLAPI 在负载高时会 reset 连接
+/// （curl 退出码 35），所以总想着先试它。但清单决定了后面所有下载的地址，
+/// 这一份不该交给一个我们无法校验的第三方 —— 它写什么地址，我们就去下什么。
+/// 换源的代价只是「官方不通时多等十几秒」，比「清单被换了没人知道」轻得多。
 fn fetch_manifest_mirrored(
     mirror: crate::settings::Mirror,
 ) -> Result<crate::install::VersionManifest, String> {
-    let text = fetch_text_with_fallback(crate::install::VERSION_MANIFEST_URL, mirror)
-        .map_err(|e| format!("下载版本清单失败: {}", e))?;
-    crate::install::parse_manifest(&text)
+    crate::install::fetch_manifest_preferring_official(mirror)
 }
 
 /// 把原版 `server.jar` 放到 `dir` 里（已经有了就跳过）。
@@ -1484,8 +1479,12 @@ where
     on_log(&format!("找到 {}（{}）", summary.id, summary.version_type));
 
     on_progress(Progress::Stage("读版本描述".to_string()));
-    let text = fetch_text_with_fallback(&summary.url, plan.mirror)
-        .map_err(|e| format!("取版本描述失败: {}", e))?;
+    let text = crate::install::fetch_control_document(
+        &summary.url,
+        summary.sha1.as_deref(),
+        plan.mirror,
+    )
+    .map_err(|e| format!("取版本描述失败: {}", e))?;
     let raw = crate::version::parse_version(&text).map_err(|e| format!("版本描述解析失败: {}", e))?;
     let server = raw
         .downloads_server
@@ -2267,6 +2266,32 @@ mod tests {
         assert_eq!(server.core, CoreKind::Vanilla);
         assert_eq!(server.mc_version, "26.3");
         assert!(!server.managed, "别处搬来的目录不归我们管");
+    }
+
+    /// 头里写「解开有 512 MB」的打包器 jar：不许当真去解。
+    #[test]
+    fn a_packer_jar_that_claims_a_huge_entry_is_ignored() {
+        let dir = crate::testutil::fresh_dir("server-probe-huge");
+        let jar = dir.join("server.jar");
+        let name = b"version.json";
+        let data = br#"{"id": "26.3"}"#;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&[0, 0, 0, 0]); // crc
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        // 解开后写成 512 MB —— 真去分配就是一次几十秒的卡顿或者直接 OOM
+        out.extend_from_slice(&(512u32 * 1024 * 1024).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        std::fs::write(&jar, out).unwrap();
+
+        assert!(
+            first_local_entry(&jar, "version.json").is_none(),
+            "写着 512 MB 的条目不该被读进来"
+        );
     }
 
     /// 造一个带 `META-INF/MANIFEST.MF` 的普通 zip（有中央目录）。

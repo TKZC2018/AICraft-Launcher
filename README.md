@@ -42,7 +42,10 @@ cd crates/aicraft-ui
 cargo build --release
 ```
 
-产物：`crates/aicraft-ui/target/release/AICraftLauncher.exe`。
+产物：`../AICarft-Dev/target/ui/release/AICraftLauncher.exe`。
+
+两个 workspace 的构建缓存都被 `.cargo/config.toml` 指到了仓库隔壁的 `AICarft-Dev/target/`，
+所以仓库里不会长出 `target/` 目录 —— 换台机器克隆也能用，目录不存在 cargo 会自己建。
 
 正版登录需要一份 Azure 应用的客户端 ID —— 它**不在源码里**，由编译期注入。任选一种方式提供：
 

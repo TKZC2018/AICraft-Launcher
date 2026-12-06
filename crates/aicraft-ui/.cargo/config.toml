@@ -1,0 +1,6 @@
+# 同仓库根的 .cargo/config.toml，但 UI 是独立 workspace，缓存也要分开放。
+#
+# 相对路径按 crates/aicraft-ui 算：往上三层回到 E:\Minecraft，再进 AICarft-Dev。
+# 两份配置不会打架 —— cargo 从当前目录往上找，深的那份覆盖浅的那份。
+[build]
+target-dir = "../../../AICarft-Dev/target/ui"

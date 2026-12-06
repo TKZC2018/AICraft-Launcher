@@ -31,10 +31,23 @@ pub struct Check {
     pub filename: String,
     /// 项目名（界面显示「Sodium」而不是一串 id）；认不出时为 `None`
     pub title: Option<String>,
+    /// 项目在 Modrinth 上的短名，如 `sodium`。查中文名（用来起文件名）要靠它；
+    /// 认不出时为 `None`
+    pub slug: Option<String>,
     /// 现在这一版的版本号
     pub current: Option<String>,
     /// 能装的最新版；`None` = 没有新版，或者压根认不出
     pub latest: Option<Latest>,
+    /// 这个条件下（加载器 + 游戏版本）到底有没有能装的版本。
+    ///
+    /// 和 `latest` 不是一回事：`latest` 回答「要不要换」，这里回答「这个模组
+    /// 在新版本上还能不能存在」。跨大版本升级时两者会分开——能装、但装不了新版
+    /// 的，说明它压根没有支持新游戏版本的版本；而 `latest` 只有 `None`，看不出
+    /// 是「已经最新」还是「一个能用的都没有」。
+    ///
+    /// 问不到（网络、限流）时保持 `true`：宁可多带一个模组，也不要因为一次
+    /// 请求失败就替玩家把它丢掉。
+    pub available: bool,
 }
 
 /// 可以装上去的那一版。
@@ -76,8 +89,10 @@ where
             path: path.clone(),
             filename: file_name(path),
             title: None,
+            slug: None,
             current: None,
             latest: None,
+            available: true,
         })
         .collect();
     if total == 0 {
@@ -113,7 +128,9 @@ where
                 .join(",")
         );
         // 一批失败就跳过这一批：宁可认不出，也不要把已查到的作废
-        let Ok(response) = crate::transport::post_json(&lookup_url(), &body) else {
+        let Ok(response) =
+            crate::transport::post_json(&crate::modslug::lookup_url(), &body)
+        else {
             continue;
         };
         if !response.is_success() {
@@ -150,10 +167,11 @@ where
     let mut unique: Vec<String> = project_of.values().cloned().collect();
     unique.sort();
     unique.dedup();
-    let titles = project_titles(&unique);
+    let info = crate::modslug::project_info(&unique);
     for (index, id) in &project_of {
-        if let Some(title) = titles.get(id) {
-            checks[*index].title = Some(title.clone());
+        if let Some(project) = info.get(id) {
+            checks[*index].title = Some(project.title.clone());
+            checks[*index].slug = Some(project.slug.clone());
         }
     }
 
@@ -166,15 +184,23 @@ where
     on_progress(0, total, "查询各项目的最新版");
     let results = fetch_latest(&unique, loaders, game_version);
     for (index, project_id) in &project_of {
-        let Some(latest) = results.get(project_id) else {
-            continue;
-        };
-        if is_newer(
-            checks[*index].current.as_deref(),
-            hash_at.get(index).map(String::as_str),
-            latest,
-        ) {
-            checks[*index].latest = Some(latest.clone());
+        match results.get(project_id) {
+            // 问成了，但这个条件下一个能装的版本都没有
+            Some(Reach::Empty) => {
+                checks[*index].available = false;
+                continue;
+            }
+            // 没问成：不下结论
+            None | Some(Reach::Failed) => continue,
+            Some(Reach::Newest(latest)) => {
+                if is_newer(
+                    checks[*index].current.as_deref(),
+                    hash_at.get(index).map(String::as_str),
+                    latest,
+                ) {
+                    checks[*index].latest = Some(latest.clone());
+                }
+            }
         }
     }
 
@@ -196,45 +222,18 @@ fn is_newer(current_version: Option<&str>, current_hash: Option<&str>, latest: &
     !current_version.is_some_and(|cur| cur == latest.version_number)
 }
 
-fn lookup_url() -> String {
-    format!("{}/version_files", MODRINTH_API)
-}
 
-fn projects_url(ids: &[String]) -> String {
-    let list: Vec<String> = ids.iter().map(|id| format!("\"{}\"", id)).collect();
-    format!(
-        "{}/projects?ids={}",
-        MODRINTH_API,
-        crate::codec::urlencode(&format!("[{}]", list.join(",")))
-    )
-}
-
-/// 项目 id → 项目名。
-fn project_titles(ids: &[String]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for chunk in ids.chunks(BATCH) {
-        let Ok(text) = crate::transport::fetch_text(&projects_url(chunk)) else {
-            continue;
-        };
-        let Ok(root) = json::parse(&text) else {
-            continue;
-        };
-        let Some(list) = root.as_array() else {
-            continue;
-        };
-        for item in list {
-            let Some(id) = item.get("id").and_then(Json::as_str) else {
-                continue;
-            };
-            let title = item
-                .get("title")
-                .and_then(Json::as_str)
-                .unwrap_or(id)
-                .to_string();
-            out.insert(id.to_string(), title);
-        }
-    }
-    out
+/// 一次版本查询的结果。
+///
+/// 必须把「一个都没有」和「没问成」分开：前者是「这个模组在新版本上不存在」，
+/// 后者是「我还不知道」。前者可以据此不带过去，后者不行。
+#[derive(Debug, Clone)]
+enum Reach {
+    Newest(Latest),
+    /// 问成了，列表是空的。
+    Empty,
+    /// 网络、限流、解析失败——问都没问成。
+    Failed,
 }
 
 /// 并发地把每个项目的最新版取回来。
@@ -242,7 +241,7 @@ fn fetch_latest(
     ids: &[String],
     loaders: &[String],
     game_version: &str,
-) -> HashMap<String, Latest> {
+) -> HashMap<String, Reach> {
     let mut out = HashMap::new();
     let workers = WORKERS.min(ids.len()).max(1);
     let chunks: Vec<&[String]> = if ids.len() <= workers {
@@ -260,9 +259,7 @@ fn fetch_latest(
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .filter_map(|id| {
-                            newest_for(id, loaders, game_version).map(|latest| (id.clone(), latest))
-                        })
+                        .map(|id| (id.clone(), newest_for(id, loaders, game_version)))
                         .collect::<Vec<_>>()
                 })
             })
@@ -279,7 +276,7 @@ fn fetch_latest(
 /// 这个项目在这份实例上能装的最新版。
 ///
 /// 服务端已按发布时间倒序给，取第一条带可用文件的就是最新版。
-fn newest_for(project_id: &str, loaders: &[String], game_version: &str) -> Option<Latest> {
+fn newest_for(project_id: &str, loaders: &[String], game_version: &str) -> Reach {
     let mut url = format!(
         "{}/project/{}/version",
         MODRINTH_API,
@@ -303,24 +300,36 @@ fn newest_for(project_id: &str, loaders: &[String], game_version: &str) -> Optio
         url.push('?');
         url.push_str(&query.join("&"));
     }
-    let text = crate::transport::fetch_text(&url).ok()?;
-    let list = modrinth::parse_versions(&text, ProjectKind::Mod).ok()?;
-    let newest = list.into_iter().find(|v| v.file.is_some())?;
-    Some(Latest {
-        version_number: newest.version_number,
-        file: newest.file?,
-    })
+    let Ok(text) = crate::transport::fetch_text(&url) else {
+        return Reach::Failed;
+    };
+    let Ok(list) = modrinth::parse_versions(&text, ProjectKind::Mod) else {
+        return Reach::Failed;
+    };
+    // 一个带文件的版本都没有：要么这个模组压根没发过支持新版本的版本，要么
+    // 发了但文件没上传。两种都算「这里拿不到能装的」，不带过去。
+    match list.into_iter().find_map(|v| v.file.map(|file| (v.version_number, file))) {
+        Some((version_number, file)) => Reach::Newest(Latest {
+            version_number,
+            file,
+        }),
+        None => Reach::Empty,
+    }
 }
 
 /// 把新版换上：下载到临时名，成了再删旧的。
 ///
 /// **先下后删**：下载失败时旧文件还在，这一份实例不会变成缺一个模组的样子。
 /// 新旧文件名相同时（作者不常改文件名）直接覆盖，不走删除。
-pub fn replace(old: &Path, latest: &Latest) -> Result<PathBuf, String> {
+///
+/// `chinese` 是落盘时要加在文件名前面的中文名；旧文件没有前缀、新文件有，
+/// 于是名字必然不同，会走「装好新的再删旧的」那条路。想删掉前缀（比如
+/// 百科改了名）就传 `None`。
+pub fn replace(old: &Path, latest: &Latest, chinese: Option<&str>) -> Result<PathBuf, String> {
     let dir = old
         .parent()
         .ok_or_else(|| "找不到模组所在目录".to_string())?;
-    let target = dir.join(&latest.file.filename);
+    let target = dir.join(modrinth::titled_filename(&latest.file.filename, chinese));
     let same_name = target == old;
 
     crate::transport::download_to(&latest.file.url, &target, latest.file.sha1.as_deref())
@@ -361,6 +370,7 @@ mod tests {
                 url: "https://example.invalid/x.jar".to_string(),
                 filename: filename.to_string(),
                 sha1: None,
+                size: None,
             },
         }
     }
@@ -370,8 +380,10 @@ mod tests {
             path: PathBuf::from("mods/a.jar"),
             filename: "a.jar".to_string(),
             title: title.map(str::to_string),
+            slug: None,
             current: title.map(|_| "0.5.0".to_string()),
             latest,
+            available: true,
         }
     }
 
@@ -397,14 +409,6 @@ mod tests {
         assert!(c.is_known());
     }
 
-    #[test]
-    fn the_projects_url_encodes_the_id_list() {
-        let url = projects_url(&["abc".to_string(), "def".to_string()]);
-        // 方括号和引号都必须编码：curl 会拿它们当 shell 元字符
-        assert!(url.contains("ids=%5B"), "{}", url);
-        assert!(url.contains("abc"), "{}", url);
-        assert!(!url.contains('"'), "{}", url);
-    }
 
     fn with_sha1(version: &str, sha1: &str) -> Latest {
         let mut l = latest(version, "x.jar");

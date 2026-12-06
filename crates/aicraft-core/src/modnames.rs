@@ -35,7 +35,7 @@ const MCMOD: &[(&str, &str)] = &[
     ("enchantment-descriptions", "1945"),
     ("ender-storage", "76"),
     ("enderio", "181"),
-    ("entity-culling", "3058"),
+    ("entity-culling", "3629"),
     ("entityculling", "3629"),
     ("environmental-tech", "583"),
     ("epic-fight", "3037"),
@@ -91,7 +91,7 @@ const MCMOD: &[(&str, &str)] = &[
     ("sophisticated-core", "6324"),
     ("storagedrawers", "408"),
     ("thermal-dynamics", "480"),
-    ("thermal-expansion", "3824"),
+    ("thermal-expansion", "634"),
     ("thermal-foundation", "425"),
     ("tinkers-construct", "101"),
     ("travelersbackpack", "1732"),
@@ -112,10 +112,18 @@ const MCMOD: &[(&str, &str)] = &[
 /// 查这个 Modrinth 项目在 MC 模组百科上的条目号。
 ///
 /// 只有模组才在百科上有条目（资源包、光影包不收录），所以调用方要先确认类别。
+///
+/// 先问 [`crate::modzh`] 那张自动生成的大表（几千条，从百科的模组列表整本爬下来
+/// 的）。**大表里有中文名的和没中文名的都算收录** —— Fabric API、Collective
+/// 这类条目在百科上标题就是英文，照样该给链接。它认不出来再退回这张手写的小表 —— 手写的这些是早年一条条核对过的，
+/// 留着当兜底，别因为有了大表就把它们删了。
 pub fn mcmod_id(slug: &str) -> Option<&'static str> {
     let slug = slug.trim();
     if slug.is_empty() {
         return None;
+    }
+    if let Some(id) = crate::modzh::mcmod_id(slug) {
+        return Some(id);
     }
     MCMOD
         .iter()

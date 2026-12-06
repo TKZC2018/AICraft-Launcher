@@ -50,7 +50,7 @@ pub fn key_path(exe: &Path) -> String {
 #[cfg(windows)]
 pub fn is_high_performance(exe: &Path) -> bool {
     let name = key_path(exe);
-    let output = crate::spawn::silent("reg")
+    let output = crate::spawn::silent(crate::sysbin::system32_exe("reg"))
         .args(["query", KEY, "/v", &name])
         .output();
     let Ok(output) = output else {
@@ -66,7 +66,7 @@ pub fn is_high_performance(exe: &Path) -> bool {
 #[cfg(windows)]
 pub fn set_high_performance(exe: &Path) -> Result<(), String> {
     let name = key_path(exe);
-    let output = crate::spawn::silent("reg")
+    let output = crate::spawn::silent(crate::sysbin::system32_exe("reg"))
         .args([
             "add",
             KEY,
@@ -94,7 +94,7 @@ pub fn set_high_performance(exe: &Path) -> Result<(), String> {
 #[cfg(windows)]
 pub fn clear_preference(exe: &Path) -> Result<bool, String> {
     let name = key_path(exe);
-    let output = crate::spawn::silent("reg")
+    let output = crate::spawn::silent(crate::sysbin::system32_exe("reg"))
         .args(["delete", KEY, "/v", &name, "/f"])
         .output()
         .map_err(|e| format!("调用 reg 失败: {}", e))?;

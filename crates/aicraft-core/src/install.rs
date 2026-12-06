@@ -47,6 +47,11 @@ pub struct VersionSummary {
     pub version_type: String,
     pub url: String,
     pub release_time: String,
+    /// 清单里自带的 SHA-1。
+    ///
+    /// 有了它，版本 JSON 和资源索引这两份「后面所有下载都由它派生」的
+    /// 控制文档才能被校验；没有它，镜像改了内容我们只能照单全收。
+    pub sha1: Option<String>,
 }
 
 /// 官方清单。
@@ -109,6 +114,10 @@ pub fn parse_manifest(text: &str) -> Result<VersionManifest, String> {
                 .and_then(Json::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            sha1: v
+                .get("sha1")
+                .and_then(Json::as_str)
+                .map(str::to_string),
         });
     }
 
@@ -758,6 +767,82 @@ pub fn fetch_version_json_in(url: &str, _scratch: Option<&Path>) -> Result<Strin
     transport::fetch_text(url).map_err(|e| format!("下载版本 JSON 失败: {}", e))
 }
 
+/// 取一份「控制文档」（版本 JSON、资源索引）。
+///
+/// 这两份文件特殊：后面的下载全是从它们身上派生出来的，改一个库地址
+/// 就能把玩家引到别处去。所以顺序是**先问官方、官方不通才用镜像**，
+/// 而不是反过来 —— 跟普通文件那种「镜像优先、官方兜底」正好相反。
+///
+/// 拿到之后按清单里自带的 SHA-1 校验（如果清单给了的话）。镜像内容再多
+/// 改一个字节都过不去，官方不通时退给镜像也只是「只好如此」，不是默认。
+pub fn fetch_control_document(url: &str, expected_sha1: Option<&str>, mirror: Mirror) -> Result<String, String> {
+    let (text, from_official) =
+        match transport::fetch_text_within(url, transport::OFFICIAL_DOC_TIMEOUT_SECS) {
+            Ok(text) => (text, true),
+            Err(official_err) => {
+                crate::logging::warn(format!("官方源取不到 {}（{}），改用镜像", url, official_err));
+                let mirrored = mirror.rewrite(url);
+                if mirrored == url {
+                    return Err(format!("取不到 {}: {}", url, official_err));
+                }
+                let text = transport::fetch_text(&mirrored).map_err(|e| {
+                    format!("取不到 {}: 官方不通（{}），镜像也不行（{}）", url, official_err, e)
+                })?;
+                (text, false)
+            }
+        };
+    check_document_sha1(&text, expected_sha1, url, from_official)?;
+    Ok(text)
+}
+
+/// 控制文档的内容校验。
+///
+/// 拆出来是为了能不开网络地测：真正要钉住的是「哈希不对就不许用」，
+/// 至于那份文本是从官方还是镜像来的，只影响报错里的措辞。
+fn check_document_sha1(
+    text: &str,
+    expected_sha1: Option<&str>,
+    url: &str,
+    from_official: bool,
+) -> Result<(), String> {
+    let Some(want) = expected_sha1.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let actual = crate::sha1::sha1_hex(text.as_bytes());
+    if actual.eq_ignore_ascii_case(want) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} 校验不过：清单记录的 SHA-1 是 {}，{} 给的是 {}。这份文档能决定后面所有下载的地址，不能就这么用。",
+        url,
+        want,
+        if from_official { "官方" } else { "镜像" },
+        actual
+    ))
+}
+
+/// 取版本清单本身。同样先官方后镜像。
+///
+/// 清单没有「上游给的哈希」可校验（它就是最上游），但它决定了版本 JSON
+/// 的地址，所以顺序与 [`fetch_control_document`] 一致。
+pub fn fetch_manifest_preferring_official(
+    mirror: Mirror,
+) -> Result<VersionManifest, String> {
+    match transport::fetch_text_within(VERSION_MANIFEST_URL, transport::OFFICIAL_DOC_TIMEOUT_SECS) {
+        Ok(text) => parse_manifest(&text),
+        Err(e) => {
+            crate::logging::warn(format!("官方源取不到版本清单（{}），改用镜像", e));
+            let mirrored = mirror.rewrite(VERSION_MANIFEST_URL);
+            if mirrored == VERSION_MANIFEST_URL {
+                return Err(format!("下载版本清单失败: {}", e));
+            }
+            let text = transport::fetch_text(&mirrored)
+                .map_err(|e| format!("下载版本清单失败: 官方不通，镜像也不行: {}", e))?;
+            parse_manifest(&text)
+        }
+    }
+}
+
 /// 安装过程中发生的事件。
 #[derive(Debug, Clone)]
 pub enum InstallProgress {
@@ -1170,6 +1255,42 @@ mod tests {
             OsInfo::for_test(OsName::Windows, Arch::X86_64),
             Features::default(),
         )
+    }
+
+    #[test]
+    fn the_manifest_keeps_the_sha1_of_each_version() {
+        // 版本 JSON 的哈希就写在清单里，从前解析时直接丢了 ——
+        // 丢了就没法校验，等于把「后面所有下载地址」交给对端自己保证。
+        let text = r#"{"latest":{"release":"1.21.7"},"versions":[
+            {"id":"1.21.7","type":"release","url":"https://x/1.json","time":"t","releaseTime":"r","sha1":"aaaabbbb"},
+            {"id":"1.21.8","type":"release","url":"https://x/2.json","time":"t","releaseTime":"r"}]}"#;
+        let manifest = parse_manifest(text).unwrap();
+        assert_eq!(manifest.versions[0].sha1.as_deref(), Some("aaaabbbb"));
+        // 没写就是没有，不该编一个空的出来
+        assert_eq!(manifest.versions[1].sha1, None);
+    }
+
+    #[test]
+    fn a_control_document_with_the_wrong_hash_is_refused() {
+        let text = r#"{"id":"1.21.7","libraries":[]}"#;
+        let good = crate::sha1::sha1_hex(text.as_bytes());
+
+        // 对得上就放行，大小写不敏感（清单里大小写不统一）
+        assert!(check_document_sha1(text, Some(&good), "https://x/1.json", true).is_ok());
+        assert!(
+            check_document_sha1(text, Some(&good.to_uppercase()), "https://x/1.json", false).is_ok()
+        );
+
+        // 一个字节都不许改：这份文档决定了后面所有下载去哪下
+        let tampered = r#"{"id":"1.21.7","libraries":[{"url":"http://evil"}]}"#;
+        let err = check_document_sha1(tampered, Some(&good), "https://x/1.json", false)
+            .unwrap_err();
+        assert!(err.contains("校验不过"), "{}", err);
+        assert!(err.contains("镜像"), "报错里要写明是哪一边给的：{}", err);
+
+        // 清单没给哈希时只能放行（老版本清单没有这个字段）
+        assert!(check_document_sha1(tampered, None, "https://x/1.json", true).is_ok());
+        assert!(check_document_sha1(tampered, Some(""), "https://x/1.json", true).is_ok());
     }
 
     #[test]

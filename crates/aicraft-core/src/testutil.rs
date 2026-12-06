@@ -17,6 +17,99 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// 起一个只服务这一份正文的回环 HTTP 服务，返回它的地址。
+///
+/// 下载那条路现在只认 https 与回环 http（`transport::proto_args`），
+/// `file://` 会被 curl 直接掐掉 —— 测试想验证「下到哪儿、叫什么名字」，
+/// 就得给一个它肯走的地址。这里用真的 HTTP 而不是 mock：要验的正是
+/// curl 走完整条链路之后落盘的那一步。
+///
+/// 只接有限几次连接：下载可能因为重试再来一次，但不会来几十次；
+/// 无限 `accept` 的线程在测试二进制里会一直挂着。
+pub fn serve_bytes(body: Vec<u8>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // 先把请求读掉再回话：Windows 的回环栈里，接收缓冲还压着没读走的
+            // 数据就关连接，发出去的是 RST 而不是 FIN，curl 那边报「连接被重置」。
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{}/file.bin", addr)
+}
+
+/// 拼一个只装 stored 记录的最小 ZIP（本地头 + 中央目录 + EOCD）。
+///
+/// 造测试用的“模组 jar”就靠它：真正的 jar 有几十 MB，而这里要验证的只是
+/// 「清单能不能读出来」，两三份条目的 stored ZIP 就够了。
+///
+/// 放在 testutil 里而不是各 crate 的测试模块：`aicraft-ui` 的测试也要造 jar，
+/// 两边各抄一份迟早会走形。
+pub fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut z = Vec::new();
+    let mut offsets = Vec::new();
+    for (name, content) in entries {
+        offsets.push(z.len() as u32);
+        let name = name.as_bytes();
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&[0u8; 4]);
+        z.extend_from_slice(&crate::natives::crc32(content).to_le_bytes());
+        z.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(name);
+        z.extend_from_slice(content);
+    }
+    let cd_start = z.len() as u32;
+    for ((name, content), offset) in entries.iter().zip(&offsets) {
+        let name = name.as_bytes();
+        z.extend_from_slice(b"PK\x01\x02");
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&[0u8; 4]);
+        z.extend_from_slice(&crate::natives::crc32(content).to_le_bytes());
+        z.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&offset.to_le_bytes());
+        z.extend_from_slice(name);
+    }
+    let cd_size = z.len() as u32 - cd_start;
+    z.extend_from_slice(b"PK\x05\x06");
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    z.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    z.extend_from_slice(&cd_size.to_le_bytes());
+    z.extend_from_slice(&cd_start.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z
+}
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// 一个临时目录，Drop 时递归删除。

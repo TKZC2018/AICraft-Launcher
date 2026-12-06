@@ -1514,9 +1514,10 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
                         |ui| {
                             // 开关本身只画不翻：拨过去不可逆，得先过确认框。
                             let toggle = ui
-                                .allocate_ui(egui::vec2(SWITCH_W, 20.0), |ui| {
-                                    theme::switch(ui, "", managing.mcdr, ready)
-                                })
+                                .allocate_ui(
+                                    egui::vec2(SWITCH_W, theme::ROW_CONTROL_H),
+                                    |ui| theme::switch(ui, "", managing.mcdr, ready),
+                                )
                                 .inner;
                             if toggle.clicked() && !managing.mcdr && ready {
                                 action = Some(Action::AskMcdr(managing.dir.clone()));

@@ -570,6 +570,7 @@ mod tests {
         crate::natives::ZipEntry {
             name: name.to_string(),
             compression: 0,
+            crc32: 0,
             compressed_size: 0,
             uncompressed_size: 0,
             local_header_offset: 0,

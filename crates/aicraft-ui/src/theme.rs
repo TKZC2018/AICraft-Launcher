@@ -235,6 +235,10 @@ pub const CARD: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 pub const CARD_HOVER: Color32 = Color32::from_rgb(0xF3, 0xF6, 0xFA);
 /// 描边：比背景深一点点就够
 pub const BORDER: Color32 = Color32::from_rgb(0xE2, 0xE8, 0xF0);
+/// 卡片圆角。写成一个常量是为了让「跟着卡片剪」的地方能用同一个数：
+/// 比如模组信息气泡的糊底要把那一整张卡片从糊图里露出来，露出的形状
+/// 就得跟卡片一模一样，差一像素都会在角上看见一小块直角。
+pub const CARD_RADIUS: u8 = 12;
 /// 一套强调色：填充、浅底、亮底上可读的深色、以及压在填充上的字色。
 #[derive(Clone, Copy)]
 pub struct Accent {
@@ -690,7 +694,7 @@ pub fn card() -> Frame {
     Frame::NONE
         .fill(card_fill())
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::symmetric(16, 14))
         .shadow(soft_shadow())
 }
@@ -1439,6 +1443,140 @@ pub fn hover_green_button(ui: &mut Ui, text: &str, enabled: bool, min_width: f32
     }
 }
 
+/// 工具栏里的一枚小主按钮：和同一行的输入框、下拉框一样高，宽度由调用方给。
+///
+/// 高度取 `interact_size.y`（全局 28）而不是写死：这一行里并排着 `TextEdit`
+/// 和下拉框，两者都是 28 高，按钮高出一截整行就会参差；写死 28 又会在
+/// 玩家把界面缩放调大之后比邻居矮一截。
+///
+/// 底色是主题色实心 —— 它和「下载」那枚是同一种「点这里就往下走」的键，
+/// 用同一种涂法，玩家不用重新认。
+pub fn small_primary_button(ui: &mut Ui, text: &str, enabled: bool, min_width: f32) -> Response {
+    let height = ui.spacing().interact_size.y.max(28.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(min_width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+
+    let hot = enabled && (response.hovered() || response.is_pointer_button_down_on());
+    let fill = if !enabled {
+        BORDER
+    } else if hot {
+        accent_strong()
+    } else {
+        accent_fill()
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(9), fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(13.0, egui::FontFamily::Proportional),
+        if enabled { accent_ink() } else { TEXT_FAINT },
+    );
+
+    if enabled {
+        hand(response)
+    } else {
+        response
+    }
+}
+
+/// 和 [`small_primary_button`] 同一副骨架，只是白底：同一行里并排时一样高、
+/// 一样粗、一样的圆角，只有底色和字色不同。
+///
+/// 白底键放的是一行里「次要的那个动作」。一行里两三个实心彩键，玩家得逐个读字
+/// 才知道该点哪个；留一个彩的就够了，其余的退回白底描边，主次一眼分得开。
+///
+/// 描边用 `BORDER` 而不是加深底色：这一行本身贴在白卡片上，纯白底不描边会
+/// 和卡片融成一片，看不出是可点的。
+pub fn small_ghost_button(ui: &mut Ui, text: &str, enabled: bool, min_width: f32) -> Response {
+    let height = ui.spacing().interact_size.y.max(28.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(min_width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+
+    let hot = enabled && (response.hovered() || response.is_pointer_button_down_on());
+    // 悬停时只轻轻压一层灰：白底键不是这一行的主角，浮起来太抢眼反而把
+    // 视线从彩键上拽走。
+    let fill = if hot {
+        Color32::from_rgb(0xF1, 0xF5, 0xFA)
+    } else {
+        CARD
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(9), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, if hot { TEXT_FAINT } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(13.0, egui::FontFamily::Proportional),
+        if enabled { TEXT } else { TEXT_FAINT },
+    );
+
+    if enabled {
+        hand(response)
+    } else {
+        response
+    }
+}
+
+/// 和 [`small_ghost_button`] 同一副骨架，字与描边换成警示色：删除这类不可逆的
+/// 动作跟别的按钮排在一列时，既不该退回 egui 默认小按钮（高度、圆角都对不上），
+/// 也不该用实心红——实心会把旁边的彩键压下去，而它一年也点不到一次。
+pub fn small_danger_button(ui: &mut Ui, text: &str, enabled: bool, min_width: f32) -> Response {
+    let height = ui.spacing().interact_size.y.max(28.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(min_width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+
+    let hot = enabled && (response.hovered() || response.is_pointer_button_down_on());
+    // 平时只是一颗描边加浅红字的键，和普通白底键同一分量；悬停才让红浮上来。
+    let fill = if hot { DANGER_TINT } else { CARD };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(9), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, if hot { DANGER } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(13.0, egui::FontFamily::Proportional),
+        if enabled { DANGER } else { TEXT_FAINT },
+    );
+
+    if enabled {
+        hand(response)
+    } else {
+        response
+    }
+}
+
 /// 弹窗里的破坏性按钮（确认删除）：红字红边，底还是白的，不抢主按钮的色。
 pub fn dialog_danger_button(ui: &mut Ui, text: &str, enabled: bool, min_width: f32) -> Response {
     let button = egui::Button::new(RichText::new(text).size(13.5).strong().color(DANGER))
@@ -1854,7 +1992,23 @@ pub fn popup_row(ui: &mut Ui, label: &str, color: Color32) -> bool {
 pub fn refresh_button(ui: &mut Ui, enabled: bool) -> Response {
     // 方框边长对齐标题行里 17pt 文字的行高（egui 约 20px）：
     // 比字高出一截的话，它会把整行顶高，图标看着也偏大。
-    let side = 20.0_f32;
+    refresh_button_sized(ui, enabled, 20.0)
+}
+
+/// 同一颗刷新图标，边长由调用方定。
+///
+/// 标题行里那颗是 20，和 17pt 的字一样高；详情页断连后那块空白里要单独摆
+/// 一颗，周围没有字衬着，20 会小得像颗句点。
+pub fn refresh_button_sized(ui: &mut Ui, enabled: bool, side: f32) -> Response {
+    dial(ui, enabled, side, false)
+}
+
+/// 刷新与「恢复默认」共用的那颗环形箭头。
+///
+/// 两个图标只差旋转方向：刷新顺时针（转一圈重来），恢复默认逆时针（倒退
+/// 回去）。除了 `backwards` 这一位，方框、悬停底色、缺口、箭头全都一样，
+/// 抄成两份迟早会长歪。
+fn dial(ui: &mut Ui, enabled: bool, side: f32, backwards: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(side),
         if enabled {
@@ -1873,7 +2027,7 @@ pub fn refresh_button(ui: &mut Ui, enabled: bool) -> Response {
     let edge = if lit { accent_fill() } else { BORDER };
     ui.painter().rect(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same((side * 0.3).round() as u8),
         fill,
         Stroke::new(1.0, edge),
         StrokeKind::Inside,
@@ -1893,25 +2047,29 @@ pub fn refresh_button(ui: &mut Ui, enabled: bool) -> Response {
     let start = 40.0_f32.to_radians();
     let sweep = 265.0_f32.to_radians();
     let steps = 26_usize;
+    // 负号 = 逆时针，和刷新图标方向相反；缺口仍落在同一个角度上。
+    let dir = if backwards { -1.0 } else { 1.0 };
     let points: Vec<Pos2> = (0..=steps)
         .map(|i| {
-            let a = start + sweep * (i as f32 / steps as f32);
+            let a = start + dir * sweep * (i as f32 / steps as f32);
             Pos2::new(c.x + radius * a.cos(), c.y + radius * a.sin())
         })
         .collect();
     ui.painter()
         .add(egui::Shape::line(points, Stroke::new(1.5, color)));
 
-    // 顺时针方向的切向量是 (-sin, cos)，箭头沿它往前伸一点。
-    let end = start + sweep;
+    // 顺时针的切向量是 (-sin, cos)，逆时针是 (sin, -cos)：箭头沿它往前伸。
+    let end = start + dir * sweep;
     let (sin, cos) = end.sin_cos();
-    let tip_dir = Vec2::new(-sin, cos);
+    let tip_dir = Vec2::new(-sin * dir, cos * dir);
     let radial = Vec2::new(cos, sin);
     let base = Pos2::new(c.x + radius * cos, c.y + radius * sin);
+    // 三个尺寸按边长等比缩放，20 时正好是 2.7 / 0.9 / 2.3。
+    let k = side / 20.0;
     let tri = vec![
-        base + tip_dir * 2.7,
-        base - tip_dir * 0.9 + radial * 2.3,
-        base - tip_dir * 0.9 - radial * 2.3,
+        base + tip_dir * (2.7 * k),
+        base - tip_dir * (0.9 * k) + radial * (2.3 * k),
+        base - tip_dir * (0.9 * k) - radial * (2.3 * k),
     ];
     ui.painter()
         .add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
@@ -1929,74 +2087,7 @@ pub fn refresh_button(ui: &mut Ui, enabled: bool) -> Response {
 /// 区别在箭头方向：刷新是顺时针转回来，恢复默认是**逆时针**倒退回去 ——
 /// 图标自己就把「重来一遍」和「退回去」说清了。
 pub fn reset_button(ui: &mut Ui, enabled: bool) -> Response {
-    let side = 20.0_f32;
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::splat(side),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-
-    let lit = enabled && response.hovered();
-    let fill = if lit {
-        accent_soft()
-    } else {
-        Color32::TRANSPARENT
-    };
-    let edge = if lit { accent_fill() } else { BORDER };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(6),
-        fill,
-        Stroke::new(1.0, edge),
-        StrokeKind::Inside,
-    );
-
-    let color = if !enabled {
-        TEXT_FAINT
-    } else if lit {
-        accent_strong()
-    } else {
-        TEXT_WEAK
-    };
-
-    // 圆弧从缺口那一端逆时针绕回来，箭头指回起点。
-    let c = rect.center();
-    let radius = side * 0.24;
-    let start = 40.0_f32.to_radians();
-    let sweep = 265.0_f32.to_radians();
-    let steps = 26_usize;
-    // 负号 = 逆时针，和刷新图标方向相反。
-    let points: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let a = start - sweep * (i as f32 / steps as f32);
-            Pos2::new(c.x + radius * a.cos(), c.y + radius * a.sin())
-        })
-        .collect();
-    ui.painter()
-        .add(egui::Shape::line(points, Stroke::new(1.5, color)));
-
-    let end = start - sweep;
-    let (sin, cos) = end.sin_cos();
-    // 逆时针方向的切向量是 (sin, -cos)。
-    let tip_dir = Vec2::new(sin, -cos);
-    let radial = Vec2::new(cos, sin);
-    let base = Pos2::new(c.x + radius * cos, c.y + radius * sin);
-    let tri = vec![
-        base + tip_dir * 2.7,
-        base - tip_dir * 0.9 + radial * 2.3,
-        base - tip_dir * 0.9 - radial * 2.3,
-    ];
-    ui.painter()
-        .add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
-
-    if enabled {
-        hand(response)
-    } else {
-        response
-    }
+    dial(ui, enabled, 20.0, true)
 }
 
 /// 展开 / 收起用的小箭头。
@@ -2090,6 +2181,165 @@ pub fn back_button(ui: &mut Ui) -> Response {
     hand(response)
 }
 
+
+/// 列表行里那几样控件（图标键、开关）统一的高度。
+///
+/// 这几样东西在一行里并排站着，各自按自己的高度画就会错开一两个像素：
+/// 开关的沟槽居中在 26 高的框里，图标键是 24 见方，两个中心就差 1px，
+/// 而 1px 在并排的两颗圆角方块上看得出来（玩家报过，见 DEV.md 条目 120）。
+/// 所以高度只留这一个常量，两边都从这里取。
+pub const ROW_CONTROL_H: f32 = 24.0;
+
+/// 一枚只有图标的方按钮（列表行里「打开 / 删除」那种）。
+///
+/// 文字按钮在这几行里占掉的宽度很值钱：一行同时有名字、开关、两个操作，
+/// 中文两字按钮各占 60 上下，挤得名字没处放。图标 26 见方就够。
+///
+/// **不带悬停提示**：这三颗键的图形已经说清了「问一句 / 打开 / 丢掉」，
+/// 而气泡会跟着鼠标盖在列表上，反而挡住下面那一行。要解释的地方留给
+/// 感叹号键里面那个气泡，那才是玩家主动点开才看的信息。
+///
+/// 图标自己画线，不打字符：文件夹和垃圾桶在中文系统字体里要么缺字形，
+/// 要么大小跟旁边的字对不上。
+fn icon_button(ui: &mut Ui, enabled: bool, draw: impl FnOnce(&Painter, Pos2, Color32)) -> Response {
+    const W: f32 = 26.0;
+    const H: f32 = ROW_CONTROL_H;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(W, H), sense);
+    let hovered = enabled && response.hovered();
+    let (fill, stroke, ink) = if !enabled {
+        (card_fill(), Stroke::new(1.0, BORDER), TEXT_FAINT)
+    } else if hovered {
+        (accent_soft(), Stroke::new(1.0, accent_strong()), accent_strong())
+    } else {
+        (card_fill(), Stroke::new(1.0, BORDER), TEXT_WEAK)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    draw(ui.painter(), rect.center(), ink);
+    hand(response)
+}
+
+/// 「打开文件夹」：一个带标签页的文件夹。
+pub fn folder_button(ui: &mut Ui, enabled: bool) -> Response {
+    icon_button(ui, enabled, |painter, c, ink| {
+        let stroke = Stroke::new(1.4, ink);
+        let body = Rect::from_min_max(
+            Pos2::new(c.x - 6.0, c.y - 3.0),
+            Pos2::new(c.x + 6.0, c.y + 5.0),
+        );
+        painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        // 标签页：只有左上那一小截，压在文件夹口上。
+        let tab = Rect::from_min_max(
+            Pos2::new(c.x - 6.0, c.y - 5.0),
+            Pos2::new(c.x - 1.5, c.y - 3.0),
+        );
+        painter.rect_stroke(tab, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    })
+}
+
+/// 「删除」：一个垃圾桶。盖子单独一条横线，桶身收窄一点。
+pub fn trash_button(ui: &mut Ui, enabled: bool) -> Response {
+    icon_button(ui, enabled, |painter, c, ink| {
+        let stroke = Stroke::new(1.4, ink);
+        // 提手
+        painter.line_segment(
+            [Pos2::new(c.x - 2.0, c.y - 6.0), Pos2::new(c.x + 2.0, c.y - 6.0)],
+            stroke,
+        );
+        // 盖
+        painter.line_segment(
+            [Pos2::new(c.x - 5.0, c.y - 4.0), Pos2::new(c.x + 5.0, c.y - 4.0)],
+            stroke,
+        );
+        // 桶身：两侧各往里收一点，底边封口
+        painter.line_segment(
+            [Pos2::new(c.x - 3.5, c.y - 4.0), Pos2::new(c.x - 2.8, c.y + 5.0)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(c.x + 3.5, c.y - 4.0), Pos2::new(c.x + 2.8, c.y + 5.0)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(c.x - 2.8, c.y + 5.0), Pos2::new(c.x + 2.8, c.y + 5.0)],
+            stroke,
+        );
+        // 桶里两道竖线：没有它们，远看只是一个杯子。
+        painter.line_segment(
+            [Pos2::new(c.x - 1.0, c.y - 1.5), Pos2::new(c.x - 0.8, c.y + 3.0)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(c.x + 1.0, c.y - 1.5), Pos2::new(c.x + 0.8, c.y + 3.0)],
+            stroke,
+        );
+    })
+}
+/// 「这个模组从哪儿来」：一个圈里一支感叹号。
+///
+/// 和「打开 / 删除」同款方框，只是图形换成感叹号 —— 一颗字母 i 在这台机器
+/// 的中文字体里会和旁边的字对不齐，画线反而稳。
+pub fn info_button(ui: &mut Ui, enabled: bool) -> Response {
+    icon_button(ui, enabled, |painter, c, ink| {
+        painter.circle_stroke(c, 6.0, Stroke::new(1.4, ink));
+        // 竖笔短一点、点离得开一点：挨太近远看就是一条线，认不出是感叹号。
+        painter.line_segment(
+            [Pos2::new(c.x, c.y - 3.4), Pos2::new(c.x, c.y + 0.2)],
+            Stroke::new(1.6, ink),
+        );
+        painter.circle_filled(Pos2::new(c.x, c.y + 3.4), 0.95, ink);
+    })
+}
+
+/// 「有新版本」：一枚朝上的箭头。
+///
+/// 跟「打开 / 删除 / 信息」同款方框，只是底色换成强调色 —— 这一颗是列表里
+/// 唯一「可以动」的键，混在几枚灰键里也该一眼看见。图形画线不写字：箭头的
+/// 字形在不同字体里胖瘦差得远，画出来才和旁边几颗一样重。
+pub fn update_button(ui: &mut Ui, enabled: bool) -> Response {
+    const W: f32 = 26.0;
+    const H: f32 = 24.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(W, H), sense);
+    let hovered = enabled && response.hovered();
+    let (fill, stroke, ink) = if !enabled {
+        (card_fill(), Stroke::new(1.0, BORDER), TEXT_FAINT)
+    } else if hovered {
+        (accent_strong(), Stroke::new(1.0, accent_strong()), accent_ink())
+    } else {
+        (accent_soft(), Stroke::new(1.0, accent_strong()), accent_strong())
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let pen = Stroke::new(1.6, ink);
+    // 杆：底下留一点空，看着才像一支箭而不是一根竖线。
+    ui.painter().line_segment(
+        [Pos2::new(c.x, c.y + 5.5), Pos2::new(c.x, c.y - 3.6)],
+        pen,
+    );
+    // 两撇箭头。收在 4.6 上：再长就顶到方框的圆角上了。
+    ui.painter().line_segment(
+        [Pos2::new(c.x - 4.0, c.y - 0.2), Pos2::new(c.x, c.y - 4.6)],
+        pen,
+    );
+    ui.painter().line_segment(
+        [Pos2::new(c.x + 4.0, c.y - 0.2), Pos2::new(c.x, c.y - 4.6)],
+        pen,
+    );
+    hand(response).on_hover_text("换成这个项目适合当前实例的最新版")
+}
 /// 一条会跟着展开进度连续翻面的小箭头。
 ///
 /// [`chevron_button`] 只管「开着 / 收着」两态；折叠动画里箭头得一路转过去，
@@ -2253,7 +2503,7 @@ pub fn combo(
     width: f32,
     menu_contents: impl FnOnce(&mut Ui),
 ) -> Response {
-    combo_impl(ui, id_salt, selected_text, width, false, menu_contents)
+    combo_impl(ui, id_salt, selected_text, width, false, false, menu_contents).text
 }
 
 /// 和 `combo` 一样，只是按钮上的字和菜单里的每一项都居中。
@@ -2267,7 +2517,38 @@ pub fn combo_centered(
     width: f32,
     menu_contents: impl FnOnce(&mut Ui),
 ) -> Response {
-    combo_impl(ui, id_salt, selected_text, width, true, menu_contents)
+    combo_impl(ui, id_salt, selected_text, width, true, false, menu_contents).text
+}
+
+/// 拆开热区的下拉框：点字那半和点箭头那半是两件事。
+///
+/// 资源页的版本筛选要的就是这个：点版本号直接改字，点箭头才摊开菜单。
+/// 原来靠菜单里多一项「自己输入…」，可玩家得先展开、再在一长串版本号里
+/// 找到那一项，比直接在框上点一下多两步。
+///
+/// 样子、宽度、浮层全和 `combo_centered` 一样 —— 只多切了一道竖线。
+/// 返回两半各自的响应：调用方得知道点的是哪一块。
+///
+/// 不拆的时候两半是同一个响应，所以 `combo` / `combo_centered` 直接取
+/// `text` 就还原成原来那颗按钮，调用处一个字都不用改。
+pub fn combo_split(
+    ui: &mut Ui,
+    id_salt: &str,
+    selected_text: impl Into<egui::WidgetText>,
+    width: f32,
+    menu_contents: impl FnOnce(&mut Ui),
+) -> ComboHit {
+    combo_impl(ui, id_salt, selected_text, width, true, true, menu_contents)
+}
+
+/// `combo_split` 的两半：`text` 是按钮里写字那块，`arrow` 是右端箭头那块。
+///
+/// 两块矩形首尾相接、没有缝，加起来正好是整颗按钮。分界线落在文字区右沿，
+/// 所以箭头连带它左边那道缝都归 `arrow`。
+#[derive(Clone, Debug)]
+pub struct ComboHit {
+    pub text: Response,
+    pub arrow: Response,
 }
 
 /// 浮层上沿的圆角：展开时削平接缝那两角，收起时原样还回去。
@@ -2348,8 +2629,9 @@ fn combo_impl(
     selected_text: impl Into<egui::WidgetText>,
     width: f32,
     centered: bool,
+    split_click: bool,
     menu_contents: impl FnOnce(&mut Ui),
-) -> Response {
+) -> ComboHit {
     let ctx = ui.ctx().clone();
     let button_id = ui.make_persistent_id(id_salt);
     let open_id = button_id.with("combo-open");
@@ -2380,7 +2662,7 @@ fn combo_impl(
     // 这一帧的进度还没算出来。收起时 `prev_t` 从 1 落回 0，箭头正好一路翻回去。
     let arrow_open = if open { 1.0 } else { prev_t.clamp(0.0, 1.0) };
     // 方向由按钮自己算：得先按真实尺寸把它摆出来，才知道它离窗口底边多远。
-    let (response, side) = combo_button(
+    let (hit, side) = combo_button(
         ui,
         selected_text.into(),
         width,
@@ -2389,11 +2671,19 @@ fn combo_impl(
             seam_square,
             arrow_open,
             centered,
+            split: split_click,
         },
         last_height,
     );
 
-    if response.clicked() {
+    // 拆过热区的按钮只认箭头那半：字那半是「就地改字」的热区，
+    // 点它顺手把菜单也摊开的话，玩家刚点一下就还得再关一次。
+    let asked = if split_click {
+        hit.arrow.clicked()
+    } else {
+        hit.text.clicked()
+    };
+    if asked {
         // 点按钮永远是「开 / 关」。
         open = !open;
     } else if open && ui.input(|i| i.pointer.any_click() || i.key_pressed(egui::Key::Escape)) {
@@ -2410,12 +2700,15 @@ fn combo_impl(
     // 按钮贴着窗口下沿时下面没有位置了，浮层翻到按钮上方去 —— 否则 egui 会
     // 把它硬顶上去，而动画还按「从下沿拉出来」走，接缝和滑入方向全反着。
     // 方向由按钮自己定（它知道自己的真实矩形），这里只管照着画。
-    let pos = Pos2::new(response.rect.left(), side.seam(response.rect));
+    // 拆过之后 `text` 只是左半截：拿它定浮层的位置，左边和下沿照样对得上，
+    // 可读起来像「浮层挂在半截按钮下面」。两块合起来才是整颗按钮。
+    let button_rect = hit.text.rect.union(hit.arrow.rect);
+    let pos = Pos2::new(button_rect.left(), side.seam(button_rect));
     let layer = SpringLayer::new(area_id, anim_id, open, pos)
         .pivot(side.pivot())
         .width(width)
         // 从按钮那条边后面拉出来，而不是悬在缝里淡入。
-        .pull_from(side.seam(response.rect), side == Side::Below);
+        .pull_from(side.seam(button_rect), side == Side::Below);
     spring_layer(&ctx, layer, |ui| {
         egui::containers::menu::menu_style(ui.style_mut());
         // 接缝那侧两个角削平，和按钮的边对齐成一条直线：两块拼在一起才像同一个
@@ -2447,7 +2740,7 @@ fn combo_impl(
         ctx.data_mut(|d| d.insert_temp(height_id, frame.response.rect.height()));
     });
 
-    response
+    hit
 }
 
 /// 浮层滑出来的距离里，除了自身高度之外再留的余量。
@@ -2744,6 +3037,8 @@ struct ComboLook {
     seam_square: bool,
     arrow_open: f32,
     centered: bool,
+    /// 要不要把「字」和「箭头」拆成两个热区（见 `combo_split`）。
+    split: bool,
 }
 
 fn combo_button(
@@ -2752,12 +3047,13 @@ fn combo_button(
     width: f32,
     look: ComboLook,
     popup_height: f32,
-) -> (Response, Side) {
+) -> (ComboHit, Side) {
     let ComboLook {
         open,
         seam_square,
         arrow_open,
         centered,
+        split,
     } = look;
     let pad = ui.spacing().button_padding;
     let arrow_w = ui.spacing().icon_width;
@@ -2788,6 +3084,32 @@ fn combo_button(
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
+    // 拆热区只在调用方要的时候做：多两次 `interact` 就把那两块从按钮自己的
+    // `Sense::click` 里挖走了，按钮的响应收不到落在那儿的点击。普通下拉框
+    // 不需要分，白丢命中判定不划算。
+    //
+    // 分界线落在「文字区右沿」：左边那块一直铺到箭头左边那道缝的起点，
+    // 右边那块连缝带箭头一起收 —— 中间不留谁都不管的一像素。
+    let hit = if split {
+        let arrow_w_hit = (arrow_w + ARROW_GAP + pad.x).min(rect.width() * 0.5);
+        let arrow_hit_rect = Rect::from_min_max(
+            Pos2::new(rect.right() - arrow_w_hit, rect.top()),
+            rect.max,
+        );
+        let text_hit_rect = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right() - arrow_w_hit, rect.bottom()),
+        );
+        let text = ui.interact(text_hit_rect, response.id.with("text"), Sense::click());
+        let arrow = ui.interact(arrow_hit_rect, response.id.with("arrow"), Sense::click());
+        ComboHit { text, arrow }
+    } else {
+        ComboHit {
+            text: response.clone(),
+            arrow: response,
+        }
+    };
+
     // 浮层往哪边长：按钮摆好之后才知道它离窗口底边多远。
     let side = if flip_up(rect, ui.ctx().content_rect(), popup_height) {
         Side::Above
@@ -2795,10 +3117,19 @@ fn combo_button(
         Side::Below
     };
 
+    // 拆过热区之后不能再用 `Style::interact(&response)`：按钮自己的响应只认得
+    // 没被挖走的那一小块，鼠标压在字上时它还是「没悬停」，整颗按钮不会亮。
+    // 按两半合起来判，顺序照抄 egui：按下 > 悬停 > 常态。
+    let active = hit.text.is_pointer_button_down_on() || hit.arrow.is_pointer_button_down_on();
+    let hovered = hit.text.hovered() || hit.arrow.hovered();
     let visuals = if open {
         ui.style().visuals.widgets.open
+    } else if active {
+        ui.style().visuals.widgets.active
+    } else if hovered {
+        ui.style().visuals.widgets.hovered
     } else {
-        *ui.style().interact(&response)
+        ui.style().visuals.widgets.inactive
     };
 
     // 接缝没散之前把**接缝那一侧**的两个角削平：浮层往下弹时贴的是按钮下沿，
@@ -2862,7 +3193,7 @@ fn combo_button(
         visuals.fg_stroke.color,
     );
 
-    (response, side)
+    (hit, side)
 }
 
 /// 账户头像：有皮肤就画那张脸，没有就画个首字母占位。
@@ -3149,7 +3480,8 @@ pub fn switch(ui: &mut Ui, text: &str, on: bool, enabled: bool) -> Response {
     const TRACK_W: f32 = 34.0;
     const TRACK_H: f32 = 19.0;
     const KNOB: f32 = 15.0;
-    const ROW_H: f32 = 26.0;
+    // 跟图标键一样高：同一行里并排站着，中心必须落在同一条线上。
+    const ROW_H: f32 = ROW_CONTROL_H;
     const KNOB_INSET: f32 = 2.0;
 
     let (rect, response) =
@@ -3298,6 +3630,192 @@ pub fn intro_slide<R>(
     let shift = egui::emath::TSTransform::from_translation(intro_offset(progress, from));
     ui.with_visual_transform(shift, add).inner
 }
+// ---- 弹窗弹出 ----
+
+/// 弹窗「弹出来」时从多大开始长（1.0 就是原尺寸）。
+///
+/// 再小一点就看着像「从远处飞过来」，不是「从这里弹出来」；
+/// 0.86 大约是缩一圈，四边同时收进去，中心不动。
+pub const DIALOG_POP_FROM: f32 = 0.86;
+
+/// 弹出的时长（秒）。比换页短：这是一张要人读的卡片，不是页面切换。
+pub const DIALOG_POP_SECS: f32 = 0.22;
+
+/// 弹出用的缓动：先冲过一点再回落，看着像「蹦」出来而不是「长」出来。
+fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    const C1: f32 = 1.701_58;
+    const C3: f32 = C1 + 1.0;
+    1.0 + C3 * (t - 1.0).powi(3) + C1 * (t - 1.0).powi(2)
+}
+
+/// 弹出进度 `progress`（0..=1）这一刻的缩放。
+///
+/// 从 [`DIALOG_POP_FROM`] 长到 1.0，中间略微过冲 —— 那一点点过冲是「弹」
+/// 和「淡入」的区别。1.0 收在正正好好的原尺寸上，不会停在放大状态。
+pub fn dialog_pop_scale(progress: f32) -> f32 {
+    DIALOG_POP_FROM + (1.0 - DIALOG_POP_FROM) * ease_out_back(progress)
+}
+
+/// 每帧算一次弹出缩放。返回 `None` 表示这一帧什么都不用做：动画关掉了，
+/// 或者这一轮早就演完了。
+///
+/// 计时从第一次调用开始，而不是从「决定弹窗」那刻起：弹窗要先抓一张糊底、
+/// 等下一帧才画得出来，从别处起算的话动画会在还没画出来时就播完了。
+///
+/// 「演完了」得记在槽里（`Some(None)`），不能拿「槽是空的」来表示：
+/// 启动弹窗要活好几秒，清空之后下一帧再进来就等于重新开始计时 ——
+/// 于是每 0.22 秒弹一轮，没完没了。
+pub fn dialog_pop(
+    slot: &mut Option<Option<std::time::Instant>>,
+    animate: bool,
+    ctx: &egui::Context,
+) -> Option<f32> {
+    if !animate {
+        *slot = Some(None);
+        return None;
+    }
+    let started = match *slot {
+        // 早演完了：安静地留在原尺寸，别再从头来一遍。
+        Some(None) => return None,
+        Some(Some(at)) => at,
+        None => {
+            let now = std::time::Instant::now();
+            *slot = Some(Some(now));
+            now
+        }
+    };
+    let progress = started.elapsed().as_secs_f32() / DIALOG_POP_SECS;
+    if progress >= 1.0 {
+        *slot = Some(None);
+        return None;
+    }
+    // 动画期间要每帧都来，否则它就成了几帧一跳的幻灯片。
+    ctx.request_repaint();
+    Some(dialog_pop_scale(progress))
+}
+
+/// 把这一帧已经画在 `layer` 上的东西，绕 `center` 缩放到 `scale`。
+///
+/// 缩放只作用在已经画出来的图形上，不动输入：卡片收进来的那几帧仍然能点，
+/// 只是位置错了零点几像素。用 `after_rounding` 那一版，收在 1.0 时不会因为
+/// 取整差一个像素而抖一下。`scale` 到 1.0 就直接返回，省掉一次整层遍历。
+pub fn pop_layer(ctx: &egui::Context, layer: egui::LayerId, center: Pos2, scale: f32) {
+    if scale >= 1.0 {
+        return;
+    }
+    ctx.transform_layer_shapes_after_rounding(
+        layer,
+        egui::emath::TSTransform::new(center.to_vec2() * (1.0 - scale), scale),
+    );
+}
+
+/// 弹窗入场这一刻要用的两件事：卡片缩放、糊底浓度。
+pub struct DialogIn {
+    /// 卡片这一帧的缩放（1.0 = 已经到位）。
+    pub scale: f32,
+    /// 糊底这一帧的不透明度（1.0 = 完全糊住）。
+    pub veil: f32,
+}
+
+/// 从卡片第一次画出来的那一帧开始算的入场进度。
+///
+/// 和 [`dialog_pop`] 是同一支曲线，只是多回一个「糊底该多浓」：
+/// 糊底跟着卡片一起浮上来，比「先糊一下再弹卡片」自然得多。
+/// 返回 `None` 表示这一帧什么都不用做（动画关着，或者早演完了）。
+pub fn pop_in(
+    slot: &mut Option<Option<std::time::Instant>>,
+    animate: bool,
+    ctx: &egui::Context,
+) -> Option<DialogIn> {
+    let scale = dialog_pop(slot, animate, ctx)?;
+    let progress = (scale - DIALOG_POP_FROM) / (1.0 - DIALOG_POP_FROM);
+    Some(DialogIn {
+        scale,
+        veil: progress.clamp(0.0, 1.0),
+    })
+}
+
+/// 弹窗里翻一页要滑多久（秒）。
+///
+/// 比弹出长：滑的是整页内容，太快就只剩「闪了一下」。
+pub const STEP_SLIDE_SECS: f32 = 0.24;
+
+/// 翻页时新旧两页各滑多远（逻辑像素）。
+///
+/// 比卡片本身窄一点：滑出去的那页要能看出是「退到一边」，
+/// 又不至于整张飞出卡片外面。
+pub const STEP_SLIDE_PX: f32 = 44.0;
+
+/// 一页此刻该画在哪儿、有多实。
+pub struct StepSlide {
+    /// 相对原位横向偏移（正数 = 偏右）。
+    pub dx: f32,
+    /// 不透明度（0 = 看不见，1 = 完全实）。
+    pub alpha: f32,
+}
+
+/// 翻页这一帧的进度与方向：`(0 = 刚从边上进来, 1 = 完全就位, 是不是往后翻)`。
+///
+/// 方向由「从第几页来」决定，不用另外传：往后翻（下一步）是左 → 右，
+/// 往前翻（上一步）是右 → 左。
+pub fn step_slide(
+    mark: &mut Option<(usize, usize, std::time::Instant)>,
+    to: usize,
+    animate: bool,
+    ctx: &egui::Context,
+) -> Option<(f32, bool)> {
+    if !animate {
+        *mark = None;
+        return None;
+    }
+    match *mark {
+        // 同一个方向上接着走：算这一帧的进度。
+        Some((from, seen, started)) if seen == to => {
+            let elapsed = started.elapsed().as_secs_f32();
+            if elapsed >= STEP_SLIDE_SECS {
+                // 演完了就安静下来，但**不抹掉槽**：抹了之后下次翻页就不知道
+                // 自己是从哪一页来的，方向也就丢了（往回翻会当成第一次）。
+                return None;
+            }
+            ctx.request_repaint();
+            Some(((elapsed / STEP_SLIDE_SECS).clamp(0.0, 1.0), to > from))
+        }
+        // 换了一页：从上一页起步，重新计一次。
+        _ => {
+            let from = match *mark {
+                Some((_, seen, _)) => seen,
+                None => to,
+            };
+            // 就算这一帧不动，也要把「现在停在哪一页」记下来。
+            // 早先这里 `from == to` 时清空槽，结果第一次翻页永远拿不到
+            // 上一页（mark 空着，from 只能等于 to），动画一次都播不出来。
+            *mark = Some((from, to, std::time::Instant::now()));
+            if from == to {
+                return None;
+            }
+            ctx.request_repaint();
+            Some((0.0, to > from))
+        }
+    }
+}
+
+/// 翻页动画里，正被换进来的那一页此刻的样子。
+///
+/// 旧页不跟着退：卡片本身不动，只让新的一页从边上滑进来 ——
+/// 两页同时画会让两份控件叠在一起抢点击，不值当。
+pub fn step_enter(progress: f32, forward: bool) -> StepSlide {
+    let t = progress.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+    let rest = 1.0 - eased;
+    let dx = if forward {
+        -STEP_SLIDE_PX * rest
+    } else {
+        STEP_SLIDE_PX * rest
+    };
+    StepSlide { dx, alpha: t }
+}
+
 // ---- 列表逐行进场 ----
 //
 // 版本列表、下载版本、资源下载三个列表共用这一套：每行按序号排队淡入，
@@ -4262,6 +4780,67 @@ mod tests {
             assert!(now <= prev + 1e-6, "第 {step} 步位移变大了：{prev} -> {now}");
             prev = now;
         }
+    }
+
+    /// 弹窗从缩一圈长到原尺寸，中间略过冲，落位必须是 1.0。
+    ///
+    /// 停在放大状态会一直糊着，停在缩小状态会永远差一圈 —— 两头都得钉死。
+    #[test]
+    fn a_dialog_pops_out_and_lands_on_its_real_size() {
+        assert!((dialog_pop_scale(0.0) - DIALOG_POP_FROM).abs() < 1e-4);
+        assert!((dialog_pop_scale(1.0) - 1.0).abs() < 1e-4);
+        // 中间要过冲一点点 —— 那一下过冲才是「弹」的感觉。
+        let peak = (0..=100)
+            .map(|i| dialog_pop_scale(i as f32 / 100.0))
+            .fold(f32::MIN, f32::max);
+        assert!(peak > 1.0, "弹出过程中应当略微过冲，实测峰值 {peak}");
+        // 过冲是「一点点」，不是整张卡片放大一圈。
+        assert!(peak < 1.05, "过冲太大，实测峰值 {peak}");
+    }
+
+    /// 关掉动画时一帧都不播：直接说「不用管」，并且记下这一轮不播。
+    #[test]
+    fn a_dialog_stands_still_when_animations_are_off() {
+        let ctx = egui::Context::default();
+        let mut slot = Some(Some(std::time::Instant::now()));
+        assert!(dialog_pop(&mut slot, false, &ctx).is_none());
+        assert_eq!(
+            slot,
+            Some(None),
+            "关掉动画时也要记成「演完了」，别下帧又从头算"
+        );
+    }
+
+    /// 已经播完的弹窗再问一次，仍然是「不用管」—— 不许重新播放。
+    ///
+    /// 这是「反复弹」那个 bug 的钉子：卡片会一直开着，播完清空计时再来一帧
+    /// 就等于每 0.22 秒重弹一次。
+    #[test]
+    fn a_finished_pop_hands_the_scale_back_to_one() {
+        let ctx = egui::Context::default();
+        let mut slot = Some(Some(std::time::Instant::now() - std::time::Duration::from_secs(5)));
+        assert!(dialog_pop(&mut slot, true, &ctx).is_none());
+        assert_eq!(slot, Some(None), "播完就该记成「演完了」");
+        for _ in 0..30 {
+            assert!(
+                dialog_pop(&mut slot, true, &ctx).is_none(),
+                "播完的弹窗不该再弹一遍"
+            );
+        }
+        assert_eq!(slot, Some(None));
+    }
+
+    /// 第一次问的时候要从缩一圈开始，而不是一上来就满尺寸。
+    #[test]
+    fn a_fresh_pop_starts_from_the_small_size() {
+        let ctx = egui::Context::default();
+        let mut slot: Option<Option<std::time::Instant>> = None;
+        let first = dialog_pop(&mut slot, true, &ctx).expect("第一次问要开始计时");
+        assert!(
+            (first - DIALOG_POP_FROM).abs() < 0.02,
+            "第一帧该接近起始尺寸 {DIALOG_POP_FROM}，实测 {first}"
+        );
+        assert!(matches!(slot, Some(Some(_))), "计时该记下了");
     }
 
     /// 关掉动画时一帧都不播：`intro_progress` 要立刻返回 None。
@@ -6483,6 +7062,191 @@ mod tests {
             "到位之后就别再动了，{} -> {}",
             on,
             still
+        );
+    }
+
+    #[test]
+    fn the_first_flip_still_knows_which_way_it_is_going() {
+        let ctx = egui::Context::default();
+        let mut mark = None;
+        // 头一帧停在第 0 页：不该动，但要记住自己停在哪。
+        assert!(step_slide(&mut mark, 0, true, &ctx).is_none());
+        // 翻到第 1 页：这一步是往后的，得从左边滑进来。
+        let (progress, forward) = step_slide(&mut mark, 1, true, &ctx).expect("翻页头一帧要有动画");
+        assert!(progress.abs() < 0.001, "头一帧该从边上起步，实际 {progress}");
+        assert!(forward, "第 0 页到第 1 页是往后翻");
+    }
+
+    #[test]
+    fn going_back_slides_the_other_way() {
+        let ctx = egui::Context::default();
+        let mut mark = None;
+        step_slide(&mut mark, 2, true, &ctx);
+        let (_, forward) = step_slide(&mut mark, 1, true, &ctx).expect("往回翻也要有动画");
+        assert!(!forward, "第 2 页到第 1 页是往前翻");
+    }
+
+    #[test]
+    fn a_page_slides_in_from_the_side_it_should() {
+        // 起步那一刻还在边上，落位之后正好在原处。
+        let forward = step_enter(0.0, true);
+        assert!(forward.dx < 0.0, "往后翻该从左边进来，实际 {}", forward.dx);
+        assert!(forward.alpha.abs() < 0.001);
+
+        let back = step_enter(0.0, false);
+        assert!(back.dx > 0.0, "往前翻该从右边进来，实际 {}", back.dx);
+
+        let settled = step_enter(1.0, true);
+        assert!(settled.dx.abs() < 0.001, "落位后不该还有偏移");
+        assert!((settled.alpha - 1.0).abs() < 0.001);
+    }
+
+    /// 无头跑一帧拆开热区的下拉框，返回两半的矩形、浮层 id、以及两半各自认没认这次点击。
+    fn run_split_combo(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (Rect, Rect, Id, bool, bool) {
+        let mut text_rect = Rect::NOTHING;
+        let mut arrow_rect = Rect::NOTHING;
+        let mut popup_id = Id::NULL;
+        let mut text_clicked = false;
+        let mut arrow_clicked = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let mut picked = 0;
+                let hit = combo_split(ui, "split-combo", "全部版本", 120.0, |ui| {
+                    ui.selectable_value(&mut picked, 1, "一");
+                });
+                text_rect = hit.text.rect;
+                arrow_rect = hit.arrow.rect;
+                text_clicked = hit.text.clicked();
+                arrow_clicked = hit.arrow.clicked();
+                popup_id = ui.make_persistent_id("split-combo").with("combo-popup");
+            },
+        );
+        out.textures_delta.clear();
+        (text_rect, arrow_rect, popup_id, text_clicked, arrow_clicked)
+    }
+
+    /// 两半得首尾相接、拼满整颗按钮：中间漏一条缝的话，那条缝点下去谁都不管。
+    #[test]
+    fn a_split_combo_cuts_its_button_in_two_without_a_gap() {
+        let ctx = egui::Context::default();
+        let (text, arrow, _, _, _) = run_split_combo(&ctx, 0.0, Vec::new());
+        assert!(text.left() < arrow.left(), "字那半得在左边");
+        assert!(
+            (text.right() - arrow.left()).abs() < 0.01,
+            "两半之间不该留缝：{} -> {}",
+            text.right(),
+            arrow.left()
+        );
+        assert!((text.top() - arrow.top()).abs() < 0.01);
+        assert!((text.bottom() - arrow.bottom()).abs() < 0.01);
+        // 箭头那半不能窄到点不着：至少得容得下箭头本身。
+        assert!(arrow.width() >= 10.0, "箭头热区太窄：{}", arrow.width());
+    }
+
+    /// 一行里并排站着的那几样控件，中心必须落在同一条线上。
+    ///
+    /// 玩家报过这个：三颗图标键跟右边的开关不在一条水平线上（DEV.md 条目 120）。
+    /// 图标键是 24 见方，开关的框当年是 26 高、沟槽居中在框里，两个中心
+    /// 就差 (26 - 24) / 2 像素。现在两边都从 ROW_CONTROL_H 取高度，这条用例
+    /// 把「错开一像素」钉死：以后谁再单独改其中一边的高度，这里会先红。
+    #[test]
+    fn a_row_puts_its_icons_and_its_switch_on_one_line() {
+        let _guard = SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_animations(false);
+        let ctx = egui::Context::default();
+
+        let mut centres: Vec<(&'static str, f32)> = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    let info = info_button(ui, true);
+                    centres.push(("info", info.rect.center().y));
+                    let folder = folder_button(ui, true);
+                    centres.push(("folder", folder.rect.center().y));
+                    let trash = trash_button(ui, true);
+                    centres.push(("trash", trash.rect.center().y));
+                    let toggle = ui
+                        .allocate_ui(egui::vec2(40.0, ROW_CONTROL_H), |ui| {
+                            switch(ui, "", true, true)
+                        })
+                        .inner;
+                    centres.push(("switch", toggle.rect.center().y));
+                });
+            },
+        );
+        out.textures_delta.clear();
+
+        let first = centres.first().expect("总得画出点什么").1;
+        for (name, y) in &centres {
+            assert!(
+                (y - first).abs() < 0.01,
+                "{name} 的中心在 {y:.2}，第一个在 {first:.2} —— 同一行里错开了"
+            );
+        }
+    }
+    /// 点字只报字被点了，菜单不许摊开；点箭头才展开。
+    #[test]
+    fn a_split_combo_opens_only_from_its_arrow() {
+        let ctx = egui::Context::default();
+        let press = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let release = |pos: Pos2| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+
+        let (text, arrow, popup_id, _, _) = run_split_combo(&ctx, 0.0, Vec::new());
+        let mut time = 0.0_f64;
+        time += 0.016;
+        let (_, _, _, text_clicked, arrow_clicked) = run_split_combo(&ctx, time, press(text.center()));
+        time += 0.016;
+        let (_, _, _, text_clicked2, _) = run_split_combo(&ctx, time, release(text.center()));
+        assert!(text_clicked || text_clicked2, "点字那半该认出这次点击");
+        assert!(!arrow_clicked, "点字那半不该被箭头认领");
+        assert!(
+            ctx.memory(|m| m.area_rect(popup_id)).is_none(),
+            "点字是「改字」，不该摊开菜单"
+        );
+
+        // 再点箭头：这回菜单该出来了。
+        for _ in 0..4 {
+            time += 0.016;
+            run_split_combo(&ctx, time, Vec::new());
+        }
+        time += 0.016;
+        run_split_combo(&ctx, time, press(arrow.center()));
+        time += 0.016;
+        run_split_combo(&ctx, time, release(arrow.center()));
+        assert!(
+            ctx.memory(|m| m.area_rect(popup_id)).is_some(),
+            "点箭头该把菜单摊开"
         );
     }
 }

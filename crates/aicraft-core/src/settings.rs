@@ -1210,7 +1210,7 @@ fn resolve_data_dir() -> PathBuf {
     candidates.pop().unwrap_or_else(std::env::temp_dir)
 }
 
-/// 账号相关文件（`accounts.json` + `machine.key` + 头像缓存）放哪。
+/// 账号相关文件（`accounts.json` + `machine.key` + 头像缓存 + 皮肤库）放哪。
 ///
 /// 和 [`data_dir`] 故意分开：设置和日志跟着走便携目录没问题，但账号是两个
 /// 东西——它体积不随使用变、内容敏感、而且「解压到哪就在哪」会让玩家把

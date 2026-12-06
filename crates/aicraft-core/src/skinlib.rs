@@ -3,10 +3,16 @@
 //! 存的是「原样的 PNG 字节」，不是解码后的像素：上传接口要的是一整张图，
 //! 重新编码一遍既多一层出错的地方，也会把玩家图里那些附加块洗掉。
 //!
-//! 目录（`data_dir()/skinlib/<账号>/`）：
+//! 目录（`accounts_dir()/skinlib/<账号>/`）—— 和账号数据挤在同一个文件夹里：
 //!
 //! - `<id>.png`    贴图本体
 //! - `index.json`  顺序、名字、模型、保存时间
+//!
+//! 库是账号的附属物，所以跟着账号数据走，不跟 `data_dir()`（exe 旁边那个便携
+//! 文件夹）走。放在便携目录里会出岔子：删掉账号、换台机器、或者只是把便携
+//! 文件夹挪个位置，账号数据和皮肤库就分了家 —— 一边还在，另一边成了没人认领
+//! 的贴图。老位置上的那份由 [`open_for`] 在第一次打开库时搬过来，账号被删掉
+//! 时由 [`purge`] 连同整架贴图一起收走。
 //!
 //! **一个账号一个库**：皮肤是跟着账号走的，两个账号共用一个库会让人分不清
 //! 「这条是给谁的」—— 大号存了张细手臂，小号换上去才发现模型不对。
@@ -42,6 +48,109 @@ fn account_dir(account: &str) -> String {
     } else {
         format!("x-{}", &crate::sha256::sha256_hex(account.as_bytes())[..16])
     }
+}
+
+/// 打开某个账号的库，顺手把老位置上的那份搬过来。
+///
+/// 界面只调这一个入口：库在哪、要不要迁移，都不该由 UI 操心。
+///
+/// 老位置是 `data_dir()`，新位置是 `accounts_dir()`。两者相同时（账号目录
+/// 被策略锁死、退回便携目录那种情况）什么都不用搬。
+pub fn open_for(account: &str) -> Library {
+    let root = crate::settings::accounts_dir();
+    let old = crate::settings::data_dir();
+    if old != root {
+        migrate_account(&old, &root, account);
+    }
+    let mut library = Library::open(dir_for(&root, account));
+    // 老版本还把所有人的模板堆在一起（`skinlib/index.json`），没记是谁存的。
+    // 第一个打开账户页的账号把它收下，之后就是各管各的。两处都看一眼：
+    // 新根上万一还有没搬走的，老根上那份也可能还没被收。
+    library.adopt_legacy(&root.join("skinlib"));
+    if old != root {
+        library.adopt_legacy(&old.join("skinlib"));
+    }
+    library
+}
+
+/// 把老位置上某个账号的库搬到新位置。归还是否真的搬过。
+///
+/// `old_data_dir` 与 `new_data_dir` 都是「skinlib 的父目录」。目标已经存在就
+/// 什么都不做：新位置上那份才是现在在用的，不能被老的盖掉。
+///
+/// 搬（rename）而不是复制：两份都留着，下次又会有人往永远读不到的那份里存。
+/// 跨盘 rename 会失败（便携目录在 U 盘、账号在 `%APPDATA%` 正是这种情况），
+/// 那时退回「整个目录逐文件复制，全成功才删源」。
+pub fn migrate_account(old_data_dir: &Path, new_data_dir: &Path, account: &str) -> bool {
+    let from = dir_for(old_data_dir, account);
+    let to = dir_for(new_data_dir, account);
+    if from == to || !from.is_dir() || to.exists() {
+        return false;
+    }
+    if std::fs::rename(&from, &to).is_ok() {
+        return true;
+    }
+    if !copy_dir(&from, &to) {
+        // 半截的新目录比没有更糟：下次会把半截当成「已经有了」。
+        let _ = std::fs::remove_dir_all(&to);
+        return false;
+    }
+    // 复制成功才删源：中途断电也只会是「两边都有」，不会「两边都没有」。
+    let _ = std::fs::remove_dir_all(&from);
+    true
+}
+
+/// 整目录照搬（跨卷搬家的退路）。
+fn copy_dir(from: &Path, to: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return false;
+    };
+    if std::fs::create_dir_all(to).is_err() {
+        return false;
+    }
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        let dst = to.join(name);
+        let ok = if src.is_dir() {
+            copy_dir(&src, &dst)
+        } else {
+            std::fs::copy(&src, &dst).is_ok()
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// 删掉某个账号的整个库：目录、贴图、索引，一起。
+///
+/// 账号被移除时调它 —— 库是账号的附属物，账号没了它就是一架点不到的贴图。
+/// 目录本来就不存在算成功：调用方要的是「删完就别再有」，不是「删过一次」。
+pub fn purge_account(data_dir: &Path, account: &str) -> Result<(), String> {
+    let dir = dir_for(data_dir, account);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("删不掉皮肤库：{}", e)),
+    }
+}
+
+/// 按真实位置删掉某个账号的库。
+///
+/// 两处都删：现在的位置，以及 `data_dir()` 那个老位置。账号可能从没打开过账户
+/// 页 —— 那样库还躺在老根上没搬过来，只删新位置等于没删。
+pub fn purge(account: &str) -> Result<(), String> {
+    let root = crate::settings::accounts_dir();
+    let old = crate::settings::data_dir();
+    let first = purge_account(&root, account);
+    if old != root {
+        purge_account(&old, account)?;
+    }
+    first
 }
 
 /// 旧库被收下的标记文件，放在旧库目录里。
@@ -635,5 +744,81 @@ mod tests {
         let names: Vec<&str> = lib.items().iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["皮肤 1", "皮肤 2"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 库跟着账号数据走：根一换，整架贴图要跟着挪过去，不能留在老地方。
+    #[test]
+    fn a_shelf_follows_the_account_root() {
+        let old = temp_dir("move-old");
+        let new = temp_dir("move-new");
+        let account = "dddddddd-0000-0000-0000-000000000000";
+        let bytes = skin(90);
+        let id = {
+            let mut lib = Library::open(dir_for(&old, account));
+            lib.save(&bytes, Variant::Slim, Some("跟着走")).unwrap()
+        };
+
+        assert!(migrate_account(&old, &new, account));
+        assert!(!dir_for(&old, account).exists(), "老位置该腾干净");
+        let lib = Library::open(dir_for(&new, account));
+        assert_eq!(lib.items().len(), 1);
+        assert_eq!(lib.items()[0].name, "跟着走");
+        assert_eq!(lib.read_png(&id).unwrap(), bytes, "搬过去的内容变了");
+
+        // 再搬一次什么都不做：新位置上那份已经是最新的，不能被老路径盖掉。
+        assert!(!migrate_account(&old, &new, account));
+        assert_eq!(Library::open(dir_for(&new, account)).items().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(&new);
+    }
+
+    /// 新位置已经有库时不许覆盖：那是现在在用的那份。
+    #[test]
+    fn a_newer_shelf_is_not_overwritten_by_the_old_one() {
+        let old = temp_dir("keep-old");
+        let new = temp_dir("keep-new");
+        let account = "eeeeeeee-0000-0000-0000-000000000000";
+        {
+            let mut lib = Library::open(dir_for(&old, account));
+            lib.save(&skin(100), Variant::Classic, Some("老的")).unwrap();
+        }
+        {
+            let mut lib = Library::open(dir_for(&new, account));
+            lib.save(&skin(110), Variant::Classic, Some("新的")).unwrap();
+        }
+        assert!(!migrate_account(&old, &new, account));
+        let lib = Library::open(dir_for(&new, account));
+        assert_eq!(lib.items().len(), 1);
+        assert_eq!(lib.items()[0].name, "新的");
+        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(&new);
+    }
+
+    /// 账号被删：整架贴图跟着走，目录里什么都不该剩下。
+    #[test]
+    fn removing_an_account_takes_its_whole_shelf() {
+        let root = temp_dir("purge");
+        let account = "ffffffff-0000-0000-0000-000000000000";
+        let dir = dir_for(&root, account);
+        {
+            let mut lib = Library::open(&dir);
+            lib.save(&skin(120), Variant::Classic, None).unwrap();
+            lib.save(&skin(130), Variant::Slim, None).unwrap();
+        }
+        assert!(dir.is_dir());
+
+        assert!(purge_account(&root, account).is_ok());
+        assert!(!dir.exists(), "整架贴图该一起消失");
+        // 删过了再删一次也算成功：调用方要的是「删完之后没有」，不是「删过一次」。
+        assert!(purge_account(&root, account).is_ok());
+        // 别人的库不该被顺带删掉。
+        let other = dir_for(&root, "11111111-1111-1111-1111-111111111111");
+        let mut lib = Library::open(&other);
+        lib.save(&skin(140), Variant::Classic, None).unwrap();
+        assert!(purge_account(&root, account).is_ok());
+        assert!(other.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

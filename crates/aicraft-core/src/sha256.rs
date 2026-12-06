@@ -196,8 +196,39 @@ fn compress(h: &mut [u32; 8], chunk: &[u8]) {
     h[7] = h[7].wrapping_add(hh);
 }
 
-#[cfg(test)]
-mod tests {
+/// HMAC-SHA256（RFC 2104）：给封好的包裹盖一个「只有拿着钥匙才算得出来」的章。
+///
+/// 原来的校验位是 `SHA256(明文)[..8]` —— 不带钥匙，谁都能给一段改过的明文
+/// 配一个新的校验位；换到 HMAC 之后，要伪造就得先有钥匙。
+pub fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    // 比块长的钥匙先压成 32 字节，短的就补零
+    let mut norm = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        norm[..32].copy_from_slice(&sha256(key));
+    } else {
+        norm[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner_key = [0x36u8; BLOCK];
+    let mut outer_key = [0x5cu8; BLOCK];
+    for index in 0..BLOCK {
+        inner_key[index] ^= norm[index];
+        outer_key[index] ^= norm[index];
+    }
+
+    let mut inner = Sha256Stream::new();
+    inner.update(&inner_key);
+    inner.update(message);
+    let inner_hash = inner.finish();
+
+    let mut outer = Sha256Stream::new();
+    outer.update(&outer_key);
+    outer.update(&inner_hash);
+    outer.finish()
+}
+
+#[cfg(test)]mod tests {
     use super::*;
 
     #[test]
@@ -251,5 +282,28 @@ mod tests {
     fn sha256_is_stable_across_calls() {
         assert_eq!(sha256(b"x"), sha256(b"x"));
         assert_ne!(sha256(b"x"), sha256(b"y"));
+    }
+    #[test]
+    fn hmac_matches_the_rfc_4231_vectors() {
+        // RFC 4231 第 4.2～4.4 条：覆盖「钥匙比块短」「恰好一块」「比块长」
+        assert_eq!(
+            crate::hex::to_hex(&hmac(&[0x0bu8; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            crate::hex::to_hex(&hmac(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        let long = [0xaau8; 131];
+        assert_eq!(
+            crate::hex::to_hex(&hmac(&long, b"Test Using Larger Than Block-Size Key - Hash Key First")),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn the_hmac_depends_on_both_the_key_and_the_message() {
+        assert_ne!(hmac(b"k", b"m"), hmac(b"k", b"m2"));
+        assert_ne!(hmac(b"k", b"m"), hmac(b"k2", b"m"));
     }
 }

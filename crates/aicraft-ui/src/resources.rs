@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, StrokeKind, Vec2};
 
 use aicraft_core::loader::LoaderKind;
-use aicraft_core::modrinth::{ModDetail, ModFile, ModHit, ModVersion, ProjectKind, Sort};
+use aicraft_core::modrinth::{
+    DependencyKind, ModDetail, ModFile, ModHit, ModVersion, ProjectKind, Sort,
+};
 
 use crate::icons;
 use crate::theme;
@@ -55,6 +57,12 @@ const DETAIL_ICON: f32 = 64.0;
 /// 否则一个写了几千字的模组说明会把「所有版本」挤到屏幕外。
 const BODY_MAX_H: f32 = 150.0;
 
+/// 简介摊开 / 收起要走多久。
+///
+/// 和分组展开（`GROUP_ANIM_SECS`）同一个数：两者都在同一张详情页上，
+/// 一个快一个慢会显得各走各的。
+const BODY_ANIM_SECS: f32 = 0.20;
+
 /// 页面状态（全是界面自己的事，磁盘与网络都不在这儿）。
 pub struct State {
     /// 进过这一页没有（第一次进来才自动搜一次）
@@ -68,6 +76,17 @@ pub struct State {
     pub loader: Option<LoaderKind>,
     /// `None` = 全部游戏版本
     pub game_version: Option<String>,
+    /// 版本那一格现在是不是输入框。
+    ///
+    /// 点框里的版本号（不是右端箭头）才换成输入框：官方清单里没有的版本号
+    /// （快照、整合包自带的私版）也得能筛，只列官方正式版会把这些全堵死。
+    pub version_typing: bool,
+    /// 那个输入框里的字。要跨帧留住 —— 每帧新建一个的话，打一个字就没了。
+    pub version_input: String,
+    /// 刚换成输入框、下一帧要把光标送进去。
+    ///
+    /// 点版本号那一帧输入框还没画出来，只能记一笔，下一帧再要焦点。
+    pub version_focus: bool,
     pub sort: Sort,
     pub hits: Vec<ModHit>,
     pub total: u64,
@@ -142,7 +161,43 @@ pub struct DetailView {
     /// 没点过的分组走默认（见 `group_open`）：跟着当前实例的版本开，
     /// 其余收起来。存「手动改过的」而不是「全部状态」，这样玩家在筛选里
     /// 换了个游戏版本，没动过的分组会自己跟着换，不必逐个再点一遍。
+    ///
+    /// 同一时刻只会有一组是开的（手风琴，见 `set_group_open`）：这个表里有
+    /// `true` 的那一格，就是「玩家亲手推开的那一组」。
     pub toggled: HashMap<String, bool>,
+    /// 最新那一版声明了哪些必需前置（见 [`DetailView::required_ids`]）。
+    ///
+    /// 名字要另发一次批量请求才拿得到，所以这里是空的也不代表没有前置。
+    pub required: Vec<RequiredMod>,
+    /// 从一个前置点进来的话，这里是来处的 `(project_id, 标题)`。
+    ///
+    /// 有它时「返回」回到那个模组的详情页，而不是一路退回搜索结果 ——
+    /// 玩家顺着「需要前置」点过来，多半还想回原来的地方接着下。
+    pub from: Option<(String, String)>,
+    /// 详情正文（作者写的那段介绍）是不是摊开着。
+    ///
+    /// 默认收起来：Modrinth 的长描述动辄几十行，摊在那儿会把版本列表顶到
+    /// 屏幕外面去，玩家每次进来第一件事都是往下滚。想看的点右边那颗箭头。
+    pub body_open: bool,
+}
+
+/// 详情页上「这一版还需要什么」的一行。
+///
+/// `title` 要等一次批量请求回来才有，所以是 `Option`：名字没到之前先显示
+/// 项目 id，玩家至少还能点进去看。
+pub struct RequiredMod {
+    /// 前置的项目 id。点这一行就是拿它跳详情页，也是图标缓存的键。
+    pub id: String,
+    /// 短的 URL 名，用来查中文名（`modzh::chinese_name`）。
+    pub slug: String,
+    pub title: Option<String>,
+    /// 图标地址。批量接口回来之前是空，界面上先画一块灰底。
+    pub icon_url: Option<String>,
+    /// 目标实例的 `mods/` 里是不是已经有它了。
+    ///
+    /// 判据是「文件名或 jar 里的 id 和 slug 对得上」，只能算「八成装了」——
+    /// 所以界面上的话是「实例里已经有」，不是「已安装」。
+    pub installed: bool,
 }
 
 impl DetailView {
@@ -158,7 +213,53 @@ impl DetailView {
             game_hint: None,
             loader_hint: None,
             toggled: HashMap::new(),
+            required: Vec::new(),
+            from: None,
+            body_open: false,
         }
+    }
+
+    /// 从一个前置跳到这一页时，记下来处，好让「返回」回到那一个模组。
+    pub fn new_from(project: String, title: String, from: (String, String)) -> Self {
+        DetailView {
+            from: Some(from),
+            ..DetailView::new(project, title)
+        }
+    }
+
+    /// 最新那一版声明了哪些必需前置。
+    pub fn required_ids(&self) -> Vec<String> {
+        let Some(versions) = self.versions.as_deref() else {
+            return Vec::new();
+        };
+        required_ids(versions)
+    }
+
+    /// 前置的名字回来了：按 id 补上，顺手记下实例里有没有。
+    ///
+    /// `installed` 是目标实例里那些模组的 id / 文件名，匹配不上的就当没装。
+    pub fn fill_required(&mut self, hits: Vec<ModHit>, installed: &[String]) {
+        let ids = self.required_ids();
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let hit = hits.iter().find(|hit| hit.id == id);
+            let mut names: Vec<String> = vec![id.clone()];
+            if let Some(hit) = hit {
+                names.push(hit.slug.clone());
+                names.push(hit.title.clone());
+            }
+            let installed = installed
+                .iter()
+                .any(|have| names.iter().any(|name| same_mod(name, have)));
+            rows.push(RequiredMod {
+                id,
+                slug: hit.map(|hit| hit.slug.clone()).unwrap_or_default(),
+                title: hit.map(|hit| hit.title.clone()),
+                icon_url: hit.and_then(|hit| hit.icon_url.clone()),
+                installed,
+            });
+        }
+        self.required = rows;
     }
 
     /// 当前筛选下能显示的版本。
@@ -233,6 +334,24 @@ impl DetailView {
             .unwrap_or_else(|| self.preferred_game().is_some_and(|gv| gv == game))
     }
 
+    /// 点一下某一组的表头：开一组就把别的组都收起来。
+    ///
+    /// 一个模组动辄两百多个版本，分成十几个游戏版本组；允许同时开着好几组，
+    /// 页面会越滚越长，玩家想看的那个「下一版」被顶到看不见的地方。
+    /// 手风琴只留一组：点开新的那一下，旧的那组自己合上。
+    ///
+    /// `groups` 是这一页上所有分组的名字——只关这些，别的（被筛选滤掉的）
+    /// 状态别动，免得玩家放宽筛选之后发现之前那组莫名其妙被关了。
+    fn set_group_open(&mut self, game: &str, open: bool, groups: &[String]) {
+        if !open {
+            self.toggled.insert(game.to_string(), false);
+            return;
+        }
+        for other in groups {
+            self.toggled.insert(other.clone(), other == game);
+        }
+    }
+
     /// 把能显示的版本拆成「置顶的一个最新版」+「按游戏版本分组」。
     ///
     /// 置顶只留一个：作者最新那一版，且必须在当前筛选下可见（不然
@@ -282,6 +401,9 @@ impl Default for State {
             category: 0,
             loader: None,
             game_version: None,
+            version_typing: false,
+            version_input: String::new(),
+            version_focus: false,
             sort: Sort::Relevance,
             hits: Vec::new(),
             total: 0,
@@ -439,6 +561,19 @@ impl State {
     }
 }
 
+/// 搜索框里那句灰字提示。
+///
+/// 只有模组能兑现「中英文都行」：别的类别原样把 query 发出去，中文写进去
+/// 只会得到空列表（对照表收的全是模组名，见 `aicraft_core::modzh`）。
+/// 提示语在这儿写死一句大话，比在四个页面上各说一遍「暂不支持中文」要诚实。
+fn search_hint(kind: ProjectKind) -> String {
+    if kind == ProjectKind::Mod {
+        "支持中英文搜索".to_string()
+    } else {
+        format!("搜索{}…", kind.unit())
+    }
+}
+
 /// 玩家在这一页表达的动作。
 pub enum Action {
     /// 按当前条件重新搜（换筛选、翻页、点刷新都走它）
@@ -447,8 +582,13 @@ pub enum Action {
     OpenDetail(String, String),
     /// 退出详情页，回到搜索结果
     CloseDetail,
-    /// 装详情页里选中的那一版（模组 / 资源包 / 光影包）
-    InstallFile(ModFile),
+    /// 从某个前置退回原来那个模组的详情页：`(project_id, 标题)`
+    BackDetail(String, String),
+    /// 详情页断连之后点刷新：`(project_id, 标题, 来处)` 原样再开一次
+    RetryDetail(String, String, Option<(String, String)>),
+    /// 装详情页里选中的那一版（模组 / 资源包 / 光影包）。
+    /// 第二个字段是落盘时加在文件名前面的中文名，只有模组才有
+    InstallFile(ModFile, Option<String>),
     /// 把详情页里选中的那个数据包装进当前存档
     InstallDatapack(ModFile),
     /// 下载详情页里选中的那一版整合包，下完交给导入流程
@@ -467,7 +607,9 @@ impl Action {
             Action::Search(kind) => format!("资源下载：搜索{}", kind.unit()),
             Action::OpenDetail(_, title) => format!("资源下载：打开「{}」的详情", title),
             Action::CloseDetail => "资源下载：返回搜索结果".to_string(),
-            Action::InstallFile(file) => format!("资源下载：下载 {}", file.filename),
+            Action::BackDetail(_, title) => format!("资源下载：返回「{}」的详情", title),
+            Action::RetryDetail(_, title, _) => format!("资源下载：重新打开「{}」的详情", title),
+            Action::InstallFile(file, _) => format!("资源下载：下载 {}", file.filename),
             Action::InstallDatapack(file) => format!("资源下载：下载数据包 {}", file.filename),
             Action::DownloadPack(file) => format!("资源下载：下载整合包 {}", file.filename),
             Action::OpenUrl(url) => format!("资源下载：打开链接 {}", url),
@@ -484,9 +626,43 @@ pub struct Targets<'a> {
     pub instances: &'a [String],
     /// 安装目标那个实例下的存档名（数据包要挑一个才放得进去）
     pub worlds: &'a [String],
+    /// 官方清单（「下载版本」页拉的那一份）。
+    ///
+    /// 版本筛选要列**官方全部正式版**，不是「本机装过的那几个」：玩家
+    /// 想给还没装的版本挑模组，是很正当的用法。清单还没到就退回本机
+    /// 装过的那些，下拉不至于空着。
+    pub releases: &'a [crate::versions::Entry],
 }
 
-/// 画整页。///
+/// 一行里的一组「灰标签 + 下拉」。
+///
+/// 宽度是**算好的定值**，不是「剩下多少给多少」：外面那一行要能正确换行，
+/// 就得知道每一组真正要多宽（见第二行上面的注释）。
+fn group<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let height = ui.spacing().interact_size.y.max(28.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add,
+    )
+    .inner
+}
+
+/// 量一个灰标签要多宽 —— 和 `ui.label(RichText::new(text).size(11.5))` 画出来的
+/// 那一块一样宽，用来提前算出整组的宽度。
+fn tag_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(11.5),
+            theme::TEXT_WEAK,
+        )
+        .size()
+        .x
+}
+
+/// 画整页。
+///
 /// `instances` 是当前游戏目录里已经装好的实例名，用来选装到哪儿；
 /// `preferred` 是主页当前选中的版本，第一次进来时默认装到它里面；
 /// `busy` 是全局忙碌提示（正在装模组时它会说「正在装 xxx」）。
@@ -503,7 +679,11 @@ pub fn page(
     // （`title_slide_at` 是 App 上的一份），这里只把三段折成各自的进度。
     head: Option<f32>,
 ) -> Option<Action> {
-    let Targets { instances, worlds } = targets;
+    let Targets {
+        instances,
+        worlds,
+        releases,
+    } = targets;
     state.pick_target(instances, preferred);
     if state.kind.installs_into_world() {
         state.pick_world(worlds);
@@ -514,7 +694,7 @@ pub fn page(
     // 详情页是一个「子页」而不是浮层：它要放长简介和几十个版本，
     // 用弹窗会挤，用整页替换反而干净——反正返回按钮就在左上角。
     if state.detail.is_some() {
-        return detail_page(ui, state, worlds, busy);
+        return detail_page(ui, state, worlds, releases, busy, animate);
     }
 
     // ---- 标题行 ----
@@ -539,9 +719,6 @@ pub fn page(
                         .size(11.0)
                         .color(theme::TEXT_WEAK),
                 );
-            } else if let Some(text) = busy {
-                ui.spinner();
-                ui.label(RichText::new(text).size(11.0).color(theme::accent_strong()));
             } else if let Some((text, ok)) = &state.notice {
                 ui.label(RichText::new(text).size(11.0).color(if *ok {
                     theme::accent_strong()
@@ -557,10 +734,12 @@ pub fn page(
 
     let first = theme::slide_progress(head, theme::TOOLBAR_SLIDE_DELAY, theme::TITLE_SLIDE_SECS);
     theme::title_slide(ui, first, |ui| {
-        // ---- 第一行筛选：搜索框 + 分类 / 加载器 ----
+        // ---- 第一行：关键词 + 加载器 ----
+        //
+        // 分类挪到了下一行：它和「安装到 / 版本」一样是「把范围收窄」的条件，
+        // 跟关键词排在一起只会把输入框挤窄，而这一行右边还要放加载器。
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(16.0);
                 // 加载器只对模组有意义：资源包和光影包在 Modrinth 上挂的是
                 // 「谁能读它」（minecraft / iris / optifine），不是加载器。
                 if state.kind.has_loader() {
@@ -596,32 +775,23 @@ pub fn page(
                     theme::hand(combo);
                 }
 
-                let table = state.kind.categories();
-                let category_label = table
-                    .get(state.category)
-                    .map(|(_, label)| *label)
-                    .unwrap_or("全部分类");
-                let mut picked = state.category;
-                let combo = theme::combo_centered(
+                // 搜索键摆在输入框右边（这里是 right_to_left，后加的排在更左边，
+                // 所以它得**先**加，输入框才能占掉剩下那块宽度）。
+                if theme::small_primary_button(
                     ui,
-                    "res-category",
-                    RichText::new(category_label).size(12.0),
-                    112.0,
-                    |ui| {
-                        for (i, (_, label)) in table.iter().enumerate() {
-                            theme::combo_value(ui, &mut picked, i, label);
-                        }
-                    },
-                );
-                theme::hand(combo);
-                if picked != state.category {
-                    state.category = picked;
-                    dirty = true;
+                    "搜索",
+                    !state.loading && busy.is_none(),
+                    64.0,
+                )
+                .clicked()
+                {
+                    state.offset = 0;
+                    action = Some(Action::Search(state.kind));
                 }
 
                 let mut resp = ui.add(
                     egui::TextEdit::singleline(&mut state.query)
-                        .hint_text(format!("搜索{}…", state.kind.unit()))
+                        .hint_text(search_hint(state.kind))
                         .desired_width(ui.available_width().max(150.0)),
                 );
                 theme::input_menu(&mut resp, &mut state.query, false);
@@ -634,45 +804,68 @@ pub fn page(
     });
     ui.add_space(8.0);
 
-    // ---- 第二行：装到哪个实例 + 版本 + 排序 ----
+    // ---- 第二行：装到哪个实例 + 版本 + 排序 + 分类 ----
+    //
+    // 分类从第一行挪到这里：它和「安装到 / 版本 / 排序」一样是「把范围收窄」，
+    // 排成一行读着顺；第一行就腾出来给关键词和加载器，输入框才够宽。
+    //
+    // 外面这层是**会换行**的横排：窗口最窄允许 720，数据包那一类还要多一个
+    // 「存档」下拉，一行装不下时让最后一组整个掉到下一行，而不是被挤出右边界、
+    // 干脆看不见。每一组「灰标签 + 下拉」都用 `group()` 包成**定宽**的一块 ——
+    // 不包的话换行可能正好落在标签和它的下拉中间，看着像两个不相干的东西。
     let second = theme::slide_progress(head, theme::TOOLBAR_2_SLIDE_DELAY, theme::TITLE_SLIDE_SECS);
     theme::title_slide(ui, second, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            // 这一行要真的能换行，靠的是每组**自己报出宽度**。
+            //
+            // egui 0.37 里 `ui.horizontal(...)` 报给会换行的父布局的宽度，永远是
+            // 「这一行还剩多宽」（`horizontal_with_main_wrap_dyn` 拿
+            // `available_size_before_wrap().x` 当 initial_size）；父布局再拿「剩下的」
+            // 和「剩下的」比，`Layout::next_frame` 里那句
+            // `available_size.x < child_size.x` 永远不成立，于是最后一组被推出
+            // 右边界、整组剪没（720 宽时「分类」只剩半个字）。给每组一个算好的
+            // 定宽之后，这个比较才真的会成立，超出的那一组整组掉到下一行。
+            let tag_gap = ui.spacing().item_spacing.x + 2.0;
+            let right = ui.max_rect().right();
+
             // 整合包不往现有实例里装：它是整个实例的蓝图，下载完另起一个。
             // 摆一个「安装到」下拉只会让人以为选中的那个会被改动。
             if state.kind.installs_into_instance() {
-                ui.label(RichText::new("安装到").size(11.5).color(theme::TEXT_WEAK));
-                ui.add_space(2.0);
+                // 数据包那一行还要塞一个「存档」下拉，实例那个框得让点地方，
+                // 不然最后那组「分类」会被挤到第二行去。
+                let target_w = if state.kind.installs_into_world() {
+                    150.0
+                } else {
+                    180.0
+                };
+                let has_instances = !instances.is_empty();
                 let current = state
                     .target
                     .clone()
                     .unwrap_or_else(|| "（还没有装好的实例）".to_string());
-                let enabled = !instances.is_empty();
-                ui.add_enabled_ui(enabled, |ui| {
-                    // 数据包那一行还要塞一个「存档」下拉，实例那个框得让点地方，
-                    // 不然「排序」会被挤到右边界外去。
-                    let target_w = if state.kind.installs_into_world() {
-                        150.0
-                    } else {
-                        220.0
-                    };
-                    let combo = theme::combo_centered(
-                        ui,
-                        "res-target",
-                        RichText::new(current).size(12.0),
-                        target_w,
-                        |ui| {
-                            for name in instances {
-                                let picked = state.target.as_deref() == Some(name.as_str());
-                                if theme::combo_item(ui, picked, name).clicked() {
-                                    state.target = Some(name.clone());
+                let group_w = tag_width(ui, "安装到") + tag_gap + target_w;
+                group(ui, group_w, |ui| {
+                    ui.label(RichText::new("安装到").size(11.5).color(theme::TEXT_WEAK));
+                    ui.add_space(2.0);
+                    ui.add_enabled_ui(has_instances, |ui| {
+                        let combo = theme::combo_centered(
+                            ui,
+                            "res-target",
+                            RichText::new(current).size(12.0),
+                            target_w,
+                            |ui| {
+                                for name in instances {
+                                    let picked = state.target.as_deref() == Some(name.as_str());
+                                    if theme::combo_item(ui, picked, name).clicked() {
+                                        state.target = Some(name.clone());
+                                    }
                                 }
-                            }
-                        },
-                    );
-                    theme::hand(combo);
+                            },
+                        );
+                        theme::hand(combo);
+                    });
                 });
-                if !enabled {
+                if !has_instances {
                     ui.label(
                         RichText::new(format!("先装一个游戏版本，{}才有地方放", state.kind.unit()))
                             .size(11.0)
@@ -682,32 +875,34 @@ pub fn page(
 
                 // 数据包只对某一个存档生效：先挑存档，再说装哪个版本。
                 if state.kind.installs_into_world() {
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("存档").size(11.5).color(theme::TEXT_WEAK));
-                    ui.add_space(2.0);
+                    let has_worlds = !worlds.is_empty();
                     let current = state
                         .world
                         .clone()
                         .unwrap_or_else(|| "（还没有存档）".to_string());
-                    let enabled = !worlds.is_empty();
-                    ui.add_enabled_ui(enabled, |ui| {
-                        let combo = theme::combo_centered(
-                            ui,
-                            "res-world",
-                            RichText::new(current).size(12.0),
-                            130.0,
-                            |ui| {
-                                for name in worlds {
-                                    let picked = state.world.as_deref() == Some(name.as_str());
-                                    if theme::combo_item(ui, picked, name).clicked() {
-                                        state.world = Some(name.clone());
+                    let group_w = tag_width(ui, "存档") + tag_gap + 130.0;
+                    group(ui, group_w, |ui| {
+                        ui.label(RichText::new("存档").size(11.5).color(theme::TEXT_WEAK));
+                        ui.add_space(2.0);
+                        ui.add_enabled_ui(has_worlds, |ui| {
+                            let combo = theme::combo_centered(
+                                ui,
+                                "res-world",
+                                RichText::new(current).size(12.0),
+                                130.0,
+                                |ui| {
+                                    for name in worlds {
+                                        let picked = state.world.as_deref() == Some(name.as_str());
+                                        if theme::combo_item(ui, picked, name).clicked() {
+                                            state.world = Some(name.clone());
+                                        }
                                     }
-                                }
-                            },
-                        );
-                        theme::hand(combo);
+                                },
+                            );
+                            theme::hand(combo);
+                        });
                     });
-                    if !enabled {
+                    if !has_worlds {
                         ui.label(
                             RichText::new("先把游戏开一次，存档生成后才有地方放数据包")
                                 .size(11.0)
@@ -715,53 +910,147 @@ pub fn page(
                         );
                     }
                 }
-
-                // 版本与排序挨在一起：它们是一组语义（看哪个版本、按什么顺序排），
-                // 排在同一行读起来才顺，也把第一行腾给真正的关键词与分类筛选。
-                ui.add_space(12.0);
             }
-            ui.label(RichText::new("版本").size(11.5).color(theme::TEXT_WEAK));
-            ui.add_space(2.0);
-            let version_label = state
-                .game_version
-                .clone()
-                .unwrap_or_else(|| "全部版本".to_string());
-            let mut picked_version = state.game_version.clone();
-            let combo = theme::combo_centered(
-                ui,
-                "res-version",
-                RichText::new(version_label).size(12.0),
-                112.0,
-                |ui| {
-                    theme::combo_value(ui, &mut picked_version, None, "全部版本");
-                    for version in game_version_choices(instances) {
-                        theme::combo_value(ui, &mut picked_version, Some(version.clone()), &version);
+
+            // 组与组之间不另加空格：外层这一行本来就有全局 9px 的
+            // `item_spacing.x`，再补 12 会比别处松，最后那一组也会被推出右边界。
+            let group_w = tag_width(ui, "版本") + tag_gap + 112.0;
+            group(ui, group_w, |ui| {
+                ui.label(RichText::new("版本").size(11.5).color(theme::TEXT_WEAK));
+                ui.add_space(2.0);
+                // 改字的时候整颗按钮换成输入框，而不是把输入框塞进下拉浮层里：
+                // 那个浮层是「点一下就收」的（`theme::combo_impl` 里任何一次
+                // 点击都算收），点进框里那一瞬间它就没了，一个字都打不进去。
+                // 换掉按钮还能让这一组的宽度、位置一点不动。
+                if state.version_typing {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.version_input)
+                            .hint_text("比如 1.20.1")
+                            .font(egui::FontId::proportional(12.0))
+                            .desired_width(112.0),
+                    );
+                    // 换过来的第一帧光标就该在框里，不然玩家还得再点一下。
+                    let just_focused = std::mem::take(&mut state.version_focus);
+                    if just_focused {
+                        resp.request_focus();
                     }
-                },
-            );
-            theme::hand(combo);
-            if picked_version != state.game_version {
-                state.game_version = picked_version;
-                dirty = true;
-            }
-
-            ui.add_space(12.0);
-            ui.label(RichText::new("排序").size(11.5).color(theme::TEXT_WEAK));
-            ui.add_space(2.0);
-            let combo = theme::combo_centered(
-                ui,
-                "res-sort",
-                RichText::new(state.sort.label()).size(12.0),
-                104.0,
-                |ui| {
-                    for sort in Sort::ALL {
-                        if theme::combo_value(ui, &mut state.sort, sort, sort.label()).changed() {
+                    // 回车或点到别处就算数：这里没有「确定」键，多一颗按键
+                    // 只会把这一排挤歪。
+                    //
+                    // 点外面那一条要排除「刚换过来」的这一帧：`request_focus` 下一帧
+                    // 才生效，这一帧框还没焦点、点外面又还是同一次点击，不排除的话
+                    // 输入框会当场关掉，一个字都打不进去。
+                    let clicked_out = !just_focused
+                        && !resp.has_focus()
+                        && !resp.contains_pointer()
+                        && ui.input(|i| i.pointer.any_click());
+                    let done = resp.lost_focus() || clicked_out
+                        || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if done {
+                        let typed = state.version_input.trim().to_string();
+                        let next = if typed.is_empty() { None } else { Some(typed) };
+                        state.version_typing = false;
+                        // 值没变就别重搜：只是点进框里看了看又点出去，
+                        // 不该把列表滚回第一页、再白等一次请求。
+                        if next != state.game_version {
+                            state.game_version = next;
                             dirty = true;
                         }
                     }
-                },
-            );
-            theme::hand(combo);
+                    return;
+                }
+                let version_label = state
+                    .game_version
+                    .clone()
+                    .unwrap_or_else(|| "全部版本".to_string());
+                let mut picked_version = state.game_version.clone();
+                // 整颗按钮切成两半：右端那截（箭头连同它左边那道缝）摊开菜单，
+                // 左边那截直接换成输入框。菜单里原先有一项「自己输入…」，可玩家
+                // 得先展开、再在一长串版本号里找到它 —— 点框上就改字只要一下。
+                let hit = theme::combo_split(
+                    ui,
+                    "res-version",
+                    RichText::new(version_label).size(12.0),
+                    112.0,
+                    |ui| {
+                        theme::combo_value(ui, &mut picked_version, None, "全部版本");
+                        for version in official_versions(releases, instances) {
+                            theme::combo_value(ui, &mut picked_version, Some(version.clone()), &version);
+                        }
+                    },
+                );
+                let typing = theme::hand(hit.text).clicked();
+                theme::hand(hit.arrow);
+                if typing {
+                    // 输入框带着当前的值起步：想改一位数字，不用从头再打一遍。
+                    state.version_typing = true;
+                    state.version_focus = true;
+                    state.version_input = state.game_version.clone().unwrap_or_default();
+                } else if picked_version != state.game_version {
+                    state.game_version = picked_version;
+                    dirty = true;
+                }
+            });
+
+            let group_w = tag_width(ui, "排序") + tag_gap + 104.0;
+            group(ui, group_w, |ui| {
+                ui.label(RichText::new("排序").size(11.5).color(theme::TEXT_WEAK));
+                ui.add_space(2.0);
+                let combo = theme::combo_centered(
+                    ui,
+                    "res-sort",
+                    RichText::new(state.sort.label()).size(12.0),
+                    104.0,
+                    |ui| {
+                        for sort in Sort::ALL {
+                            if theme::combo_value(ui, &mut state.sort, sort, sort.label()).changed() {
+                                dirty = true;
+                            }
+                        }
+                    },
+                );
+                theme::hand(combo);
+            });
+
+            // 「分类」压在这一行的最后，宽度吃掉剩下的那截 —— 右沿于是和上一行的
+            // 加载器、下面的卡片落在同一条线上。窗口太窄、剩下的还不够 120 时
+            // 整组掉到下一行，而不是被右边界剪掉半截。
+            let cat_w = tag_width(ui, "分类") + tag_gap;
+            let room = right - ui.cursor().min.x;
+            let group_w = if room >= cat_w + 120.0 {
+                room
+            } else {
+                cat_w + 120.0
+            };
+            group(ui, group_w, |ui| {
+                ui.label(RichText::new("分类").size(11.5).color(theme::TEXT_WEAK));
+                ui.add_space(2.0);
+                let table = state.kind.categories();
+                let category_label = table
+                    .get(state.category)
+                    .map(|(_, label)| *label)
+                    .unwrap_or("全部分类");
+                let mut picked = state.category;
+                // 分类名比版本号长，给到 120 才不会被截成「全部…」；
+                // 再窄就掉到下一行去（上面那个 `room` 判断）。
+                let fill = (group_w - cat_w).max(120.0);
+                let combo = theme::combo_centered(
+                    ui,
+                    "res-category",
+                    RichText::new(category_label).size(12.0),
+                    fill,
+                    |ui| {
+                        for (i, (_, label)) in table.iter().enumerate() {
+                            theme::combo_value(ui, &mut picked, i, label);
+                        }
+                    },
+                );
+                theme::hand(combo);
+                if picked != state.category {
+                    state.category = picked;
+                    dirty = true;
+                }
+            });
         });
     });
     ui.add_space(10.0);
@@ -1058,7 +1347,9 @@ fn detail_page(
     ui: &mut egui::Ui,
     state: &mut State,
     worlds: &[String],
+    releases: &[crate::versions::Entry],
     busy: Option<&str>,
+    animate: bool,
 ) -> Option<Action> {
     let target = state.target.clone();
     let world = state.world.clone();
@@ -1068,17 +1359,37 @@ fn detail_page(
     let icons = &mut state.icons;
     let kind = state.kind;
     let view = state.detail.as_mut()?;
+    // 下完之后盘上那个 jar 叫什么：认得出中文名就加个前缀，认不出就原样。
+    // 只有模组走这条路 —— 数据包和整合包各有各的落点与命名。
+    let chinese_file = if kind == aicraft_core::modrinth::ProjectKind::Mod {
+        view.detail
+            .as_ref()
+            .and_then(|d| aicraft_core::modzh::file_label(&d.slug))
+    } else {
+        None
+    };
 
     // ---- 抬头：返回 + 标题 ----
     ui.horizontal(|ui| {
+        // 顺着「需要前置」点进来时，退回原来那个模组而不是一路退回搜索结果：
+        // 玩家多半还想回去接着下刚才那一个。
+        let back = match &view.from {
+            Some((project, title)) => Action::BackDetail(project.clone(), title.clone()),
+            None => Action::CloseDetail,
+        };
         if theme::dialog_button(ui, "← 返回", true, 74.0).clicked() {
-            action = Some(Action::CloseDetail);
+            action = Some(back);
         }
         ui.add_space(8.0);
-        let title = view
+        // 抬头也跟着正文走：百科给了中文名就用中文名，
+        // 否则返回上一页时标题会从「机械动力」跳回「Create」。
+        let chinese = view
             .detail
             .as_ref()
-            .map(|d| d.title.clone())
+            .and_then(|d| aicraft_core::modzh::chinese_name(&d.slug));
+        let title = chinese
+            .map(|zh| zh.to_string())
+            .or_else(|| view.detail.as_ref().map(|d| d.title.clone()))
             .unwrap_or_else(|| view.title.clone());
         ui.label(RichText::new(title).size(17.0).strong());
         if view.detail.is_none() && view.error.is_none() {
@@ -1100,18 +1411,33 @@ fn detail_page(
         .auto_shrink([false, false])
         .max_height(list_height)
         .show(ui, |ui| {
+            // 只设上限不够：卡片是按内容撑开的，内容窄的时候它照样
+            // 缩回去。把下限一起定死，正文长不长都一样宽。
+            ui.set_width(ui.available_width());
             if let Some(detail) = &view.detail {
-                if let Some(url) = detail_head(ui, detail, icons, kind) {
+                let head = detail_head(ui, detail, icons, kind, view.body_open, animate);
+                if head.toggle_body {
+                    view.body_open = !view.body_open;
+                }
+                if let Some(url) = head.url {
                     open_url = Some(url);
                 }
                 ui.add_space(10.0);
+            }
+
+            // ---- 需要前置 ----
+            //
+            // 摆在版本列表上面：前置没装，下面那几十个版本点哪个都白搭。
+            if let Some(picked) = required_card(ui, view, icons) {
+                action = Some(picked);
             }
 
             // ---- 版本列表 ----
             //
             // 先画筛选（它要可变借用 `view`），再取过滤后的列表：
             // 反过来的话 `versions` 会一直借着 `view` 不放。
-            if let Some(picked) = detail_filters(ui, view, &target, &world, worlds, kind) {
+            if let Some(picked) = detail_filters(ui, view, &target, &world, worlds, kind, releases)
+            {
                 state.world = Some(picked);
             }
             ui.add_space(6.0);
@@ -1180,10 +1506,19 @@ fn detail_page(
             // 一个分组的表头与它下面那些行共用一张卡片：同一游戏版本的三种
             // 加载器本来就该读成「一组」，各自一张卡片反而像三件不相干的东西。
             let mut toggle: Option<(String, bool)> = None;
+            // 先把组名抄出来：`groups` 借着 `view` 的版本列表不放，
+            // 下面改 `toggled` 时需要可变借用。
+            let group_names: Vec<String> = groups.iter().map(|g| g.game.clone()).collect();
             for group in &groups {
                 let open = view.group_open(&group.game);
-                let (clicked, picked) =
-                    group_card(ui, &group.game, &group.versions, open, can_install);
+                let (clicked, picked) = group_card(
+                    ui,
+                    &group.game,
+                    &group.versions,
+                    open,
+                    can_install,
+                    animate,
+                );
                 if clicked {
                     toggle = Some((group.game.clone(), !open));
                 }
@@ -1194,7 +1529,30 @@ fn detail_page(
                 ui.add_space(2.0);
             }
             if let Some((game, open)) = toggle {
-                view.toggled.insert(game, open);
+                view.set_group_open(&game, open, &group_names);
+            }
+
+            // ---- 断了就重来 ----
+            //
+            // 出错时下面整片是空的，玩家能点的只有「← 返回」，退出去再进来
+            // 还得重新找一遍这个模组。在这儿摆一颗刷新图标，点一下原样重取。
+            //
+            // 34 比标题行那颗 20 大一截：周围没有字衬着，20 会小得像句点。
+            if view.error.is_some() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    if theme::refresh_button_sized(ui, true, 34.0)
+                        .on_hover_text("重新取一次")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        action = Some(Action::RetryDetail(
+                            view.project.clone(),
+                            view.title.clone(),
+                            view.from.clone(),
+                        ));
+                    }
+                });
             }
         });
 
@@ -1209,11 +1567,13 @@ fn detail_page(
         } else if busy.is_some() {
             state.notice = Some(("还有任务在跑，等它结束再装".to_string(), false));
         } else {
-            state.notice = Some((format!("正在下载 {}…", file.filename), true));
+            // 标题行不再重复一句「正在下载」：底下那条进度卡片说得更全，
+            // 两处一起报只会让页头一直在跳。
+            state.notice = None;
             action = Some(if kind.installs_into_world() {
                 Action::InstallDatapack(file)
             } else if kind.installs_into_instance() {
-                Action::InstallFile(file)
+                Action::InstallFile(file, chinese_file.clone())
             } else {
                 Action::DownloadPack(file)
             });
@@ -1240,6 +1600,22 @@ fn link_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     theme::dialog_button(ui, label, true, width)
 }
 
+/// 只留下「真能交给系统去打开」的链接。
+///
+/// 这些地址有一段来自别人填的字段（模组作者写的源码、问题反馈、项目 slug），
+/// 中间没有任何一环替我们验证过协议。`explorer.exe` 拿到的却是一整串
+/// 「你想打开什么」，`file:///…exe` 会被当成「运行它」。所以画按钮之前先过
+/// 一遍 [`aicraft_core::transport::is_openable_url`]，不是网页的那几条直接丢掉。
+fn openable_links(links: Vec<(&str, String)>) -> Vec<(&str, String)> {
+    links
+        .into_iter()
+        // 换成规整过的那个串：检查的和后来点开用的要是同一份。
+        .filter_map(|(label, url)| {
+            aicraft_core::transport::openable_url(&url).map(|url| (label, url))
+        })
+        .collect()
+}
+
 /// 这个项目在 Modrinth 上的主页地址。
 ///
 /// 三类东西在站点上分属不同目录，slug 之前那一段就是 `ProjectKind::id()`。
@@ -1253,14 +1629,32 @@ fn mcmod_page_url(class_id: &str) -> String {
 }
 
 /// 详情页顶部的简介卡片。点了外链就把地址传出去。
+/// 详情抬头那一张卡片里，玩家这一帧干了什么。
+///
+/// 原来只返回一个「要打开的网址」，加上可折叠的正文之后就有两件事了；
+/// 再多攒几件就该换成 `enum` 了，现在两件，用结构体最省事。
+#[derive(Default)]
+struct HeadAction {
+    /// 点了某颗外链按钮。
+    url: Option<String>,
+    /// 点了正文右边那颗箭头，要把介绍摊开 / 收起。
+    toggle_body: bool,
+}
+
 fn detail_head(
     ui: &mut egui::Ui,
     detail: &ModDetail,
     icons: &mut icons::Cache,
     kind: ProjectKind,
-) -> Option<String> {
-    let mut opened: Option<String> = None;
+    body_open: bool,
+    animate: bool,
+) -> HeadAction {
+    let mut out = HeadAction::default();
     theme::card().show(ui, |ui| {
+        // 卡片按内容撑宽：收起时最宽的是那排外链按钮，展开时正文按整行量宽。
+        // 只给下限不够 —— 正文那块是按整行量宽再占位的，会把卡片顶宽一点点，
+        // 两态就差了这么一截。上下限一起钉死，摊不摊开都一个宽。
+        ui.set_width(ui.available_width());
         let (slot, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), DETAIL_ICON + 6.0),
             Sense::hover(),
@@ -1283,15 +1677,33 @@ fn detail_head(
         }
         let text_left = icon_rect.right() + 12.0;
         let room = (slot.right() - text_left).max(60.0);
+        // 和列表里一样：百科给了中文名就用中文名当主标题，英文名缩在后面。
+        let chinese = aicraft_core::modzh::chinese_name(&detail.slug);
         let title = elide(
             ui,
-            &detail.title,
+            chinese.unwrap_or(detail.title.as_str()),
             FontId::new(16.0, egui::FontFamily::Proportional),
             theme::TEXT,
             room,
         );
+        let title_width = title.size().x;
         ui.painter()
             .galley(egui::pos2(text_left, slot.top() + 6.0), title, theme::TEXT);
+        if chinese.is_some() {
+            let left = text_left + title_width + 8.0;
+            let rest = (slot.right() - left).max(0.0);
+            if rest > 30.0 {
+                let en = elide(
+                    ui,
+                    &detail.title,
+                    FontId::proportional(11.5),
+                    theme::TEXT_FAINT,
+                    rest,
+                );
+                ui.painter()
+                    .galley(egui::pos2(left, slot.top() + 10.0), en, theme::TEXT_FAINT);
+            }
+        }
         let sub = if detail.author.is_empty() {
             detail.description.clone()
         } else {
@@ -1340,19 +1752,129 @@ fn detail_head(
             }
         });
 
-        if !detail.body.trim().is_empty() {
+        // ---- 正文：默认收起，右边一颗箭头拉开 ----
+        //
+        // 收起时只留第一行（用 `elide` 收尾），让玩家知道这段介绍大概在说什么，
+        // 又不至于把下面的版本列表顶出屏幕。箭头跟分组表头那颗是同一颗三角，
+        // 收起朝右、展开朝下，两头是同一个形状转过 90°。
+        let body = plain_markdown(detail.body.trim());
+        if body_needs_arrow(&body) {
+            // 展开进度：0 收起、1 摊开，中间走一段动画。
+            //
+            // 关掉界面动画时直接给两头，不去问动画管理器 —— 问了的话第一帧
+            // 还会停在上次停的地方，关掉动画反而要等它走完。
+            // id 里带上项目 id：换一个模组就是一段新动画，不会从上一次的
+            // 半开状态接着走。
+            let open_t = if animate {
+                ui.ctx().animate_bool_with_time_and_easing(
+                    ui.make_persistent_id(("res-body-open", detail.id.as_str())),
+                    body_open,
+                    BODY_ANIM_SECS,
+                    egui::emath::easing::cubic_out,
+                )
+            } else if body_open {
+                1.0
+            } else {
+                0.0
+            };
             ui.add_space(8.0);
-            egui::ScrollArea::vertical()
-                .id_salt("res-detail-body")
-                .max_height(BODY_MAX_H)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(plain_markdown(detail.body.trim()))
-                            .size(11.5)
-                            .color(theme::TEXT_WEAK),
-                    );
-                });
+            let row = ui.horizontal(|ui| {
+                // 这一行自己算好了宽度（预览 + 4 + 18 = 整行），再把默认的
+                // 9 像素间距算进去就会顶出卡片右边一截 —— 卡片是按内容撑宽的，
+                // 多出来的那点会连累整张卡变宽。
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let arrow_room = 22.0;
+                let room = (ui.available_width() - arrow_room).max(60.0);
+                // 收起时露一行预览，让玩家知道这段介绍在讲什么；摊开之后
+                // 正文就在下面，这里再画一遍同一行就重复了，只留箭头。
+                let preview = body.lines().next().unwrap_or_default().to_string();
+                let galley = elide(
+                    ui,
+                    &preview,
+                    FontId::proportional(11.5),
+                    theme::TEXT_WEAK,
+                    room,
+                );
+                let (slot, _) = ui.allocate_exact_size(
+                    Vec2::new(room, galley.size().y.max(18.0)),
+                    Sense::hover(),
+                );
+                if open_t < 1.0 {
+                    // 收起时露的那行预览跟着正文一起淡出：硬切的话，正文还没
+                    // 长出来那一行就先没了，中间会空一拍。
+                    ui.scope(|ui| {
+                        ui.set_opacity(1.0 - open_t);
+                        ui.painter().galley(slot.min, galley, theme::TEXT_WEAK);
+                    });
+                }
+                ui.add_space(4.0);
+                // 箭头本身也要能点，所以给它一块 18×18 的实心区域。
+                let (hit, response) =
+                    ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                let tri = egui::pos2(hit.center().x, hit.center().y);
+                // 箭头跟着进度转，不在两态之间硬切 —— 硬切的话动画走到一半会跳一下。
+                let t = open_t;
+                let color = if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    theme::TEXT
+                } else {
+                    theme::TEXT_WEAK
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    group_tri_points(tri, t),
+                    color,
+                    Stroke::NONE,
+                ));
+                response.clicked()
+            });
+            if row.inner {
+                out.toggle_body = true;
+            }
+            // 正文按进度长出来：裁剪框一路往下扩，文字本身不动。
+            //
+            // 和分组展开是同一种手感（见 `group_card` 里那段 `set_clip_rect`）：
+            // 高度是连续给的，所以中间任意一帧都是「露出一半」，不会一顿一顿。
+            // 先按全文量一遍高度，才能算出这一刻该占多高 —— 布局要的是最终尺寸，
+            // 不能让下面那排链接按钮跟着文字逐帧重排。
+            if open_t > 0.0 {
+                let room = ui.available_width();
+                let full = ui.painter().layout(
+                    body.clone(),
+                    FontId::proportional(11.5),
+                    theme::TEXT_WEAK,
+                    room,
+                );
+                let full_h = full.size().y.min(BODY_MAX_H);
+                let (slot, _) = ui.allocate_exact_size(
+                    Vec2::new(room, full_h * open_t),
+                    Sense::hover(),
+                );
+                let clip = ui.clip_rect().intersect(slot);
+                // 子区域按**全文**的高度开，只把裁剪框收到这一刻的高度上；
+                // 直接按 `slot` 开会让它以为地方只有这么点，正文自己在里面滚。
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_size(
+                            slot.min,
+                            Vec2::new(room, full_h),
+                        ))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(clip);
+                // 摊开之后仍然限高：有的项目把整个更新日志都塞在正文里。
+                egui::ScrollArea::vertical()
+                    .id_salt("res-detail-body")
+                    .max_height(BODY_MAX_H)
+                    .auto_shrink([false, true])
+                    .show(&mut child, |ui| {
+                        ui.label(RichText::new(&body).size(11.5).color(theme::TEXT_WEAK));
+                    });
+            }
+        } else if !body.trim().is_empty() {
+            // 一行就说得完：收起来就是全文，箭头点下去什么都不会变，
+            // 干脆不画，直接当正文显示。
+            ui.add_space(8.0);
+            ui.label(RichText::new(body).size(11.5).color(theme::TEXT_WEAK));
         }
 
         // 项目主页和百科页永远排在最前：想看清楚这是个什么东西，
@@ -1378,6 +1900,11 @@ fn detail_head(
                 links.push((label, url));
             }
         }
+        // 源码与问题反馈是模组作者在 Modrinth 项目页上自己填的，拼出来的
+        // Modrinth 地址里也带着作者定的 slug。这些字符串最后要交给
+        // `explorer.exe`，所以统一过一遍协议白名单：不是网页的那几条干脆
+        // 不画，免得玩家点了一颗没反应的按钮。
+        let links = openable_links(links);
         if !links.is_empty() {
             ui.add_space(8.0);
             // 按钮宽度跟着字走：这几个标签长短差得多，一律 84 会把
@@ -1385,16 +1912,20 @@ fn detail_head(
             ui.horizontal_wrapped(|ui| {
                 for (label, url) in links {
                     if link_button(ui, label).clicked() {
-                        opened = Some(url);
+                        out.url = Some(url);
                     }
                 }
             });
         }
     });
-    opened
+    out
 }
 
 /// 详情页的版本筛选。两张表都在本地列表里找，不重新请求。
+///
+/// 版本下拉里先列**官方全部正式版**，再接上「这个模组自己提到过的、官方
+/// 清单里没有的」那些版本号（快照、整合包私版）：前者让玩家能把还没装的
+/// 版本也筛出来，后者保证这个模组真正支持的那几个怪版本号也点得到。
 ///
 /// 返回玩家在这一排里改出来的存档名（数据包专用；别的类别恒为 `None`）。
 fn detail_filters(
@@ -1404,6 +1935,7 @@ fn detail_filters(
     world: &Option<String>,
     worlds: &[String],
     kind: ProjectKind,
+    releases: &[crate::versions::Entry],
 ) -> Option<String> {
     let mut picked_world: Option<String> = None;
     let mut all_loaders: Vec<LoaderKind> = Vec::new();
@@ -1423,7 +1955,16 @@ fn detail_filters(
             }
         }
     }
-    all_versions.sort_by_key(|v| std::cmp::Reverse(version_key(v)));
+    // 官方正式版先铺满，再补上这个模组提到过、官方清单里没有的那些。
+    // 补的时候保持它自己的顺序：那些多半是快照或私版，按版本号排没意义。
+    let official = official_versions(releases, &[]);
+    let mut choices: Vec<String> = official;
+    for version in all_versions {
+        if !choices.contains(&version) {
+            choices.push(version);
+        }
+    }
+    let all_versions = choices;
 
     ui.horizontal(|ui| {
         // 资源包和光影包的版本列表里不会有加载器，摆一个永远筛空的
@@ -1465,7 +2006,6 @@ fn detail_filters(
             },
         );
         theme::hand(combo);
-
 
         // 数据包要挑存档，这里也放一个：进详情页之后发现挑错了，
         // 不必退回列表页再改一次。
@@ -1522,6 +2062,68 @@ const GROUP_ROW_H: f32 = 52.0;
 /// 展开的分组底部留的那点白。
 const GROUP_PAD_H: f32 = 4.0;
 
+/// 分组展开 / 收起各用多久（秒）。
+///
+/// 比换页（0.18）稍慢一点：这里长出来的是一整块版本行，太快会像闪了一下。
+const GROUP_ANIM_SECS: f32 = 0.20;
+
+/// 分组卡片在展开进度 `t`（0 收起、1 展开）这一刻有多高。
+///
+/// 卡片是一路「长」出来的，不是画完再淡入：底边往下走，行一行一行从表头后面
+/// 露出来 —— 这就是「拉」的手感。所以宽度不用算，高度得按进度给。
+fn group_height(t: f32, rows: usize) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    GROUP_HEAD_H + (GROUP_ROW_H * rows as f32 + GROUP_PAD_H) * t
+}
+
+/// 分组表头那颗三角在展开进度 `t` 这一刻的三个顶点。
+///
+/// 收起时朝右（`▶`）、展开时朝下（`▼`），两头正好是同一颗三角形转过 90°：
+/// 所以这里直接转，不另画一个形状 —— 两态之间硬切的话，动画走到一半会跳一下。
+fn group_tri_points(center: egui::Pos2, t: f32) -> Vec<egui::Pos2> {
+    let angle = t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
+    let (sin, cos) = angle.sin_cos();
+    [(4.0, 0.0), (-2.5, -4.0), (-2.5, 4.0)]
+        .into_iter()
+        .map(|(x, y)| egui::pos2(center.x + x * cos - y * sin, center.y + x * sin + y * cos))
+        .collect()
+}
+
+/// 这一刻分组的展开进度：收起 0、展开 1，中间是动画。
+///
+/// 关了界面动画就直接给两头，不去问动画管理器 —— 问了的话第一帧还会停在
+/// 半路上（管理器只认「上次停在哪儿」），关掉动画反而要等它走完。
+fn group_openness(ctx: &egui::Context, id: egui::Id, open: bool, animate: bool) -> f32 {
+    if !animate {
+        return if open { 1.0 } else { 0.0 };
+    }
+    ctx.animate_bool_with_time_and_easing(
+        id,
+        open,
+        GROUP_ANIM_SECS,
+        egui::emath::easing::cubic_out,
+    )
+}
+
+/// 表头悬停高亮时四个角的圆角。
+///
+/// 上沿永远跟着卡片的 10 走（减掉那 1 像素的内缩，是 9）。下沿要看展开没展开：
+/// **收起时表头自己就是卡片的下边缘**，这时候再给方角，指针一放上去就会从
+/// 卡片的两道圆角里探出两个直角 —— 还没点下去就先看见卡片像裂了。
+/// 展开时下沿接着版本行，方角是对的（不然中间会凹进去一块）。
+fn head_hover_corners(open: bool) -> CornerRadius {
+    if open {
+        CornerRadius {
+            nw: 9,
+            ne: 9,
+            sw: 0,
+            se: 0,
+        }
+    } else {
+        CornerRadius::same(9)
+    }
+}
+
 /// 一个游戏版本分组的整张卡片：表头 `▸ 1.21.1　12 个版本` 加（展开时的）若干行。
 ///
 /// `open` 传进来是当前状态，点一下就变成 `!open`；调用方拿返回值去写回
@@ -1535,12 +2137,17 @@ fn group_card(
     versions: &[&ModVersion],
     open: bool,
     can_install: bool,
+    animate: bool,
 ) -> (bool, Option<usize>) {
     let width = ui.available_width();
-    let shown = if open { versions.len() } else { 0 };
-    let height = GROUP_HEAD_H
-        + GROUP_ROW_H * shown as f32
-        + if open { GROUP_PAD_H } else { 0.0 };
+    // 展开进度：收起是 0、展开是 1。卡片高度、行露出来多少、箭头朝哪儿全看它。
+    let open_t = group_openness(
+        ui.ctx(),
+        ui.scope_id().with(("res-group-anim", game)),
+        open,
+        animate,
+    );
+    let height = group_height(open_t, versions.len());
     let (slot, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let rect = slot.shrink2(Vec2::new(0.0, 1.0));
     ui.painter()
@@ -1561,14 +2168,11 @@ fn group_card(
     );
     if response.hovered() {
         // 只亮表头那一块：整张卡片跟着高亮会让人分不清点的是表头还是某一行。
+        // 圆角跟着「这一帧还看得见身子吗」走，不是跟着 `open`：
+        // 收起的路上身子还没缩完，这时圆角已经切回方形，就会又露出两个直角。
         ui.painter().rect_filled(
             head_rect.shrink(1.0),
-            CornerRadius {
-                nw: 9,
-                ne: 9,
-                sw: 0,
-                se: 0,
-            },
+            head_hover_corners(open_t > 0.0),
             theme::BG_BOTTOM,
         );
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1578,21 +2182,11 @@ fn group_card(
     // 三角用画的不塞字符：`▶`/`▸` 在中文字体里有没有全看运气
     let tri = egui::pos2(inner.left() + 4.0, head_rect.center().y);
     let color = theme::TEXT_WEAK;
-    let points = if open {
-        vec![
-            egui::pos2(tri.x - 4.0, tri.y - 2.5),
-            egui::pos2(tri.x + 4.0, tri.y - 2.5),
-            egui::pos2(tri.x, tri.y + 3.0),
-        ]
-    } else {
-        vec![
-            egui::pos2(tri.x - 2.5, tri.y - 4.0),
-            egui::pos2(tri.x - 2.5, tri.y + 4.0),
-            egui::pos2(tri.x + 3.0, tri.y),
-        ]
-    };
-    ui.painter()
-        .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    ui.painter().add(egui::Shape::convex_polygon(
+        group_tri_points(tri, open_t),
+        color,
+        Stroke::NONE,
+    ));
 
     let text_left = inner.left() + 16.0;
     ui.painter().text(
@@ -1616,8 +2210,16 @@ fn group_card(
     );
 
     // ---- 展开的那些行：同一张卡片里，行与行之间只隔一条细线 ----
+    //
+    // 越过卡片底边的部分要裁掉：还没拉出来的那截藏在表头后面，就该看不见。
+    // 裁剪比「画不画」准 —— 一行 52 像素，动画走到一半总是半行，
+    // 按行号整行整行地开关会一路一顿一顿地跳。
     let mut picked = None;
-    if open {
+    if open_t > 0.0 {
+        // 裁剪交给 `clip_rect`：`interact` 会拿它跟自己那块矩形求交，
+        // 所以被切掉的那半行连鼠标都摸不到，不会出现「看不见却能点」。
+        let clip_before = ui.clip_rect();
+        ui.set_clip_rect(clip_before.intersect(rect));
         let line = Stroke::new(1.0, theme::BORDER);
         for (index, version) in versions.iter().enumerate() {
             let top = head_rect.max.y + GROUP_ROW_H * index as f32;
@@ -1645,6 +2247,7 @@ fn group_card(
                 picked = Some(index);
             }
         }
+        ui.set_clip_rect(clip_before);
     }
 
     (response.clicked(), picked)
@@ -1911,6 +2514,241 @@ fn draw_version_row(
     button_resp.clicked() && enabled
 }
 
+/// 最新那一版声明了哪些必需前置。
+///
+/// 只看第一条（Modrinth 按发布时间倒序给，第一条就是最新版）：玩家打开详情页
+/// 十有八九是冲着它来的，把几十个版本的依赖并起来反而没人看得懂。只写了版本 id、
+/// 没有 project id 的那几条跳不过去，这里直接丢掉。
+pub fn required_ids(versions: &[ModVersion]) -> Vec<String> {
+    let Some(version) = versions.first() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for dep in &version.dependencies {
+        if dep.kind != DependencyKind::Required {
+            continue;
+        }
+        let Some(id) = dep.project_id.as_ref() else {
+            continue;
+        };
+        if !out.iter().any(|seen| seen == id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// 两个名字是不是指同一个模组。
+///
+/// 只求「八成准」：统一小写、去掉 `.jar` / `.jar.disabled`、把 `_` 当成 `-`，
+/// 然后比全文；文件名常是 `<id>-<加载器>-<版本>.jar`，所以前缀后面紧跟一个
+/// `-` 也算——但只认这种带分隔符的前缀，否则 `sodium` 会把 `sodium-extra`
+/// 也认成「已经装过」，玩家就不去下真正缺的那个了。
+fn same_mod(a: &str, b: &str) -> bool {
+    let norm = |text: &str| -> String {
+        let lower = text.trim().to_ascii_lowercase();
+        let stem = lower
+            .strip_suffix(".jar.disabled")
+            .or_else(|| lower.strip_suffix(".jar"))
+            .unwrap_or(&lower);
+        // 我们自己落盘时会加一层 `[中文名]`（见 `titled_filename`），
+        // 不剥掉的话 `[钠]sodium.jar` 和 `sodium` 就永远对不上。
+        let stem = match (stem.starts_with('['), stem.find(']')) {
+            (true, Some(end)) => &stem[end + 1..],
+            _ => stem,
+        };
+        stem.replace('_', "-").trim_matches('-').to_string()
+    };
+    let (a, b) = (norm(a), norm(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || follows(&a, &b) || follows(&b, &a)
+}
+
+/// `long` 是不是 `short` 后面接了「加载器名」或「版本号」。
+///
+/// 只看有没有分隔符不够：`sodium-extra-1.0.jar` 也是 `sodium-` 开头，可它是另一个
+/// 模组。真正会跟着 id 的那两段是加载器（`sodium-fabric-0.6.0.jar`）和版本号
+/// （`fabric-api-0.92.jar`），其余的当没看见。
+fn follows(short: &str, long: &str) -> bool {
+    let Some(rest) = long.strip_prefix(short).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let first = rest.split('-').next().unwrap_or_default();
+    matches!(first, "fabric" | "forge" | "neoforge" | "quilt")
+        || first.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// 这段正文值不值得给一颗展开箭头。
+///
+/// 只有一行、而且一行放得下的介绍，收起来就是全文 —— 箭头点下去什么都不会变，
+/// 玩家只会以为坏了。所以单行且不长的就不画箭头，直接当正文显示。
+fn body_needs_arrow(body: &str) -> bool {
+    let body = body.trim();
+    if body.is_empty() {
+        return false;
+    }
+    // 60 个字符在正文那一档字号（11.5）下差不多就是一行放得下的量。
+    body.lines().count() > 1 || body.chars().count() > 60
+}
+
+/// 「前置模组」那一块：一行一个，前面是图标、右边是名字，整行可点。
+///
+/// 只画最新那一版声明为必需的那些（见 [`DetailView::required_ids`]）：
+/// 可选前置与内嵌的都不算「缺了跑不起来」，摆在下载页上只会让人以为装错了。
+///
+/// 点整行而不是挂一颗「去下载」：这几十个版本点哪个都由详情页决定，
+/// 玩家在这里真正想知道的只是「还差谁」，点进去挑版本是下一步的事。
+fn required_card(
+    ui: &mut egui::Ui,
+    view: &DetailView,
+    icons: &mut icons::Cache,
+) -> Option<Action> {
+    if view.required.is_empty() {
+        return None;
+    }
+    let mut picked = None;
+    theme::card().show(ui, |ui| {
+        // 卡片按内容撑宽，只有两行短字时会缩成一小块，右边空出来跟上下
+        // 那两张对不齐。撑到整行宽，边框才和详情抬头、版本分组落在一条线上。
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("前置模组").size(13.0).strong());
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("{} 个", view.required.len()))
+                    .size(10.5)
+                    .color(theme::TEXT_FAINT),
+            );
+        });
+        ui.add_space(4.0);
+        for row in &view.required {
+            if let Some(action) = required_row(ui, row, icons) {
+                picked = Some(action);
+            }
+        }
+    });
+    ui.add_space(10.0);
+    picked
+}
+
+/// 前置列表里的一行：图标 + 名字。整行可点，点了进那个模组的详情页。
+///
+/// 名字优先用百科给的中文名 —— 和搜索结果、详情抬头是同一套叫法，
+/// 玩家在列表里看到「钠」，点进去标题也是「钠」，不会以为是两个模组。
+fn required_row(
+    ui: &mut egui::Ui,
+    row: &RequiredMod,
+    icons: &mut icons::Cache,
+) -> Option<Action> {
+    /// 一行的高度与图标边长。比搜索结果那行（82 / 52）小一号：
+    /// 这里只是「还差谁」的清单，不是能挑版本的主列表。
+    const ROW_HERE: f32 = 32.0;
+    const ICON_HERE: f32 = 22.0;
+
+    let (slot, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HERE), Sense::click());
+    let rect = slot.shrink2(Vec2::new(0.0, 1.0));
+    if response.hovered() {
+        // 悬停才铺底色：一排一模一样的浅色条子会把卡片压得很重。
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), theme::CARD_HOVER);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let inner = rect.shrink2(Vec2::new(6.0, 0.0));
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(inner.left(), inner.center().y - ICON_HERE / 2.0),
+        Vec2::splat(ICON_HERE),
+    );
+    // 没下回来的先画一块灰底，别留黑洞：空一块会让整行像没加载完。
+    match icons.texture(&row.id) {
+        Some(texture) => {
+            egui::Image::from_texture(texture)
+                .corner_radius(CornerRadius::same(5))
+                .paint_at(ui, icon_rect);
+        }
+        None => {
+            ui.painter().rect_filled(
+                icon_rect,
+                CornerRadius::same(5),
+                theme::BG_BOTTOM,
+            );
+            ui.painter().rect_stroke(
+                icon_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, theme::BORDER),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    icons.want(&row.id, row.icon_url.as_deref());
+
+    let text_left = icon_rect.right() + 9.0;
+    let mut room_right = inner.right();
+    if row.installed {
+        let galley = ui.painter().layout_no_wrap(
+            "实例里已经有".to_string(),
+            FontId::proportional(10.5),
+            theme::TEXT_FAINT,
+        );
+        let width = galley.size().x;
+        let pos = egui::pos2(
+            room_right - width,
+            inner.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, theme::TEXT_FAINT);
+        room_right -= width + 10.0;
+    }
+
+    // 名字：有中文名就中文在前、英文原名小一号跟在后面 —— 和搜索结果那行
+    // 同一套排法。中文社区里叫「钠」，可作者在 CurseForge、GitHub、Discord
+    // 上写的都是 Sodium；只留一个，玩家换个地方就认不出来了。
+    let room = (room_right - text_left).max(40.0);
+    let chinese = aicraft_core::modzh::chinese_name(&row.slug);
+    let english = row.title.clone().unwrap_or_else(|| row.id.clone());
+    let name = chinese.map(str::to_string).unwrap_or_else(|| english.clone());
+    let galley = elide(
+        ui,
+        &name,
+        FontId::proportional(12.5),
+        theme::TEXT,
+        room,
+    );
+    let pos = egui::pos2(
+        text_left,
+        inner.center().y - galley.size().y / 2.0,
+    );
+    let used = galley.size().x;
+    ui.painter().galley(pos, galley, theme::TEXT);
+    // 英文名只在「确实有中文名」时补：没有中文名时前面那个就是英文名，
+    // 再画一遍等于同一句话写两次。
+    if chinese.is_some() && english != name {
+        let room = (room - used - 8.0).max(0.0);
+        // 太窄就不画了：挤成两三个字母再加省略号，反而比不显示更碍眼。
+        if room > 24.0 {
+            let en = elide(
+                ui,
+                &english,
+                FontId::proportional(11.0),
+                theme::TEXT_FAINT,
+                room,
+            );
+            let en_y = inner.center().y - en.size().y / 2.0;
+            ui.painter().galley(
+                egui::pos2(text_left + used + 8.0, en_y),
+                en,
+                theme::TEXT_FAINT,
+            );
+        }
+    }
+
+    response
+        .clicked()
+        .then(|| Action::OpenDetail(row.id.clone(), name))
+}
+
 /// 只排一行、超宽用 `…` 收尾的文字。
 ///
 /// `painter().text(...)` 是「有多少画多少」，长描述会直接冲出卡片。
@@ -2002,12 +2840,41 @@ fn row(ui: &mut egui::Ui, hit: &ModHit, icons: &mut icons::Cache) -> bool {
     //
     // 名字太长（有模组就叫一长串）会把作者顶出卡片右边，所以同样只给一行，
     // 超了就用 `…` 收尾。
+    // 百科那边给了中文名的，标题就用中文名 —— 中文社区里叫的是这个名字，
+    // 搜「机械动力」的人多半不认得 Create。英文名跟在后面，小一号、淡一点，
+    // 认不出中文名时还能对上号。
     let title_font = FontId::new(13.5, egui::FontFamily::Proportional);
-    let title = elide(ui, &hit.title, title_font.clone(), theme::TEXT, text_width);
-    let title_width = title.size().x;
-    ui.painter().galley(inner.left_top(), title, theme::TEXT);
-    if !hit.author.is_empty() && title_width + 8.0 < text_width {
-        let room = text_width - title_width - 8.0;
+    let chinese = aicraft_core::modzh::chinese_name(&hit.slug);
+    let title = elide(
+        ui,
+        chinese.unwrap_or(hit.title.as_str()),
+        title_font.clone(),
+        theme::TEXT,
+        text_width,
+    );
+    ui.painter().galley(inner.left_top(), title.clone(), theme::TEXT);
+    let mut used = title.size().x;
+    if chinese.is_some() {
+        let room = (text_width - used - 8.0).max(0.0);
+        if room > 24.0 {
+            let en = elide(
+                ui,
+                &hit.title,
+                FontId::proportional(11.0),
+                theme::TEXT_FAINT,
+                room,
+            );
+            let width = en.size().x;
+            ui.painter().galley(
+                egui::pos2(inner.left() + used + 8.0, inner.top() + 1.0),
+                en,
+                theme::TEXT_FAINT,
+            );
+            used += 8.0 + width;
+        }
+    }
+    if !hit.author.is_empty() && used + 8.0 < text_width {
+        let room = text_width - used - 8.0;
         let author = elide(
             ui,
             &format!("by {}", hit.author),
@@ -2016,7 +2883,7 @@ fn row(ui: &mut egui::Ui, hit: &ModHit, icons: &mut icons::Cache) -> bool {
             room,
         );
         ui.painter().galley(
-            egui::pos2(inner.left() + title_width + 8.0, inner.top() + 1.0),
+            egui::pos2(inner.left() + used + 8.0, inner.top() + 1.0),
             author,
             theme::TEXT_FAINT,
         );
@@ -2100,8 +2967,37 @@ fn row(ui: &mut egui::Ui, hit: &ModHit, icons: &mut icons::Cache) -> bool {
 
 /// 「版本筛选」下拉里能选的游戏版本。
 ///
-/// 只列本机已经装过的那些：玩家想给哪个实例加模组，那个版本的模组才用得上。
-/// 让他从 300 多个官方版本里挑一个自己没装的，选完还得先回来装游戏。
+/// 列的是官方清单里的**全部正式版**，不是本机装过的那些：玩家想给还没装的
+/// 版本挑模组（先囤着、或者准备装完就上），是很正当的用法，只列装过的会
+/// 把他堵在这里。快照和远古版不进这份表 —— 那上百个版本会把下拉拉成一条
+/// 望不到头的长卷，真要筛它们就点框里的版本号手打。
+///
+/// 清单还没拉回来（或者拉失败）时退回本机装过的那些：下拉空着比少几个选项
+/// 更让人困惑，至少还能干点活。
+fn official_versions(releases: &[crate::versions::Entry], instances: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in releases {
+        if entry.kind == "release" && !out.contains(&entry.id) {
+            out.push(entry.id.clone());
+        }
+    }
+    if out.is_empty() {
+        return game_version_choices(instances);
+    }
+    newest_first(&mut out);
+    out
+}
+
+/// 版本号从新到旧排：`1.21.1` 要排在 `1.9.4` 前面。
+///
+/// 两份下拉（官方正式版、本机装过的）用的是同一套排法，改一处就够了。
+fn newest_first(out: &mut [String]) {
+    out.sort_by_key(|v| std::cmp::Reverse(version_key(v)));
+}
+
+/// 兜底的那份：本机已经装过的版本号。
+///
+/// 只在官方清单拿不到的时候用（见 `official_versions`）。
 fn game_version_choices(instances: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in instances {
@@ -2111,7 +3007,7 @@ fn game_version_choices(instances: &[String]) -> Vec<String> {
             out.push(version);
         }
     }
-    out.sort_by_key(|v| std::cmp::Reverse(version_key(v)));
+    newest_first(&mut out);
     out
 }
 
@@ -2125,6 +3021,101 @@ fn version_key(text: &str) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_grows_from_head_height_to_full_body() {
+        // 收起时只有表头那一条：卡片不该给收起的分组留出看不见的身子。
+        assert_eq!(group_height(0.0, 4), GROUP_HEAD_H);
+        // 展开时正好是表头 + 四行 + 底部那块留白。
+        assert_eq!(
+            group_height(1.0, 4),
+            GROUP_HEAD_H + GROUP_ROW_H * 4.0 + GROUP_PAD_H
+        );
+        // 走到一半，长出来一半 —— 这就是「拉」的手感，不是先整块画好再淡入。
+        let half = group_height(0.5, 4);
+        assert!(half > GROUP_HEAD_H);
+        assert!(half < group_height(1.0, 4));
+        // 越界的进度夹在两头，不会长过头或缩成负高。
+        assert_eq!(group_height(-3.0, 4), GROUP_HEAD_H);
+        assert_eq!(group_height(9.0, 4), group_height(1.0, 4));
+    }
+
+    #[test]
+    fn the_group_arrow_turns_a_quarter_circle_while_opening() {
+        let center = egui::pos2(100.0, 50.0);
+        // 收起：尖端在中心右侧，短边在左边上下 —— 朝右的三角形。
+        let shut = group_tri_points(center, 0.0);
+        let tip = shut.iter().cloned().fold(shut[1], |a, b| {
+            if (a.x - center.x).abs() > (b.x - center.x).abs() { a } else { b }
+        });
+        assert!(tip.x > center.x, "收起时尖端该朝右");
+        // 展开：尖端转到中心下方，朝下的三角形。
+        let open = group_tri_points(center, 1.0);
+        let tip = open.iter().cloned().fold(open[1], |a, b| {
+            if (a.y - center.y).abs() > (b.y - center.y).abs() { a } else { b }
+        });
+        assert!(tip.y > center.y, "展开时尖端该朝下");
+        // 两头都是同一个形状转过去的：三个点离中心的距离一个不差。
+        let dist = |p: egui::Pos2| (p - center).length();
+        assert!((dist(shut[1]) - dist(open[1])).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_collapsed_header_does_not_poke_square_corners_through_the_card() {
+        // 收起时表头就是卡片的下边缘：四角都得是圆的，
+        // 否则指针一放上去就从卡片圆角里探出两个直角。
+        let shut = head_hover_corners(false);
+        assert_eq!(shut.nw, 9);
+        assert_eq!(shut.ne, 9);
+        assert_eq!(shut.sw, 9, "收起时左下角必须是圆的");
+        assert_eq!(shut.se, 9, "收起时右下角必须是圆的");
+
+        // 展开时下沿接着版本行，方角才对 —— 圆角会在中间凹出一块。
+        let shown = head_hover_corners(true);
+        assert_eq!((shown.nw, shown.ne), (9, 9));
+        assert_eq!((shown.sw, shown.se), (0, 0));
+    }
+
+    /// 造一条官方清单里的版本。
+    fn entry(id: &str, kind: &str) -> crate::versions::Entry {
+        crate::versions::Entry {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            time: String::new(),
+        }
+    }
+
+    /// 版本筛选列的是官方全部正式版，不是「本机装过的那几个」。
+    #[test]
+    fn the_version_filter_lists_every_official_release() {
+        let releases = vec![
+            entry("26.3", "release"),
+            entry("26.4-pre1", "snapshot"),
+            entry("1.21.7", "release"),
+            entry("rd-132211", "old_alpha"),
+            entry("1.9.4", "release"),
+        ];
+        let instances = vec!["1.20.1-Fabric".to_string()];
+        assert_eq!(
+            official_versions(&releases, &instances),
+            vec![
+                "26.3".to_string(),
+                "1.21.7".to_string(),
+                "1.9.4".to_string(),
+            ],
+            "只留正式版，并按版本号从新到旧排；快照和远古版不进下拉"
+        );
+    }
+
+    /// 清单还没到（或拉失败）时退回本机装过的那些，下拉不能空着。
+    #[test]
+    fn without_a_manifest_the_filter_falls_back_to_local_instances() {
+        let instances = vec!["1.20.1-Fabric".to_string(), "1.21.1".to_string()];
+        assert_eq!(
+            official_versions(&[], &instances),
+            vec!["1.21.1".to_string(), "1.20.1".to_string()]
+        );
+    }
 
     #[test]
     fn instance_names_yield_their_game_version() {
@@ -2210,6 +3201,7 @@ mod tests {
             downloads: 0,
             date: String::new(),
             file: None,
+            dependencies: Vec::new(),
         }
     }
 
@@ -2295,6 +3287,21 @@ world"
         assert_eq!(project_page_url(ProjectKind::Mod, "sodium"), "https://modrinth.com/mod/sodium");
         assert_eq!(project_page_url(ProjectKind::ResourcePack, "x"), "https://modrinth.com/resourcepack/x");
         assert_eq!(project_page_url(ProjectKind::Shader, "y"), "https://modrinth.com/shader/y");
+    }
+
+    /// 源码与问题反馈是模组作者填的，画成按钮之前必须先过协议白名单。
+    #[test]
+    fn a_link_that_is_not_a_web_page_is_not_drawn() {
+        let links = vec![
+            ("Modrinth 页面", "https://modrinth.com/mod/sodium".to_string()),
+            ("源码", "file:///C:/Windows/System32/cmd.exe".to_string()),
+            ("问题反馈", "\\\\evil\\share\\x.exe".to_string()),
+            ("别的", "https://github.com/a/b".to_string()),
+        ];
+        let kept = openable_links(links);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].1, "https://modrinth.com/mod/sodium");
+        assert_eq!(kept[1].1, "https://github.com/a/b");
     }
 
     #[test]
@@ -2396,6 +3403,81 @@ world"
         // 手动收起的会被记住
         view.toggled.insert("1.21.1".to_string(), false);
         assert!(!view.group_open("1.21.1"));
+    }
+
+    #[test]
+    fn opening_one_group_folds_the_others() {
+        let mut view = DetailView::new("p".to_string(), "Sodium".to_string());
+        view.game_hint = Some("1.21.1".to_string());
+        let all: Vec<String> = ["1.21.4", "1.21.1", "1.20.1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // 默认：实例那个版本是开的
+        assert!(view.group_open("1.21.1"));
+
+        // 推开另一组，原来那组自己合上
+        view.set_group_open("1.21.4", true, &all);
+        assert!(view.group_open("1.21.4"));
+        assert!(!view.group_open("1.21.1"));
+        assert!(!view.group_open("1.20.1"));
+
+        // 再推开第三组，前一组同样合上——永远只有一组开着
+        view.set_group_open("1.20.1", true, &all);
+        assert!(view.group_open("1.20.1"));
+        assert!(!view.group_open("1.21.4"));
+        assert!(!view.group_open("1.21.1"));
+
+        // 收起自己不会顺手推开别人
+        view.set_group_open("1.20.1", false, &all);
+        assert!(!view.group_open("1.20.1"));
+        assert!(!view.group_open("1.21.4"));
+    }
+
+    #[test]
+    fn the_accordion_leaves_groups_off_this_page_alone() {
+        let mut view = DetailView::new("p".to_string(), "Sodium".to_string());
+        // 玩家之前在 1.19.2 那组上手动开过，随后把筛选收窄到只剩两组
+        view.toggled.insert("1.19.2".to_string(), true);
+        let shown: Vec<String> = ["1.21.4", "1.21.1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        view.set_group_open("1.21.4", true, &shown);
+        // 这一页上只剩 1.21.4 开着，1.19.2 的记忆不因为这次点击被抹掉
+        assert!(view.group_open("1.21.4"));
+        assert!(!view.group_open("1.21.1"));
+        assert!(view.group_open("1.19.2"));
+    }
+
+    #[test]
+    fn the_accordion_is_the_same_for_every_kind() {
+        // 版本分组只在 `detail_page` 里画一次，所有类别共用同一份代码：
+        // 光影包、资源包、数据包、整合包看到的都得是同一套「开一组、别的合上」。
+        for kind in ProjectKind::ALL {
+            let mut view = DetailView::new("p".to_string(), kind.label().to_string());
+            view.game_hint = Some("1.21.1".to_string());
+            let all: Vec<String> = ["1.21.4", "1.21.1", "1.20.1"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert!(view.group_open("1.21.1"), "{:?} 默认开实例那一组", kind);
+            view.set_group_open("1.20.1", true, &all);
+            assert!(view.group_open("1.20.1"), "{:?}", kind);
+            assert!(!view.group_open("1.21.1"), "{:?} 之前那组该合上", kind);
+            assert!(!view.group_open("1.21.4"), "{:?}", kind);
+        }
+    }
+
+    #[test]
+    fn a_retry_says_which_mod_it_is_going_back_to() {
+        let action = Action::RetryDetail(
+            "AANobbMI".to_string(),
+            "Sodium".to_string(),
+            Some(("P7dR8mSH".to_string(), "Iris".to_string())),
+        );
+        // 操作日志里得能认出是哪一次重试，否则连点几下刷新只会看到几行一样的话
+        assert_eq!(action.describe(), "资源下载：重新打开「Sodium」的详情");
     }
 
     #[test]
@@ -2589,5 +3671,154 @@ world"
         assert_eq!(spec.category.as_deref(), Some(""));
         assert_eq!(spec.loader, None);
         assert_eq!(spec.game_version, None);
+    }
+
+    /// 搜索框的提示语只在**真的**能搜中文那一页许下那句承诺。
+    ///
+    /// 模组的查询词会先过 `modzh::translate` 换成英文名；其余四类原样发出去，
+    /// 在模组页说「支持中英文搜索」的同时在资源包页也说一遍就是骗人了。
+    #[test]
+    fn only_the_mod_tab_promises_chinese_search() {
+        assert_eq!(search_hint(ProjectKind::Mod), "支持中英文搜索");
+        for kind in ProjectKind::ALL {
+            if kind == ProjectKind::Mod {
+                continue;
+            }
+            assert_eq!(search_hint(kind), format!("搜索{}…", kind.unit()), "{:?}", kind);
+            assert!(
+                !search_hint(kind).contains("中英"),
+                "{:?} 这一页搜不了中文",
+                kind
+            );
+        }
+    }
+
+    fn dependency(project: &str, kind: DependencyKind) -> aicraft_core::modrinth::Dependency {
+        aicraft_core::modrinth::Dependency {
+            project_id: Some(project.to_string()),
+            version_id: None,
+            file_name: None,
+            kind,
+        }
+    }
+
+    fn hit(id: &str, title: &str, slug: &str) -> ModHit {
+        ModHit {
+            id: id.to_string(),
+            slug: slug.to_string(),
+            title: title.to_string(),
+            description: String::new(),
+            author: String::new(),
+            downloads: 0,
+            follows: 0,
+            versions: Vec::new(),
+            loaders: Vec::new(),
+            icon_url: None,
+        }
+    }
+
+    #[test]
+    fn only_the_newest_version_decides_what_is_required() {
+        // 最新那版只要一个，旧版那两个不该跟着冒出来
+        let mut newest = version("2.0", &["fabric"], &["1.21.1"]);
+        newest.dependencies = vec![dependency("sodium-id", DependencyKind::Required)];
+        let mut older = version("1.0", &["fabric"], &["1.20.1"]);
+        older.dependencies = vec![
+            dependency("fabric-api-id", DependencyKind::Required),
+            dependency("iris-id", DependencyKind::Required),
+        ];
+        let ids = required_ids(&[newest, older]);
+        assert_eq!(ids, vec!["sodium-id".to_string()]);
+    }
+
+    #[test]
+    fn optional_and_embedded_dependencies_are_not_announced() {
+        // 可选前置装了更好、内嵌的已经在这个 jar 里，都不该在下载页喊「你还缺东西」
+        let mut only = version("1.0", &["fabric"], &["1.21.1"]);
+        only.dependencies = vec![
+            dependency("maybe", DependencyKind::Optional),
+            dependency("inside", DependencyKind::Embedded),
+            dependency("clash", DependencyKind::Incompatible),
+        ];
+        assert!(required_ids(&[only]).is_empty());
+    }
+
+    #[test]
+    fn a_repeated_dependency_is_listed_once() {
+        let mut only = version("1.0", &["fabric"], &["1.21.1"]);
+        only.dependencies = vec![
+            dependency("sodium-id", DependencyKind::Required),
+            dependency("sodium-id", DependencyKind::Required),
+        ];
+        assert_eq!(required_ids(&[only]).len(), 1);
+    }
+
+    #[test]
+    fn a_required_mod_that_is_already_in_the_instance_is_marked() {
+        let mut view = DetailView::new("iris".to_string(), "Iris".to_string());
+        let mut only = version("1.0", &["fabric"], &["1.21.1"]);
+        only.dependencies = vec![dependency("AANobbMI", DependencyKind::Required)];
+        view.versions = Some(vec![only]);
+        let installed = vec!["sodium-fabric-0.6.0.jar".to_string()];
+        view.fill_required(vec![hit("AANobbMI", "Sodium", "sodium")], &installed);
+        assert_eq!(view.required.len(), 1);
+        assert_eq!(view.required[0].title.as_deref(), Some("Sodium"));
+        // slug 与图标地址要一路带到界面上：中文名靠 slug 查，
+        // 图标靠 icon_url 去下 —— 少一个，那行就只剩个 id 加一块灰底。
+        assert_eq!(view.required[0].slug, "sodium");
+        assert!(view.required[0].icon_url.is_none(), "测试里的 hit 没有图标");
+        assert!(view.required[0].installed, "文件名对得上就算装了");
+    }
+
+    #[test]
+    fn a_required_mod_that_is_missing_offers_a_way_to_get_it() {
+        let mut view = DetailView::new("iris".to_string(), "Iris".to_string());
+        let mut only = version("1.0", &["fabric"], &["1.21.1"]);
+        only.dependencies = vec![dependency("P7dR8mSH", DependencyKind::Required)];
+        view.versions = Some(vec![only]);
+        view.fill_required(vec![hit("P7dR8mSH", "Fabric API", "fabric-api")], &[]);
+        assert!(!view.required[0].installed);
+        // 名字没回来时也得有东西可显示、可点
+        view.fill_required(Vec::new(), &[]);
+        assert_eq!(view.required[0].title, None);
+        assert_eq!(view.required[0].id, "P7dR8mSH");
+        // 名字没回来时 slug 也是空的，界面上退回显示 id
+        assert_eq!(view.required[0].slug, "");
+    }
+
+    #[test]
+    fn the_long_description_starts_collapsed() {
+        // 默认收起：Modrinth 的长描述动辄几十行，摊着会把版本列表顶出屏幕
+        let view = DetailView::new("create".to_string(), "Create".to_string());
+        assert!(!view.body_open);
+        // 从「需要前置」跳进来也一样收起
+        let view = DetailView::new_from(
+            "create".to_string(),
+            "Create".to_string(),
+            ("sodium".to_string(), "Sodium".to_string()),
+        );
+        assert!(!view.body_open);
+    }
+
+    #[test]
+    fn a_one_line_intro_does_not_get_an_arrow() {
+        // 一行放得下就没什么可展开的，箭头点下去只会让人以为坏了
+        assert!(!body_needs_arrow("A small mod."));
+        assert!(!body_needs_arrow("   "));
+        assert!(!body_needs_arrow(""));
+        // 两行就要收：不收起会把版本列表顶下去
+        assert!(body_needs_arrow("first line\nsecond line"));
+        // 一行但很长，也会被窗口宽度截掉，同样需要展开
+        assert!(body_needs_arrow(&"很长的介绍".repeat(20)));
+    }
+
+    #[test]
+    fn a_prefix_match_needs_a_separator() {
+        // `sodium` 不该把 `sodium-extra` 认成同一个：那是另一个模组
+        assert!(same_mod("sodium", "sodium-fabric-0.6.0.jar"));
+        assert!(same_mod("Sodium", "[钠]sodium.jar"));
+        assert!(!same_mod("sodium", "sodium-extra-1.0.jar"));
+        assert!(same_mod("fabric_api", "fabric-api-0.92.jar"));
+        assert!(!same_mod("", "anything.jar"));
     }
 }

@@ -74,6 +74,19 @@ fn blur_line(line: &mut [egui::Color32], radius: usize, scratch: &mut Vec<[f32; 
 ///
 /// 半径按小图的尺寸取：图越小越不能磨得太狠，否则整块糊成一片死色。
 pub fn shrink_and_blur(image: &egui::ColorImage) -> egui::ColorImage {
+    blurred(image, PASSES, 0)
+}
+
+/// 磨砂卡片背后那一层：同一套缩图 + 盒式模糊，但多跑一轮、半径再放宽一档。
+///
+/// 进度卡片只有 540 宽，铺的是整屏那档糊图时，底下的按钮轮廓还认得出；
+/// 再重一档就只剩一片颜色，卡片才真的浮起来。
+pub fn shrink_and_blur_deep(image: &egui::ColorImage) -> egui::ColorImage {
+    blurred(image, PASSES + 1, 1)
+}
+
+/// 上面两条共用的那台机器。
+fn blurred(image: &egui::ColorImage, passes: usize, wider: usize) -> egui::ColorImage {
     let [width, height] = image.size;
     if width == 0 || height == 0 {
         return egui::ColorImage::filled([1, 1], egui::Color32::from_rgb(0xED, 0xF1, 0xF7));
@@ -112,10 +125,10 @@ pub fn shrink_and_blur(image: &egui::ColorImage) -> egui::ColorImage {
     // 半径跟着小图的短边走。按 97 高的窗口算，这里给到 1：
     // 两轮下来等效 ±2 个小图像素，铺回全屏大约 ±16 —— 字糊掉了，
     // 但底下是哪一页、列表排到哪儿还看得出来。再厚就成了一片雾。
-    let radius = (small[0].min(small[1]) / 64).clamp(1, 3);
+    let radius = ((small[0].min(small[1]) / 64).clamp(1, 3) + wider).min(4);
     let mut scratch = Vec::with_capacity(small[0].max(small[1]));
     let mut column = vec![egui::Color32::TRANSPARENT; small[1]];
-    for _ in 0..PASSES {
+    for _ in 0..passes {
         for y in 0..small[1] {
             let start = y * small[0];
             blur_line(&mut pixels[start..start + small[0]], radius, &mut scratch);
@@ -196,5 +209,32 @@ mod tests {
     fn an_empty_image_still_gives_something_to_draw() {
         let blurred = shrink_and_blur(&image(0, 0, egui::Color32::TRANSPARENT));
         assert_eq!(blurred.size, [1, 1]);
+    }
+
+    #[test]
+    fn the_frosted_layer_is_blurrier_than_the_plain_one() {
+        // 同一张左黑右白的图：磨砂那份多跑一轮、半径也宽一档，
+        // 交界处应当比普通那份更接近一片均匀的灰。
+        let mut source = image(64, 64, egui::Color32::BLACK);
+        for y in 0..64 {
+            for x in 32..64 {
+                source.pixels[y * 64 + x] = egui::Color32::WHITE;
+            }
+        }
+        let spread = |image: &egui::ColorImage| {
+            let [width, height] = image.size;
+            let row = height / 2 * width;
+            let values: Vec<i32> = image.pixels[row..row + width]
+                .iter()
+                .map(|c| c.to_array()[0] as i32)
+                .collect();
+            values.iter().max().unwrap() - values.iter().min().unwrap()
+        };
+        let plain = spread(&shrink_and_blur(&source));
+        let frosted = spread(&shrink_and_blur_deep(&source));
+        assert!(
+            frosted < plain,
+            "磨砂那份该更糊，实际 {frosted} 不小于 {plain}"
+        );
     }
 }

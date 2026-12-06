@@ -29,7 +29,9 @@ pub const INJECTOR_LATEST_MIRROR: &str =
 pub const INJECTOR_FILE_STEM: &str = "authlib-injector";
 
 /// 一次第三方登录的结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` 手写：两个令牌都只打长度（见 [`crate::redact`]）。
+#[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     /// 认证服务器根地址（已规范化，不以 `/` 结尾）。
     pub api_root: String,
@@ -41,6 +43,18 @@ pub struct Session {
     pub access_token: String,
     /// 客户端令牌；续期时要原样带回去。
     pub client_token: String,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("api_root", &self.api_root)
+            .field("name", &self.name)
+            .field("uuid", &self.uuid)
+            .field("access_token", &crate::redact::Masked(&self.access_token))
+            .field("client_token", &crate::redact::Masked(&self.client_token))
+            .finish()
+    }
 }
 
 impl Session {
@@ -187,6 +201,38 @@ pub fn refresh(
     parse_session(&root, &text)
 }
 
+/// 校验令牌还有效吗：`POST {root}/authserver/validate`。
+///
+/// 皮肤站给的令牌没有过期时间（[`super::store::StoredAccount::needs_renewal`]
+/// 对 `expires_at == 0` 恒为 false），所以它失效了也看不出来，要等到进服务器
+/// 被踢才暴露。启动前先问一句，比让玩家在服务器里等一句「验证失败」强。
+///
+/// 返回 `Ok(true)` 表示还有效。**只有服务器明确说「不行」才返回 `Ok(false)`**：
+/// 连不上、超时、5xx 都原样报错，让调用方当作「这次没问出来」——把网络故障
+/// 当成令牌失效，会把本来好好的账号推去续期，续期再失败就白白退成离线。
+pub fn validate(
+    http: &dyn Http,
+    api_root: &str,
+    access_token: &str,
+    client_token: &str,
+) -> Result<bool, AuthError> {
+    let root = normalize_api_root(api_root)
+        .map_err(|detail| AuthError::new(AuthErrorKind::Protocol, detail, String::new()))?;
+    let body = format!(
+        "{{\"accessToken\":\"{}\",\"clientToken\":\"{}\"}}",
+        super::json_escape(access_token),
+        super::json_escape(client_token),
+    );
+    let url = endpoint(&root, "authserver/validate");
+    let response = http.post_json(&url, &body)?;
+    match response.status {
+        200..=299 => Ok(true),
+        400..=499 => Ok(false),
+        // 5xx 是服务器自己出毛病了，说明不了令牌的死活。
+        _ => Err(server_error(&root, &response.body)),
+    }
+}
+
 /// 从响应正文里读出一个会话。
 pub fn parse_session(api_root: &str, text: &str) -> Result<Session, AuthError> {
     let value = json::parse(text).map_err(|e| {
@@ -325,6 +371,8 @@ pub fn agent_argument(injector: &Path, api_root: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::testutil::MockHttp;
+    use crate::transport::HttpResponse;
 
     #[test]
     fn addresses_are_normalised() {
@@ -372,6 +420,36 @@ mod tests {
         let text = r#"{"accessToken":"abc","clientToken":"cli","availableProfiles":[]}"#;
         let error = parse_session("https://x/api/yggdrasil", text).unwrap_err();
         assert!(error.detail.contains("还没有创建角色"), "{}", error.detail);
+    }
+
+    #[test]
+    fn a_validate_that_the_server_refuses_means_the_token_is_dead() {
+        let mock = MockHttp::new(vec![HttpResponse {
+            status: 403,
+            body: r#"{"error":"ForbiddenOperationException"}"#.to_string(),
+        }]);
+        let valid = validate(&mock, "https://skin.example", "a", "c").unwrap();
+        assert!(!valid, "403 就是令牌不作数了");
+    }
+
+    #[test]
+    fn a_validate_that_comes_back_ok_keeps_the_token() {
+        let mock = MockHttp::new(vec![HttpResponse {
+            status: 204,
+            body: String::new(),
+        }]);
+        assert!(validate(&mock, "https://skin.example", "a", "c").unwrap());
+    }
+
+    /// 服务器自己 500 的时候说明不了令牌的死活。把它当成「失效」会把本来
+    /// 好好的账号推去续期，续期再失败就白白退成离线 —— 宁可当作这次没问出来。
+    #[test]
+    fn a_server_that_is_itself_broken_does_not_condemn_the_token() {
+        let mock = MockHttp::new(vec![HttpResponse {
+            status: 500,
+            body: r#"{"error":"oh no"}"#.to_string(),
+        }]);
+        assert!(validate(&mock, "https://skin.example", "a", "c").is_err());
     }
 
     #[test]

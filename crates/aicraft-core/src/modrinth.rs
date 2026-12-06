@@ -403,10 +403,19 @@ impl SearchQuery {
 
         let sort = self.sort.unwrap_or(Sort::Relevance);
         let limit = if self.limit == 0 { 20 } else { self.limit };
+        // Modrinth 的索引是英文的：搜「机械动力」只会回来一堆不相关的整合包，
+        // 搜「农夫乐事」干脆 0 条。所以模组的中文关键词先查一遍对照表
+        // （见 `modzh`，从 MC 模组百科整本爬下来的），换成英文名再发出去。
+        // 只对模组做：那张表收的全是模组名，拿它去搜资源包只会搜偏。
+        let query = if self.kind == ProjectKind::Mod {
+            crate::modzh::translate(self.query.trim()).unwrap_or_else(|| self.query.trim())
+        } else {
+            self.query.trim()
+        };
         let mut url = format!(
             "{}/search?query={}&limit={}&offset={}&index={}",
             MODRINTH_API,
-            crate::codec::urlencode(self.query.trim()),
+            crate::codec::urlencode(query),
             limit,
             self.offset,
             sort.id()
@@ -507,6 +516,19 @@ pub fn parse_search(text: &str) -> Result<(Vec<ModHit>, u64), String> {
     Ok((out, total))
 }
 
+/// 下载途中的两件事：报进度、听取消。
+///
+/// 打成一个包是因为它们总是一起出现：有进度条的地方就得能取消，
+/// 否则玩家按了「确定取消」却什么都没发生，比不给按钮更糟。
+/// 两个都是可选的，测试里传 [`Watcher::default`] 就行。
+#[derive(Clone, Copy, Default)]
+pub struct Watcher<'a> {
+    /// 已经落了多少字节。报的是 `.part` 当下的长度，续传也自然算得对。
+    pub on_bytes: Option<&'a (dyn Fn(u64) + Send + Sync)>,
+    /// 被置位就停下来。不传就等于这一趟没法中途叫停。
+    pub cancel: Option<&'a crate::cancel::CancelToken>,
+}
+
 /// 一个可下载的具体文件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModFile {
@@ -516,6 +538,9 @@ pub struct ModFile {
     pub filename: String,
     /// 服务端给的 SHA-1，用于下载后校验；老文件可能没有
     pub sha1: Option<String>,
+    /// 文件大小（字节）。用来画下载进度条；Modrinth 的老条目偶尔没有这个数，
+    /// 那就退化成「只报已下载多少」，条子走不确定态。
+    pub size: Option<u64>,
 }
 
 /// 从一个版本条目里挑主文件。
@@ -547,7 +572,24 @@ fn primary_file(item: &Json, kind: ProjectKind) -> Option<ModFile> {
             .and_then(|h| h.get("sha1"))
             .and_then(Json::as_str)
             .map(str::to_string),
+        size: file
+            .get("size")
+            .and_then(Json::as_i64)
+            .and_then(|n| u64::try_from(n).ok()),
     })
+}
+
+/// 落盘时用的文件名：认得出中文名就加个前缀。
+///
+/// 形状是 `[机械动力]create-1.21.1-6.0.0.jar` —— 扩展名不动、原名全文保留，
+/// 所以游戏照常认这个 jar，玩家在 mods 里也不用逐个点开才知道装了什么。
+/// 认不出中文名的、以及本来就不该改名的种类（数据包、整合包）传 `None`，
+/// 文件名一个字节都不动。
+pub fn titled_filename(filename: &str, chinese: Option<&str>) -> String {
+    match chinese.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("[{}]{}", name, filename),
+        None => filename.to_string(),
+    }
 }
 
 /// 把一个已经挑好的文件装进实例。
@@ -559,6 +601,10 @@ pub fn install_file(
     instance: &str,
     kind: ProjectKind,
     file: &ModFile,
+    // 落盘时加在文件名前面的中文名（只有模组才有）
+    chinese: Option<&str>,
+    // 下载途中报进度、听取消；不关心就传 Watcher::default()
+    watcher: Watcher<'_>,
 ) -> Result<PathBuf, String> {
     let Some(sub) = kind.dir() else {
         return Err(format!(
@@ -569,9 +615,8 @@ pub fn install_file(
     let dir = content_dir(game_dir, instance, sub);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("建 {} 目录失败（{}）: {}", sub, dir.display(), e))?;
-    let dest = dir.join(&file.filename);
-    crate::transport::download_to(&file.url, &dest, file.sha1.as_deref())
-        .map_err(|e| format!("下载 {} 失败: {}", file.filename, e))?;
+    let dest = dir.join(titled_filename(&file.filename, chinese));
+    download_one(file, &dest, watcher)?;
     Ok(dest)
 }
 
@@ -583,13 +628,16 @@ pub fn install_file(
 ///
 /// 同名文件已经在了就覆盖：玩家点第二次通常是因为第一次没成，
 /// 而不是想要两份一模一样的包。
-pub fn download_pack(staging: &Path, file: &ModFile) -> Result<PathBuf, String> {
+pub fn download_pack(
+    staging: &Path,
+    file: &ModFile,
+    watcher: Watcher<'_>,
+) -> Result<PathBuf, String> {
     let dir = staging.join("整合包");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("建暂存目录失败（{}）: {}", dir.display(), e))?;
     let dest = dir.join(&file.filename);
-    crate::transport::download_to(&file.url, &dest, file.sha1.as_deref())
-        .map_err(|e| format!("下载 {} 失败: {}", file.filename, e))?;
+    download_one(file, &dest, watcher)?;
     Ok(dest)
 }
 
@@ -662,6 +710,58 @@ pub struct ModVersion {
     pub date: String,
     /// 这一版的主 `.jar`；不是 jar（整合包之类）时为空，界面不给装
     pub file: Option<ModFile>,
+    /// 这一版自己声明的依赖。界面拿它提示「还得先装什么」。
+    ///
+    /// 只有作者在 Modrinth 上真的勾过才有内容；老版本、手传的包常常是空的，
+    /// 那不代表没有前置 —— 所以界面上写的是「这一版没声明前置」，不是「不需要前置」。
+    pub dependencies: Vec<Dependency>,
+}
+
+/// 一条依赖声明。
+///
+/// Modrinth 的版本条目里 `dependencies` 是数组，每项长这样：
+/// `{"version_id": "VHtnT9Q4", "project_id": "AANobbMI", "file_name": null, "dependency_type": "required"}`。
+/// 作者勾「必需」时只保证这两个 id 有值，文件名常常是 null，所以这里两个 id 都可能缺。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    /// 依赖的项目 id。有它才能跳去那个项目的详情页。
+    pub project_id: Option<String>,
+    /// 作者指定的那一版 id。只有作者精确指定过才有，多半为空。
+    pub version_id: Option<String>,
+    /// 作者填的文件名，多半为空。
+    pub file_name: Option<String>,
+    pub kind: DependencyKind,
+}
+
+/// 依赖的性质。
+///
+/// 只把 `Required` 与 `Incompatible` 摆给玩家看：可选前置装了更好、内嵌的已经在这个 jar 里了，
+/// 都不该在下载页上喊「你还缺东西」。另外两种照样解析出来，只是界面不提示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyKind {
+    /// 缺了它这个模组不工作
+    Required,
+    /// 装了有额外功能，不装也能跑
+    Optional,
+    /// 和这个模组冲突，不能同时装
+    Incompatible,
+    /// 已经打包在这个 jar 里了
+    Embedded,
+}
+
+impl DependencyKind {
+    /// 从 Modrinth 的 `dependency_type` 字符串认。
+    ///
+    /// 认不出的按「可选」处理：宁可少喊一句「你缺前置」，也不要把一条读不懂的
+    /// 声明当成必需去吓人。
+    fn from_id(text: &str) -> DependencyKind {
+        match text {
+            "required" => DependencyKind::Required,
+            "incompatible" => DependencyKind::Incompatible,
+            "embedded" => DependencyKind::Embedded,
+            _ => DependencyKind::Optional,
+        }
+    }
 }
 
 /// 详情请求的地址。
@@ -678,13 +778,124 @@ pub fn versions_url(project: &str) -> String {
 }
 
 pub fn fetch_detail(project: &str) -> Result<String, String> {
-    crate::transport::fetch_text(&detail_url(project))
-        .map_err(|e| format!("取模组详情失败: {}", e))
+    crate::transport::fetch_text(&detail_url(project)).map_err(|e| format!("取模组详情失败: {}", e))
 }
 
 pub fn fetch_versions(project: &str) -> Result<String, String> {
     crate::transport::fetch_text(&versions_url(project))
         .map_err(|e| format!("取模组版本列表失败: {}", e))
+}
+
+/// 批量取项目信息的地址。
+///
+/// 一次问一批（Modrinth 单次最多 100 个 id）：详情页要显示前置叫什么名字，
+/// 一个个问等于开十几条连接，而它们本来就该一起到。
+pub fn projects_url(ids: &[&str]) -> String {
+    let quoted: Vec<String> = ids.iter().map(|id| format!("\"{}\"", id)).collect();
+    format!(
+        "{}/projects?ids={}",
+        MODRINTH_API,
+        crate::codec::urlencode(&format!("[{}]", quoted.join(",")))
+    )
+}
+
+pub fn fetch_projects(ids: &[&str]) -> Result<String, String> {
+    if ids.is_empty() {
+        return Ok("[]".to_string());
+    }
+    crate::transport::fetch_text(&projects_url(ids))
+        .map_err(|e| format!("取前置模组信息失败: {}", e))
+}
+
+/// 解析批量项目接口的响应。
+///
+/// 服务端会安静地丢掉它不认识的 id，所以回来的条数可能比要的少 —— 调用方
+/// 按 id 去配，别按下标对。
+pub fn parse_projects(text: &str) -> Result<Vec<ModHit>, String> {
+    let root = json::parse(text).map_err(|e| format!("解析前置模组信息失败: {}", e))?;
+    let items = root
+        .as_array()
+        .ok_or_else(|| "前置模组信息不是数组".to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .and_then(Json::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(title) = item.get("title").and_then(Json::as_str) else {
+            continue;
+        };
+        let categories = strings(item, "categories");
+        let loaders = categories
+            .iter()
+            .filter(|c| LoaderKind::from_id(c).is_some())
+            .cloned()
+            .collect();
+        out.push(ModHit {
+            id: id.to_string(),
+            slug: text_of(item, "slug"),
+            title: title.to_string(),
+            description: text_of(item, "description"),
+            author: String::new(),
+            downloads: item
+                .get("downloads")
+                .and_then(Json::as_i64)
+                .unwrap_or(0)
+                .max(0) as u64,
+            follows: item
+                .get("followers")
+                .and_then(Json::as_i64)
+                .unwrap_or(0)
+                .max(0) as u64,
+            versions: strings(item, "game_versions"),
+            loaders,
+            icon_url: item
+                .get("icon_url")
+                .and_then(Json::as_str)
+                .filter(|u| !u.is_empty())
+                .map(str::to_string),
+        });
+    }
+    Ok(out)
+}
+
+/// 解析一个版本条目里的 `dependencies`。
+///
+/// 项目 id 与版本 id 至少得有一个，否则这条声明指不到任何东西 —— 界面上点不动，
+/// 留着只会变成一行「还需要：」。
+fn dependencies(item: &Json) -> Vec<Dependency> {
+    let Some(items) = item.get("dependencies").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for dep in items {
+        let id_of = |key: &str| {
+            dep.get(key)
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let project_id = id_of("project_id");
+        let version_id = id_of("version_id");
+        if project_id.is_none() && version_id.is_none() {
+            continue;
+        }
+        let kind = dep
+            .get("dependency_type")
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        out.push(Dependency {
+            project_id,
+            version_id,
+            file_name: id_of("file_name"),
+            kind: DependencyKind::from_id(kind),
+        });
+    }
+    out
 }
 
 fn strings(item: &Json, key: &str) -> Vec<String> {
@@ -820,6 +1031,7 @@ pub fn parse_versions(text: &str, kind: ProjectKind) -> Result<Vec<ModVersion>, 
                 .take(10)
                 .collect::<String>(),
             file,
+            dependencies: dependencies(item),
         });
     }
     Ok(out)
@@ -875,6 +1087,7 @@ pub fn install_datapack(
     instance: &str,
     world: &str,
     file: &ModFile,
+    watcher: Watcher<'_>,
 ) -> Result<PathBuf, String> {
     if world.trim().is_empty() {
         return Err("还没有挑存档，数据包不知道往哪儿放".to_string());
@@ -887,15 +1100,121 @@ pub fn install_datapack(
         ));
     }
     let dest = dir.join(&file.filename);
-    crate::transport::download_to(&file.url, &dest, file.sha1.as_deref())
-        .map_err(|e| format!("下载 {} 失败: {}", file.filename, e))?;
+    download_one(file, &dest, watcher)?;
     Ok(dest)
+}
+
+/// 把一份文件取到 `dest`：三个装法都走这里，进度也就只有一条路要维护。
+fn download_one(file: &ModFile, dest: &Path, watcher: Watcher<'_>) -> Result<(), String> {
+    // 调用方没给取消开关时现造一个：`download_with_progress` 要的是引用，
+    // 而这个 token 从没被置位，等价于「这一趟不能停」。
+    let idle = crate::cancel::CancelToken::new();
+    let cancel = watcher.cancel.unwrap_or(&idle);
+    crate::transport::download_with_progress(
+        &file.url,
+        dest,
+        file.sha1.as_deref(),
+        None,
+        cancel,
+        watcher.on_bytes,
+    )
+    .map(|_| ())
+    .map_err(|e| format!("下载 {} 失败: {}", file.filename, e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const VERSION_WITH_DEPS: &str = r#"[
+        {
+            "id": "VHtnT9Q4",
+            "name": "",
+            "version_number": "1.11.7",
+            "game_versions": ["1.21.1"],
+            "loaders": ["fabric"],
+            "downloads": 100,
+            "date_published": "2025-11-28T21:19:38Z",
+            "files": [{
+                "url": "https://cdn.modrinth.com/data/YL57xq9U/versions/VHtnT9Q4/iris.jar",
+                "filename": "iris-1.11.7.jar",
+                "primary": true,
+                "hashes": { "sha1": "abc" },
+                "size": 42
+            }],
+            "dependencies": [
+                { "version_id": null, "project_id": "AANobbMI", "file_name": null, "dependency_type": "required" },
+                { "version_id": "abc", "project_id": "", "file_name": null, "dependency_type": "optional" },
+                { "version_id": null, "project_id": "", "file_name": null, "dependency_type": "required" },
+                { "version_id": null, "project_id": "XYZ", "file_name": "x.jar", "dependency_type": "embedded" }
+            ]
+        }
+    ]"#;
+    #[test]
+    fn a_version_keeps_the_dependencies_its_author_declared() {
+        let versions = parse_versions(VERSION_WITH_DEPS, ProjectKind::Mod).expect("样例应该能解析");
+        let deps = &versions[0].dependencies;
+        // 第三条两个 id 都是空的，指不到任何东西，解析时就该丢掉
+        assert_eq!(deps.len(), 3, "{:?}", deps);
+        assert_eq!(deps[0].project_id.as_deref(), Some("AANobbMI"));
+        assert_eq!(deps[0].kind, DependencyKind::Required);
+        // 项目 id 是空串、但版本 id 有值：这一条仍然指得到东西，得留下
+        assert_eq!(deps[1].project_id, None);
+        assert_eq!(deps[1].version_id.as_deref(), Some("abc"));
+        assert_eq!(deps[1].kind, DependencyKind::Optional);
+        assert_eq!(deps[2].kind, DependencyKind::Embedded);
+        assert_eq!(deps[2].file_name.as_deref(), Some("x.jar"));
+    }
+
+    #[test]
+    fn a_version_without_a_dependency_list_has_none() {
+        let text = r#"[{"id":"v1","version_number":"1.0","files":[]}]"#;
+        let versions = parse_versions(text, ProjectKind::Mod).expect("样例应该能解析");
+        assert!(versions[0].dependencies.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_dependency_type_is_not_treated_as_required() {
+        // 读不懂的声明宁可当「可选」：错报缺前置会让玩家去装一个用不上的模组
+        let text = r#"[{"id":"v1","version_number":"1.0","files":[],"dependencies":[{"project_id":"P","dependency_type":"whatever"}]}]"#;
+        let versions = parse_versions(text, ProjectKind::Mod).expect("样例应该能解析");
+        assert_eq!(versions[0].dependencies[0].kind, DependencyKind::Optional);
+    }
+
+    #[test]
+    fn the_bulk_url_asks_for_every_id_at_once() {
+        let url = projects_url(&["AANobbMI", "YL57xq9U"]);
+        assert!(url.contains("/projects?ids="), "{}", url);
+        // 整个数组被编码成一个参数：逗号与引号都变成 %XX
+        assert!(
+            url.contains(&crate::codec::urlencode(r#"["AANobbMI","YL57xq9U"]"#)),
+            "{}",
+            url
+        );
+    }
+
+    #[test]
+    fn bulk_projects_come_back_as_hits() {
+        let text = r#"[
+            {"id":"AANobbMI","slug":"sodium","title":"Sodium","description":"渲染",
+             "categories":["fabric","optimization"],"game_versions":["1.21.1"],
+             "downloads":100,"followers":5,"icon_url":"https://cdn/x.png"}
+        ]"#;
+        let hits = parse_projects(text).expect("样例应该能解析");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "AANobbMI");
+        assert_eq!(hits[0].title, "Sodium");
+        assert_eq!(hits[0].loaders, vec!["fabric".to_string()]);
+        assert_eq!(hits[0].follows, 5);
+        assert_eq!(hits[0].icon_url.as_deref(), Some("https://cdn/x.png"));
+    }
+
+    #[test]
+    fn asking_for_no_projects_does_not_hit_the_network() {
+        // 没有前置时别发一个 ids=[] 的请求：服务端会回 400，日志里白白多条错误
+        assert_eq!(fetch_projects(&[]).expect("空列表不该失败"), "[]");
+        assert_eq!(parse_projects("[]").expect("空数组应该能解析").len(), 0);
+    }
     const SAMPLE: &str = r#"{
         "hits": [
             {
@@ -1023,6 +1342,48 @@ mod tests {
     }
 
     #[test]
+    fn a_chinese_mod_query_is_sent_as_its_english_name() {
+        // Modrinth 的索引里没有中文：搜「机械动力」回来的是 Fabric API，
+        // 搜「农夫乐事」干脆 0 条。发出去之前换成对照表里的英文名。
+        let query = SearchQuery {
+            kind: ProjectKind::Mod,
+            query: "机械动力".to_string(),
+            ..SearchQuery::default()
+        };
+        assert!(
+            query.url().contains("query=Create"),
+            "中文名没换成英文名: {}",
+            query.url()
+        );
+    }
+
+    #[test]
+    fn an_english_query_is_left_alone() {
+        // 表里没有的词原样发出去，别把玩家的英文查询弄丢。
+        let query = SearchQuery {
+            kind: ProjectKind::Mod,
+            query: "sodium".to_string(),
+            ..SearchQuery::default()
+        };
+        assert!(query.url().contains("query=sodium"), "{}", query.url());
+    }
+
+    #[test]
+    fn only_mods_get_translated() {
+        // 那张表收的全是模组名，拿它去搜资源包只会搜偏。
+        let pack = SearchQuery {
+            kind: ProjectKind::ResourcePack,
+            query: "机械动力".to_string(),
+            ..SearchQuery::default()
+        };
+        assert!(
+            !pack.url().contains("query=Create"),
+            "资源包不该被换成模组名: {}",
+            pack.url()
+        );
+    }
+
+    #[test]
     fn every_kind_lands_in_its_own_folder() {
         assert_eq!(ProjectKind::Mod.dir(), Some("mods"));
         assert_eq!(ProjectKind::ResourcePack.dir(), Some("resourcepacks"));
@@ -1042,15 +1403,87 @@ mod tests {
     #[test]
     fn datapack_categories_are_playability_oriented() {
         // 分辨率、加载器那类分类对数据包完全没意义
-        assert!(!ProjectKind::Datapack
-            .categories()
-            .iter()
-            .any(|(id, _)| *id == "16x" || *id == "fabric"));
-        assert!(ProjectKind::Datapack
-            .categories()
-            .iter()
-            .any(|(id, _)| *id == "worldgen"));
+        assert!(
+            !ProjectKind::Datapack
+                .categories()
+                .iter()
+                .any(|(id, _)| *id == "16x" || *id == "fabric")
+        );
+        assert!(
+            ProjectKind::Datapack
+                .categories()
+                .iter()
+                .any(|(id, _)| *id == "worldgen")
+        );
         assert_eq!(category_label("worldgen"), Some("世界生成"));
+    }
+
+    #[test]
+    fn a_mod_lands_under_its_chinese_name() {
+        let root = crate::testutil::fresh_dir("modzh-install");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).expect("建源目录");
+        std::fs::create_dir_all(&src).expect("建源目录");
+        // 下载只认 https 与回环 http（`file://` 会被 curl 掐掉），所以起一个
+        // 只服务这一份正文的本地服务：要验的是「下完落到哪儿、叫什么」。
+        let url = crate::testutil::serve_bytes(b"jar".to_vec());
+        let file = ModFile {
+            version_number: "6.0.0".to_string(),
+            url,
+            filename: "create-6.0.0.jar".to_string(),
+            sha1: None,
+            size: None,
+        };
+        let dest = install_file(
+            &root,
+            "1.20.1-Fabric",
+            ProjectKind::Mod,
+            &file,
+            Some("机械动力"),
+            Watcher::default(),
+        )
+        .expect("该能装进去");
+        assert_eq!(
+            dest.file_name().and_then(|n| n.to_str()),
+            Some("[机械动力]create-6.0.0.jar")
+        );
+        assert!(dest.is_file(), "{}", dest.display());
+    }
+
+    #[test]
+    fn an_unknown_mod_keeps_its_own_filename() {
+        let root = crate::testutil::fresh_dir("modzh-install-none");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).expect("建源目录");
+        let url = crate::testutil::serve_bytes(b"jar".to_vec());
+        let file = ModFile {
+            version_number: "1.0".to_string(),
+            url,
+            filename: "thing.jar".to_string(),
+            sha1: None,
+            size: None,
+        };
+        let dest = install_file(
+            &root,
+            "1.20.1-Fabric",
+            ProjectKind::Mod,
+            &file,
+            None,
+            Watcher::default(),
+        )
+        .expect("该能装进去");
+        assert_eq!(dest.file_name().and_then(|n| n.to_str()), Some("thing.jar"));
+    }
+
+    #[test]
+    fn a_titled_name_keeps_the_extension_and_the_whole_original() {
+        assert_eq!(
+            titled_filename("create-6.0.0.jar", Some("机械动力")),
+            "[机械动力]create-6.0.0.jar"
+        );
+        assert_eq!(titled_filename("thing.jar", None), "thing.jar");
+        // 空名字等于没有：别落一个 []thing.jar
+        assert_eq!(titled_filename("thing.jar", Some("   ")), "thing.jar");
     }
 
     fn sample_file() -> ModFile {
@@ -1059,13 +1492,14 @@ mod tests {
             url: "http://127.0.0.1:1/never.zip".to_string(),
             filename: "terralith.zip".to_string(),
             sha1: None,
+            size: None,
         }
     }
 
     #[test]
     fn a_datapack_without_a_world_is_refused_before_touching_the_disk() {
         let temp = crate::testutil::fresh_dir("modrinth-noworld");
-        let err = install_datapack(&temp, "1.20.1", "  ", &sample_file())
+        let err = install_datapack(&temp, "1.20.1", "  ", &sample_file(), Watcher::default())
             .expect_err("没挑存档就该拦下");
         assert!(err.contains("存档"), "{}", err);
     }
@@ -1074,7 +1508,7 @@ mod tests {
     fn datapacks_land_inside_the_chosen_world() {
         let temp = crate::testutil::fresh_dir("modrinth-world");
         // 存档目录不在时必须明说，而不是自己新建一个空存档
-        let err = install_datapack(&temp, "1.20.1", "world", &sample_file())
+        let err = install_datapack(&temp, "1.20.1", "world", &sample_file(), Watcher::default())
             .expect_err("存档不存在就该拒绝");
         assert!(err.contains("没有这个存档"), "{}", err);
         assert!(
@@ -1110,15 +1544,19 @@ mod tests {
     #[test]
     fn the_modpack_tab_has_its_own_categories() {
         assert_eq!(ProjectKind::Modpack.categories()[0], ("", "全部分类"));
-        assert!(ProjectKind::Modpack
-            .categories()
-            .iter()
-            .any(|(id, _)| *id == "kitchen-sink"));
+        assert!(
+            ProjectKind::Modpack
+                .categories()
+                .iter()
+                .any(|(id, _)| *id == "kitchen-sink")
+        );
         // 「大杂烩」只在整合包上有意义
-        assert!(!ProjectKind::Mod
-            .categories()
-            .iter()
-            .any(|(id, _)| *id == "kitchen-sink"));
+        assert!(
+            !ProjectKind::Mod
+                .categories()
+                .iter()
+                .any(|(id, _)| *id == "kitchen-sink")
+        );
         // 查分类名要能翻到第四张表
         assert_eq!(category_label("kitchen-sink"), Some("大杂烩"));
     }
@@ -1128,23 +1566,17 @@ mod tests {
         let root = crate::testutil::fresh_dir("packstage");
         let src = root.join("src");
         std::fs::create_dir_all(&src).expect("建源目录");
-        // 文件名不带空格：file:// 地址里的空格 curl 会当成畸形 URL 拒掉，
-        // 真实的 Modrinth 地址是 %20 编码过的，不受这个影响。
-        let archive = src.join("Fabulously-Optimized.mrpack");
-        std::fs::write(&archive, b"not really a zip").expect("写源文件");
-        // curl 认 file://，这里不必真去网上拉一个几百兆的包
-        let url = format!(
-            "file:///{}",
-            archive.display().to_string().replace('\\', "/")
-        );
+        // 下载只认 https 与回环 http，这里起个本地服务，不必真去网上拉几百兆。
+        let url = crate::testutil::serve_bytes(b"not really a zip".to_vec());
         let file = ModFile {
             version_number: "1.0".to_string(),
             url,
             filename: "Fabulously-Optimized.mrpack".to_string(),
             sha1: None,
+            size: None,
         };
         let staging = root.join("downloads");
-        let dest = download_pack(&staging, &file).expect("该能下到暂存目录");
+        let dest = download_pack(&staging, &file, Watcher::default()).expect("该能下到暂存目录");
         assert!(dest.is_file(), "{}", dest.display());
         assert_eq!(
             dest.parent(),
@@ -1183,12 +1615,15 @@ mod tests {
             url: "https://example.invalid/pack.mrpack".to_string(),
             filename: "pack.mrpack".to_string(),
             sha1: None,
+            size: None,
         };
         let err = install_file(
             Path::new("E:/nowhere"),
             "1.20.1-Fabric",
             ProjectKind::Modpack,
             &file,
+            None,
+            Watcher::default(),
         )
         .expect_err("整合包不该被塞进实例");
         assert!(err.contains("整合包"), "{}", err);
@@ -1200,15 +1635,24 @@ mod tests {
             assert_eq!(kind.categories()[0], ("", "全部分类"), "{:?}", kind);
         }
         // 三张表不共用：「16x」只在资源包里有
-        assert!(ProjectKind::ResourcePack
-            .categories()
-            .iter()
-            .any(|(id, _)| *id == "16x"));
-        assert!(!ProjectKind::Mod.categories().iter().any(|(id, _)| *id == "16x"));
-        assert!(ProjectKind::Shader
-            .categories()
-            .iter()
-            .any(|(id, _)| *id == "path-tracing"));
+        assert!(
+            ProjectKind::ResourcePack
+                .categories()
+                .iter()
+                .any(|(id, _)| *id == "16x")
+        );
+        assert!(
+            !ProjectKind::Mod
+                .categories()
+                .iter()
+                .any(|(id, _)| *id == "16x")
+        );
+        assert!(
+            ProjectKind::Shader
+                .categories()
+                .iter()
+                .any(|(id, _)| *id == "path-tracing")
+        );
     }
 
     #[test]
@@ -1232,7 +1676,10 @@ mod tests {
         ]"#;
         // 资源包：zip 收下
         let packs = parse_versions(text, ProjectKind::ResourcePack).expect("能解析");
-        assert_eq!(packs[0].file.as_ref().map(|f| f.filename.as_str()), Some("Faithful 32x - 26.3.zip"));
+        assert_eq!(
+            packs[0].file.as_ref().map(|f| f.filename.as_str()),
+            Some("Faithful 32x - 26.3.zip")
+        );
         // 模组：同一份清单里的 zip 不算模组，文件留空（界面上显示「无文件」）
         let mods = parse_versions(text, ProjectKind::Mod).expect("能解析");
         assert!(mods[0].file.is_none(), "zip 不该被当成模组");
@@ -1322,7 +1769,10 @@ mod tests {
         assert_eq!(d.license, "LGPL-3.0-only");
         assert_eq!(d.updated, "2024-05-01");
         assert_eq!(d.loaders, vec!["fabric".to_string()]);
-        assert_eq!(d.source_url.as_deref(), Some("https://github.com/CaffeineMC/sodium"));
+        assert_eq!(
+            d.source_url.as_deref(),
+            Some("https://github.com/CaffeineMC/sodium")
+        );
         // 空串的链接当没有：界面上不画一个点了没反应的按钮
         assert_eq!(d.issues_url, None);
         assert!(d.body.contains("Sodium"));
@@ -1363,6 +1813,34 @@ mod tests {
         assert!(versions[0].file.is_some());
         // 整合包那一条保留（让人知道发过这版），但没有可装的 jar
         assert!(versions[1].file.is_none());
+    }
+
+    #[test]
+    fn a_version_that_says_how_big_it_is_keeps_the_number() {
+        let text = r#"[
+            {
+                "version_number": "1.0",
+                "files": [{"url": "https://x/mod.jar", "filename": "mod.jar", "primary": true,
+                           "size": 1234567, "hashes": {"sha1": "abc"}}]
+            }
+        ]"#;
+        let versions = parse_versions(text, ProjectKind::Mod).expect("样例应该能解析");
+        let file = versions[0].file.as_ref().expect("应该挑到主文件");
+        assert_eq!(
+            file.size,
+            Some(1_234_567),
+            "有 size 就该记住：下载进度条的百分比全靠它"
+        );
+    }
+
+    #[test]
+    fn a_version_without_a_size_has_no_total_to_show() {
+        // 老条目没写 size：这里不能瞎猜一个数，界面会退化成「只报已下载多少」
+        let text = r#"[
+            {"version_number": "1.0", "files": [{"url": "https://x/a.jar", "filename": "a.jar", "primary": true}]}
+        ]"#;
+        let versions = parse_versions(text, ProjectKind::Mod).expect("能解析");
+        assert_eq!(versions[0].file.as_ref().and_then(|f| f.size), None);
     }
 
     #[test]

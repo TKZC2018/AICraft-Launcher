@@ -1,0 +1,12 @@
+# 构建缓存不放在仓库里。
+#
+# 开发机把 target 挪到了仓库隔壁的 AICarft-Dev/target/ —— 仓库根这份管 core 与 cli，
+# crates/aicraft-ui/.cargo/config.toml 那份管 UI（它是独立 workspace，得分开写）。
+#
+# 为什么值得这么折腾：UI 的 target 有 12 GB，core 的有 2.5 GB。留在仓库里
+# `git status` 会去扫它们，备份仓库时也容易连 .rlib 一起拖走。
+#
+# 路径是相对「.cargo 的父目录」（也就是仓库根）算的。换台机器克隆到别处，
+# 缓存会落到同级的 AICarft-Dev/target/core，目录不存在 cargo 自己会建 —— 不会挡住构建。
+[build]
+target-dir = "../AICarft-Dev/target/core"

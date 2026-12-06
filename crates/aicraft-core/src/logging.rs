@@ -164,7 +164,7 @@ fn detect_local_offset() -> i64 {
 /// 从注册表读当前生效的 bias（分钟，东为正的相反数）。
 fn active_bias_minutes() -> Option<i32> {
     const KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
-    let out = crate::spawn::silent("reg")
+    let out = crate::spawn::silent(crate::sysbin::system32_exe("reg"))
         .args(["query", KEY, "/v", "ActiveTimeBias"])
         .output()
         .ok()?;
@@ -177,7 +177,7 @@ fn active_bias_minutes() -> Option<i32> {
 
 /// 兜底：让 PowerShell 算一次本机偏移（秒）。
 fn powershell_offset_secs() -> Option<i64> {
-    let out = crate::spawn::silent("powershell.exe")
+    let out = crate::spawn::silent(crate::sysbin::powershell())
         .args([
             "-NoProfile",
             "-Command",

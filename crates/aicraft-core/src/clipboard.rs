@@ -42,7 +42,7 @@ pub fn copy(text: &str) -> Result<(), String> {
 fn copy_with_clip(text: &str) -> Result<(), String> {
     use std::io::Write;
 
-    let mut child = crate::spawn::silent("clip.exe")
+    let mut child = crate::spawn::silent(crate::sysbin::system32_exe("clip"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -105,7 +105,7 @@ fn copy_with_powershell(text: &str) -> Result<(), String> {
         .collect();
     let encoded = base64(&utf16);
 
-    let output = crate::spawn::silent("powershell.exe")
+    let output = crate::spawn::silent(crate::sysbin::powershell())
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .output()
         .map_err(|e| format!("起不来 PowerShell：{e}"))?;
@@ -133,7 +133,7 @@ mod tests {
     /// 会按控制台代码页（中文机器是 CP936）编码，`String::from_utf8_lossy` 读到的
     /// 就是一堆问号——那是**读**的问题，不是写坏了。
     fn read_clipboard() -> String {
-        let output = crate::spawn::silent("powershell.exe")
+        let output = crate::spawn::silent(crate::sysbin::powershell())
             .args([
                 "-NoProfile",
                 "-Command",

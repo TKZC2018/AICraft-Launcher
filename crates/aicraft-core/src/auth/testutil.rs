@@ -12,14 +12,23 @@ use super::Http;
 
 /// 一次被记录的请求：`(方法, URL, 正文)`。
 pub struct MockHttp {
-    queue: RefCell<VecDeque<HttpResponse>>,
+    /// 每一步要么是一次响应，要么是一次「连不上」。
+    queue: RefCell<VecDeque<Result<HttpResponse, String>>>,
     pub log: RefCell<Vec<(String, String, String)>>,
 }
 
 impl MockHttp {
     pub fn new(responses: Vec<HttpResponse>) -> Self {
+        Self::with_faults(responses.into_iter().map(Ok).collect())
+    }
+
+    /// 中间夹着「连不上」的那一种：`Err` 那几步会当成网络错误返回。
+    ///
+    /// 设备码要等十几分钟，期间几十次请求；要测「掉几次线不算事」，
+    /// 就得能造出真实的 [`FetchError`]，而不是拿个 4xx 冒充。
+    pub fn with_faults(steps: Vec<Result<HttpResponse, String>>) -> Self {
         MockHttp {
-            queue: RefCell::new(responses.into()),
+            queue: RefCell::new(steps.into()),
             log: RefCell::new(Vec::new()),
         }
     }
@@ -28,13 +37,17 @@ impl MockHttp {
         self.log
             .borrow_mut()
             .push((method.to_string(), url.to_string(), body.to_string()));
-        self.queue
-            .borrow_mut()
-            .pop_front()
-            .ok_or_else(|| FetchError {
+        match self.queue.borrow_mut().pop_front() {
+            Some(Ok(response)) => Ok(response),
+            Some(Err(why)) => Err(FetchError {
+                message: why,
+                exit_code: None,
+            }),
+            None => Err(FetchError {
                 message: format!("mock 没有更多响应：{} {}", method, url),
                 exit_code: None,
-            })
+            }),
+        }
     }
 }
 

@@ -20,7 +20,10 @@ use crate::resolve::{library_download, ResolvedVersion};
 use crate::rules::{Features, OsInfo, RuleContext};
 
 /// 账户信息。离线/正版都走这里，只是 token 不同。
-#[derive(Debug, Clone)]
+///
+/// `Debug` 手写：`access_token` 只打长度。这是最容易被顺手 `{:?}` 出来的
+/// 一个结构 —— 它就在启动流程中间，谁调试都会想看一眼。
+#[derive(Clone)]
 pub struct Account {
     pub username: String,
     pub uuid: String,
@@ -34,6 +37,19 @@ pub struct Account {
     /// 为 `Some` 时启动要挂 `-javaagent:authlib-injector.jar=<这个地址>`，
     /// 并且 `user_type` 一定是 `mojang`。`None` 表示微软正版或纯离线。
     pub api_root: Option<String>,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("username", &self.username)
+            .field("uuid", &self.uuid)
+            .field("access_token", &crate::redact::Masked(&self.access_token))
+            .field("user_type", &self.user_type)
+            .field("demo", &self.demo)
+            .field("api_root", &self.api_root)
+            .finish()
+    }
 }
 
 impl Account {

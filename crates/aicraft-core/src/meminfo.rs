@@ -100,7 +100,7 @@ pub fn prefetch() {
 pub fn detect() -> Option<Memory> {
     let script = "$os = Get-CimInstance Win32_OperatingSystem; \
                   Write-Output \"$($os.TotalVisibleMemorySize) $($os.FreePhysicalMemory)\"";
-    let output = crate::spawn::silent("powershell.exe")
+    let output = crate::spawn::silent(crate::sysbin::powershell())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .ok()?;

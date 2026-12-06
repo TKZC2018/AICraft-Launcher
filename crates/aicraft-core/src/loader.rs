@@ -46,6 +46,13 @@ pub const NEOFORGE_DEAD_MAVEN: &str = "https://maven.neoforged.net/releases/";
 /// BMCLAPI 没有 Modrinth 的镜像（`/modrinth/...` 是 404），所以这一项只有官方。
 pub const MODRINTH_API: &str = "https://api.modrinth.com/v2";
 
+/// 安装器里那两份清单允许的大小。
+///
+/// `install_profile.json` 与 `version.json` 都是几 KB 到几十 KB 的文本，
+/// 上限给 16 MB 已经很宽松。安装器是玩家从网上下来的文件，它自己的中央目录
+/// 里写的大小不作数，真正读的时候按这个数卡一次。
+const MAX_INSTALLER_JSON: u64 = 16 * 1024 * 1024;
+
 /// 能装的加载器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoaderKind {
@@ -693,7 +700,7 @@ pub fn parse_neoforge_bmclapi_list(
 ///
 /// 只用于排序展示，不参与任何「兼容性」判断，所以「21.1.10 > 21.1.9」这种
 /// 数字比较对了就够。
-fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let split = |s: &str| -> Vec<String> {
         s.split(['.', '-', '+'])
             .map(|part| part.to_string())
@@ -1038,7 +1045,7 @@ where
             continue;
         };
         let data = entry
-            .read_data(installer)
+            .read_data_within(installer, MAX_INSTALLER_JSON)
             .map_err(|e| format!("读安装器里的 {} 失败: {}", name, e))?;
         let text = String::from_utf8_lossy(&data).to_string();
         collect_artifacts(&text, &mut wanted);
@@ -1211,15 +1218,23 @@ pub fn parse_modrinth_files(text: &str) -> Result<(String, String, String), Stri
 ///
 /// 隔离实例放 `versions/<实例>/mods/`，共享实例放 `.minecraft/mods/` ——
 /// 和游戏自己找模组的路径保持一致，不然放进去也不会被加载。
+///
+/// **这一步也要听取消**。它跟在加载器后面跑，而下载一份 180 MB 的 API
+/// 在慢网下要几分钟 —— 从前这里用的是不带取消的 `download_to`，玩家按了
+/// 取消，界面上那个「正在停止…」得等到它自己下完才肯消失（实测 3 分半）。
 pub fn install_fabric_api<F>(
     game_dir: &Path,
     instance: &str,
     mc_version: &str,
+    cancel: &crate::cancel::CancelToken,
     mut on_log: F,
-) -> Result<PathBuf, String>
+) -> Result<Option<PathBuf>, String>
 where
     F: FnMut(&str),
 {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     on_log(&format!("查 Fabric API（游戏 {}）…", mc_version));
     let (number, url, filename) = fabric_api_download(mc_version)?;
 
@@ -1234,11 +1249,20 @@ where
 
     let dest = mods_dir.join(&filename);
     on_log(&format!("下载 Fabric API {}…", number));
-    crate::transport::download_to(&url, &dest, None)
-        .map_err(|e| format!("下载 Fabric API 失败: {}", e))?;
+    match crate::transport::download_with_cancel(&url, &dest, None, None, cancel) {
+        Ok(_) => {}
+        Err(e) if e.is_cancelled() => {
+            on_log("Fabric API 的下载被取消，没放进去");
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("下载 Fabric API 失败: {}", e)),
+    }
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
 
     on_log(&format!("Fabric API 放好了：{}", dest.display()));
-    Ok(dest)
+    Ok(Some(dest))
 }
 
 // ---------------------------------------------------------------- 公共小工具
@@ -2048,6 +2072,22 @@ pub fn list_versions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_install_never_reaches_the_network_for_fabric_api() {
+        // 这一步从前不带取消信号：下载一份 Fabric API 要几分钟，玩家按了取消，
+        // 界面上那个「正在停止…」就跟着挂几分钟。取消置位时必须当场回头。
+        let cancel = crate::cancel::CancelToken::new();
+        cancel.cancel();
+        let dir = crate::testutil::fresh_dir("fabric-api-cancelled");
+        let mut said = Vec::new();
+        let got = install_fabric_api(&dir, "inst", "26.3", &cancel, |line| {
+            said.push(line.to_string())
+        })
+        .expect("取消不是错误");
+        assert!(got.is_none(), "取消时不该说出装到哪儿了");
+        assert!(said.is_empty(), "取消之后一句话都不该再说：{:?}", said);
+    }
 
     #[test]
     fn neoforge_versions_encode_the_game_version() {

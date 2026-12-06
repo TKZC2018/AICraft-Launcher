@@ -68,7 +68,7 @@ fn entry_data(
     if entry.uncompressed_size > limit {
         return None;
     }
-    entry.read_data(archive).ok()
+    entry.read_data_within(archive, limit).ok()
 }
 
 #[cfg(test)]
@@ -87,7 +87,7 @@ mod tests {
         z.extend_from_slice(&0u16.to_le_bytes());
         z.extend_from_slice(&0u16.to_le_bytes()); // stored
         z.extend_from_slice(&[0u8; 4]); // time + date
-        z.extend_from_slice(&0u32.to_le_bytes()); // crc（本模块不解压，随便）
+        z.extend_from_slice(&crate::natives::crc32(content).to_le_bytes());
         z.extend_from_slice(&(content.len() as u32).to_le_bytes());
         z.extend_from_slice(&(content.len() as u32).to_le_bytes());
         z.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -102,7 +102,7 @@ mod tests {
         z.extend_from_slice(&0u16.to_le_bytes());
         z.extend_from_slice(&0u16.to_le_bytes());
         z.extend_from_slice(&[0u8; 4]);
-        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&crate::natives::crc32(content).to_le_bytes());
         z.extend_from_slice(&(content.len() as u32).to_le_bytes());
         z.extend_from_slice(&(content.len() as u32).to_le_bytes());
         z.extend_from_slice(&(name.len() as u16).to_le_bytes());

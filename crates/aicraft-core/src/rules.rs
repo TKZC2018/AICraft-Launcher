@@ -225,7 +225,7 @@ fn detect_os_version() -> String {
     {
         // 不引 winapi：读注册表的 CurrentVersion 就够用，且失败无副作用。
         // 拿不到返回空串，交由 os_version_matches 宽松处理。
-        crate::spawn::silent("cmd")
+        crate::spawn::silent(crate::sysbin::system32_exe("cmd"))
             .args(["/C", "ver"])
             .output()
             .ok()

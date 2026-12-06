@@ -71,6 +71,14 @@ impl Json {
         }
     }
 
+    /// 取浮点数（`as_i64` 会把小数截掉，算时长时想留个边界感就用这个）。
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     /// 取数组。
     pub fn as_array(&self) -> Option<&[Json]> {
         match self {
@@ -162,10 +170,13 @@ fn write_string(text: &str, out: &mut String) {
 
 /// 解析一个完整的 JSON 文档。
 pub fn parse(input: &str) -> Result<Json, JsonError> {
-    let mut p = Parser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
+    let bytes = input.as_bytes();
+    // 文件开头可能是 UTF-8 BOM（记事本、VS Code 某些配置、Windows 上的第三方
+    // 工具都爱加）。它不是内容的一部分，但会卡在第一个 `{` 前面让整份文档解析
+    // 失败 —— 而失败在这里的后果是「这个版本从列表里消失了」，玩家只会觉得
+    // 启动器把他装好的实例弄丢了。在唯一的入口处剥掉，所有调用方都受益。
+    let start = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+    let mut p = Parser { bytes, pos: start };
     p.skip_ws();
     let value = p.parse_value()?;
     p.skip_ws();
@@ -433,6 +444,16 @@ fn utf8_width(first: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 带 BOM 的文档要能解析：Windows 上一堆工具（含记事本）保存 JSON 时会在
+    /// 开头塞 0xEF 0xBB 0xBF，而它不在 JSON 语法里。曾经的表现是这个版本从
+    /// 列表里整个消失，玩家只会以为启动器把实例弄丢了。
+    #[test]
+    fn parses_a_document_that_starts_with_a_bom() {
+        let text = "\u{feff}{\"id\":\"1.20.1\"}";
+        let value = parse(text).expect("带 BOM 的文档应当能解析");
+        assert_eq!(value.get("id").and_then(|v| v.as_str()), Some("1.20.1"));
+    }
 
     #[test]
     fn parses_scalars() {

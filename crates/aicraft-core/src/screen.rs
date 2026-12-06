@@ -34,7 +34,7 @@ pub fn detect() -> Option<WorkArea> {
     let script = "Add-Type -AssemblyName System.Windows.Forms; \
                   $a = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; \
                   Write-Output \"$($a.Width) $($a.Height)\"";
-    let output = crate::spawn::silent("powershell.exe")
+    let output = crate::spawn::silent(crate::sysbin::powershell())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .ok()?;

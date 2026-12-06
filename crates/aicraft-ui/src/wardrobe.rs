@@ -232,14 +232,10 @@ impl State {
     /// 一人一库：皮肤跟着账号走，两个账号共用一个库会让人分不清「这条是给谁的」。
     /// 第一次打开时顺便看看有没有老版本留下的「共用库」，有就整份收下。
     pub fn library(&mut self, uuid: &str) -> &mut Library {
-        let root = aicraft_core::settings::data_dir();
-        self.libraries.entry(uuid.to_string()).or_insert_with(|| {
-            let mut library = Library::open(aicraft_core::skinlib::dir_for(&root, uuid));
-            // 旧版把所有账号的模板堆在 data_dir/skinlib 下，没记是谁存的。
-            // 第一个打开账户页的账号把它收下，之后就是各管各的。
-            library.adopt_legacy(&root.join("skinlib"));
-            library
-        })
+        // 路径编排（含把老位置的库搬过来）全在 core 里，这里只认账号。
+        self.libraries
+            .entry(uuid.to_string())
+            .or_insert_with(|| aicraft_core::skinlib::open_for(uuid))
     }
 
     /// 只看不读盘的那一版：这个账号还没打开过库就返回 None，
@@ -279,8 +275,16 @@ impl State {
     }
 
     /// 账号被移除：衣柜里的东西一并丢掉，别留着幽灵卡片。
+    ///
+    /// 磁盘上的库由调用方接着 `skinlib::purge` 删掉；这里只把内存里那份
+    /// 松开 —— 目录都删了还攥着 `Library`，下次存图会朝一个不存在的路径写。
     pub fn forget(&mut self, uuid: &str) {
         self.rooms.remove(uuid);
+        self.libraries.remove(uuid);
+        self.lib_tex.remove(uuid);
+        if self.editing.as_ref().map(|e| e.uuid.as_str()) == Some(uuid) {
+            self.editing = None;
+        }
         if self.active.as_deref() == Some(uuid) {
             self.active = None;
         }
@@ -873,6 +877,8 @@ pub struct Row<'a> {
     pub kind: &'a str,
     pub selected: bool,
     pub can_refresh: bool,
+    /// 这个账号正在续期：卡片上那颗按钮要转圈，不能还是原样一句话。
+    pub refreshing: bool,
     /// 这个账号的材质能不能在这里改。皮肤站账号是 false：端点不同，
     /// 与其猜错一次写坏别人的站，不如把按钮收起来。
     pub editable: bool,
@@ -1005,9 +1011,13 @@ pub fn card(
             ui.scope_id().with(("card-body", row.uuid)),
             Sense::click(),
         );
-        let arrow_resp = ui
-            .interact(arrow, ui.scope_id().with(("card-arrow", row.uuid)), Sense::click())
-            .on_hover_text("展开皮肤与披风");
+        // 不挂悬浮提示：箭头本身就是「这一块能点开」的通用记号，
+        // 鼠标一停就弹个白框，反而把卡片挡住一小块。
+        let arrow_resp = ui.interact(
+            arrow,
+            ui.scope_id().with(("card-arrow", row.uuid)),
+            Sense::click(),
+        );
         let (body_resp, arrow_resp) = if busy {
             (body_resp, arrow_resp)
         } else {
@@ -1023,9 +1033,12 @@ pub fn card(
         theme::draw_avatar(ui, avatar, row.name, row.skin);
 
         let text_left = avatar.right() + 10.0;
+        // 正在续期时头部右侧多一枚小圈：那颗按钮只在展开的正文里，
+        // 玩家把卡片收起来之后就什么都没了 —— 又开始「看不出在不在跑」。
+        let mark_w = header_mark_width(row.refreshing);
         let clip = egui::Rect::from_min_max(
             egui::pos2(text_left, head.top()),
-            egui::pos2(head.right() - arrow_w - 2.0, head.bottom()),
+            egui::pos2(head.right() - arrow_w - mark_w, head.bottom()),
         );
         let painter = ui.painter().with_clip_rect(clip);
         let name_color = if row.selected {
@@ -1047,6 +1060,16 @@ pub fn card(
             egui::FontId::new(10.0, egui::FontFamily::Proportional),
             theme::TEXT_FAINT,
         );
+        if row.refreshing {
+            let slot = egui::Rect::from_center_size(
+                egui::pos2(head.right() - arrow_w - 12.0, head.center().y),
+                Vec2::splat(13.0),
+            );
+            ui.put(
+                slot,
+                egui::Spinner::new().size(13.0).color(theme::accent_fill()),
+            );
+        }
         // 展开 / 收起交给 CollapsingState：它自带一段 openness 动画，
         // 也会记住上一次完全展开时的高度，用来逐帧裁出正在长出来的那截。
         let state_id = ui.scope_id().with(("card-open", row.uuid));
@@ -1102,7 +1125,6 @@ pub fn card(
                 Vec2::new(width, 1.0),
             );
             ui.painter().rect_filled(seam, 0.0, theme::BORDER);
-    
             // 档案还没回来：中间什么都不摆，只留一个转圈和底下两颗按钮。
             // 半截内容（空白的预览框、「还没读到」）并排放着，看着像已经失败了。
             if waits_for_wardrobe(&row, loading) {
@@ -1140,7 +1162,6 @@ pub fn card(
                 let aspect = state.skin_aspect(row.uuid);
                 skin_preview(ui.painter(), rect, tex, row.name, aspect);
                 ui.add_space(14.0);
-    
                 ui.vertical(|ui| {
                     ui.set_min_width((width - 170.0).max(200.0));
                     ui.add_space(7.0);
@@ -1199,7 +1220,6 @@ pub fn card(
                     }
                 });
             });
-    
             // 皮肤站账号到此为止：披风只能在官方那边换。
             if !row.editable {
                 return;
@@ -1220,7 +1240,6 @@ pub fn card(
                 },
                 &mut action,
             );
-    
             ui.add_space(12.0);
             let wearing_none = !capes.iter().any(|(_, _, active, _)| *active);
             ui.horizontal(|ui| {
@@ -1273,7 +1292,6 @@ pub fn card(
                     ui.add_space(8.0);
                 }
             }
-    
             if let Some((text, bad)) = note.clone() {
                 ui.add_space(8.0);
                 ui.label(
@@ -1626,8 +1644,18 @@ fn actions_row(
 ) {
     ui.horizontal(|ui| {
         // 「用这个账号」不再单独占一颗按钮：卡片头部点一下就是它。
-        if row.can_refresh && small_button(ui, "刷新登录状态", !busy && !loading).clicked() {
-            *action = Some(Action::Refresh);
+        if row.can_refresh {
+            // 续一次期是两三个网络往返，一秒起步。这段时间里按钮只是变灰的话，
+            // 玩家看不出「到底按到了没有」—— 转个圈、字换成进行时，才算回了话。
+            if row.refreshing {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(egui::Spinner::new().size(13.0).color(theme::accent_fill()));
+            }
+            let label = refresh_label(row.refreshing);
+            let usable = !busy && !loading && !row.refreshing;
+            if small_button(ui, label, usable).clicked() {
+                *action = Some(Action::Refresh);
+            }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let remove = egui::Button::new(
@@ -1644,6 +1672,30 @@ fn actions_row(
             }
         });
     });
+}
+
+/// 卡片头部右侧要给转圈留多宽。
+///
+/// 不转的时候只留 2 像素（顶到箭头边上），转的时候让出 24 像素 ——
+/// 名字的首行是画进这条 clip 里的，不留白就会被那枚小圈压住尾巴。
+fn header_mark_width(refreshing: bool) -> f32 {
+    if refreshing {
+        24.0
+    } else {
+        2.0
+    }
+}
+
+/// 那颗按钮在等回话时写的字。
+///
+/// 只把动词换成进行时、不换长度：按钮一宽一窄，跟它同一行的「从本机移除」
+/// 会跟着左右横跳。多一个省略号，宽度差半颗字，眼睛几乎看不出来。
+fn refresh_label(refreshing: bool) -> &'static str {
+    if refreshing {
+        "刷新中…"
+    } else {
+        "刷新登录状态"
+    }
 }
 
 fn small_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
@@ -2128,6 +2180,7 @@ mod tests {
             kind: "第三方账户",
             selected: true,
             can_refresh: true,
+            refreshing: false,
             editable: false,
             skin: None,
             offline: false,
@@ -2150,6 +2203,7 @@ mod tests {
             kind: "微软账户",
             selected: true,
             can_refresh: true,
+            refreshing: false,
             editable: true,
             skin: None,
             offline: false,
@@ -2312,6 +2366,19 @@ mod tests {
             header_action(true, true, true, false),
             Some(Action::Toggle)
         ));
+    }
+
+    #[test]
+    fn a_refreshing_button_says_so_and_is_not_clickable_again() {
+        // 字要换：光把按钮变灰，玩家看不出「按到了没有」。
+        assert_eq!(refresh_label(true), "刷新中…");
+        assert_eq!(refresh_label(false), "刷新登录状态");
+        // 长度只差半颗字，同一行右边那颗「从本机移除」不会跟着横跳。
+        let grew = refresh_label(true).chars().count() as i32
+            - refresh_label(false).chars().count() as i32;
+        assert!(grew.abs() <= 3, "刷新中那几个字把按钮撑宽了 {} 个字符", grew);
+        // 收起状态下头部那枚小圈要占位：不占位时会跟名字的最后几个字压在一起。
+        assert!(header_mark_width(true) > header_mark_width(false));
     }
 
     #[test]

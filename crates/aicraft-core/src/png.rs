@@ -7,6 +7,13 @@
 
 use crate::natives::deflate;
 
+/// 单边像素上限。
+///
+/// 这里只服务皮肤与披风：原版是 64×64，高清皮肤见过 512×512，再大就不是
+/// 一张皮肤了。图是别人给的，宽高又写在 PNG 头里、解开之前就得按它算缓冲区，
+/// 不设个上限的话一个写着 60000×60000 的头就能把进程顶穿。
+const MAX_SIDE: usize = 1024;
+
 /// 解出来的图片：RGBA8，行优先。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
@@ -113,6 +120,12 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     if width == 0 || height == 0 {
         return Err("PNG 尺寸是 0".to_string());
     }
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(format!(
+            "这张图是 {}×{}，超过 {} 像素的边长上限",
+            width, height, MAX_SIDE
+        ));
+    }
     if depth != 8 {
         return Err(format!("只支持 8 位通道的 PNG（这张是 {} 位）", depth));
     }
@@ -129,7 +142,8 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         return Err("调色板 PNG 缺少调色板".to_string());
     }
 
-    let raw = zlib_inflate(&idat, (width * channels + 1) * height)?;
+    let need_raw = (width * channels + 1) * height;
+    let raw = zlib_inflate(&idat, need_raw)?;
     let stride = width * channels;
     let need = (stride + 1) * height;
     if raw.len() < need {
@@ -229,9 +243,49 @@ fn zlib_inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
     if cmf & 0x0f != 8 {
         return Err("PNG 用了不认识的压缩方法".to_string());
     }
-    deflate::inflate(&data[2..], expected).map_err(|e| format!("解压 PNG 失败: {}", e))
+    // `expected` 是照图头算出来的，图头不可信：解出来的东西再多也不能超过它。
+    deflate::inflate_within(&data[2..], expected, expected as u64)
+        .map_err(|e| format!("解压 PNG 失败: {}", e))
 }
 
 fn be32(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 只有一张头、没有像素数据的 PNG。
+    ///
+    /// 宽高是图自己写的，解开像素之前就得拿它算缓冲区，所以这里要能在
+    /// 读完头的那一刻就拒掉，不必等到真有数据。
+    fn header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8 位、RGBA、非隔行
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        push_chunk(&mut out, b"IHDR", &ihdr);
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn a_skin_sized_image_is_accepted() {
+        let err = decode(&header_only(64, 64)).unwrap_err();
+        // 这里没有像素数据，所以停在「不完整」上是预期的；重点是没停在尺寸上
+        assert!(
+            !err.contains("边长上限"),
+            "64×64 不该被判成太大：{}",
+            err
+        );
+    }
+
+    #[test]
+    fn an_image_that_claims_an_absurd_size_is_refused() {
+        let err = decode(&header_only(60_000, 60_000)).unwrap_err();
+        assert!(err.contains("边长上限"), "实际是：{}", err);
+    }
 }

@@ -46,7 +46,7 @@ pub fn icon_zip(zip: &Path) -> Option<Vec<u8>> {
             }
         })
         .min_by_key(|(depth, _)| *depth)?;
-    entry.read_data(zip).ok()
+    entry.read_data_within(zip, MAX_ICON_BYTES).ok()
 }
 
 /// 目录按存档读、文件按备份读，一个入口。
@@ -76,7 +76,7 @@ mod tests {
             z.extend_from_slice(&0u16.to_le_bytes());
             z.extend_from_slice(&0u16.to_le_bytes());
             z.extend_from_slice(&[0u8; 4]);
-            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(&crate::natives::crc32(content).to_le_bytes());
             z.extend_from_slice(&(content.len() as u32).to_le_bytes());
             z.extend_from_slice(&(content.len() as u32).to_le_bytes());
             z.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -94,7 +94,7 @@ mod tests {
             z.extend_from_slice(&0u16.to_le_bytes());
             z.extend_from_slice(&0u16.to_le_bytes());
             z.extend_from_slice(&[0u8; 4]);
-            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(&crate::natives::crc32(content).to_le_bytes());
             z.extend_from_slice(&(content.len() as u32).to_le_bytes());
             z.extend_from_slice(&(content.len() as u32).to_le_bytes());
             z.extend_from_slice(&(name.len() as u16).to_le_bytes());

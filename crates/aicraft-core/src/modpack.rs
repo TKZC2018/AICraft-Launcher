@@ -25,6 +25,14 @@ pub const MODRINTH_INDEX: &str = "modrinth.index.json";
 pub const HMCL_MANIFEST: &str = "modpack.json";
 pub const HMCL_PACK: &str = "minecraft/pack.json";
 
+/// 清单文件允许的大小。
+///
+/// Modrinth 的 `modrinth.index.json` 里会列出几百个文件，最大的见过两百多 KB；
+/// HMCL 的 `minecraft/pack.json` 有时直接把整个模组列表塞进来。16 MB 足够，
+/// 再多就不是清单了 —— 一个压缩包里写着自己解开有 4 GB 的「清单」，
+/// 只可能是坏包或者恶意包。
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
 /// 整合包格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackFormat {
@@ -912,7 +920,7 @@ fn read_manifest(
             return Ok(None);
         };
         let bytes = entry
-            .read_data(archive)
+            .read_data_within(archive, MAX_MANIFEST_BYTES)
             .map_err(|e| format!("解压 {} 失败: {}", name, e))?;
         String::from_utf8(bytes)
             .map(Some)
@@ -1002,11 +1010,9 @@ where
     F: FnMut(&str),
 {
     let game_version = manifest.game_version.as_str();
-    let manifest_text = crate::transport::fetch_text(
-        &config.mirror.rewrite(crate::install::VERSION_MANIFEST_URL),
-    )
-    .map_err(|e| format!("获取版本清单失败: {}", e))?;
-    let list = crate::install::parse_manifest(&manifest_text)?;
+    // 控制文档先问官方：整合包里的文件地址全是从这几份文档派生出来的。
+    let list = crate::install::fetch_manifest_preferring_official(config.mirror)
+        .map_err(|e| format!("获取版本清单失败: {}", e))?;
     let summary = list.find(game_version).ok_or_else(|| {
         format!(
             "官方版本清单里没有 {}，可能整合包写的版本号不对",
@@ -1015,8 +1021,11 @@ where
     })?;
 
     on_log(&format!("下载 {} 的清单…", game_version));
-    let version_json = crate::transport::fetch_text(&config.mirror.rewrite(&summary.url))
-        .map_err(|e| format!("下载版本 JSON 失败: {}", e))?;
+    let version_url = summary.url.clone();
+    let version_sha1 = summary.sha1.clone();
+    let version_json =
+        crate::install::fetch_control_document(&version_url, version_sha1.as_deref(), config.mirror)
+            .map_err(|e| format!("下载版本 JSON 失败: {}", e))?;
     let parsed = crate::version::parse_version(&version_json)
         .map_err(|e| format!("解析版本 JSON 失败: {}", e))?;
 
@@ -1032,8 +1041,12 @@ where
             Some(url) => {
                 on_log("下载资源索引…");
                 Some(
-                    crate::transport::fetch_text(&config.mirror.rewrite(url))
-                        .map_err(|e| format!("下载资源索引失败: {}", e))?,
+                    crate::install::fetch_control_document(
+                        url,
+                        parsed.asset_index.sha1.as_deref(),
+                        config.mirror,
+                    )
+                    .map_err(|e| format!("下载资源索引失败: {}", e))?,
                 )
             }
             None => None,

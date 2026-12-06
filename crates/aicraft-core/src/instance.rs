@@ -247,6 +247,77 @@ pub fn remove_item(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 模组被禁用时加在文件名后面的后缀（`sodium.jar` → `sodium.jar.disabled`）。
+///
+/// 沿用 Fabric / Forge 生态里最通行的做法：游戏只认 `.jar`，改个后缀它就当
+/// 这个文件不存在。好处是**内容一个字节都没动**，启用回来还是原来那个 jar，
+/// 不像「挪到别处」那样会丢文件、也不像「改配置」那样依赖加载器配合。
+pub const MOD_DISABLED_SUFFIX: &str = ".disabled";
+
+/// 这个文件是不是被禁用的模组。
+pub fn is_disabled(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(MOD_DISABLED_SUFFIX))
+}
+
+/// 列表里显示的名字：把 `.disabled` 摘掉。
+///
+/// 不摘的话，玩家看到的是 `sodium-fabric-0.5.0.jar.disabled` —— 一行里
+/// 一半是文件名、一半是我们自己的标记，很难一眼认出这是哪个模组。
+pub fn mod_display_name(name: &str) -> &str {
+    if name.to_ascii_lowercase().ends_with(MOD_DISABLED_SUFFIX) {
+        &name[..name.len() - MOD_DISABLED_SUFFIX.len()]
+    } else {
+        name
+    }
+}
+
+/// 列出 `mods/` 里的模组：启用的 `.jar` 与被禁用的 `.jar.disabled`。
+///
+/// 两种都要列：禁用的模组仍然在玩家的清单上，只是这一趟不加载。藏起来会让人
+/// 以为「我明明装过这个模组」，然后去重新下一份 —— 那就变成两个了。
+pub fn list_mods(dir: &Path) -> Vec<Item> {
+    let mut items = list_files(dir, &["jar"]);
+    items.extend(
+        list_files(dir, &["disabled"])
+            .into_iter()
+            .filter(|item| item.name.to_ascii_lowercase().ends_with(".jar.disabled")),
+    );
+    sort_items(&mut items);
+    items
+}
+
+/// 打开或关掉一个模组：改名加 / 去 `.disabled` 后缀。
+///
+/// 已经是要的那个状态就原样返回，不报错 —— 界面上连点两下不该变成一次失败。
+/// 目标名被别的文件占着时拒绝：那种情况下硬改名会覆盖掉另一份模组，而玩家
+/// 完全不知道发生了什么。
+pub fn set_mod_enabled(path: &Path, enabled: bool) -> std::io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径没有文件名"))?;
+    let currently_disabled = is_disabled(path);
+    if currently_disabled == !enabled {
+        return Ok(path.to_path_buf());
+    }
+    let target = if enabled {
+        let base = mod_display_name(name);
+        path.with_file_name(base)
+    } else {
+        path.with_file_name(format!("{}{}", name, MOD_DISABLED_SUFFIX))
+    };
+    if target.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} 已经存在，先处理掉它再改这个", target.display()),
+        ));
+    }
+    std::fs::rename(path, &target)?;
+    Ok(target)
+}
+
 fn modified_secs(meta: &std::fs::Metadata) -> Option<u64> {
     meta.modified()
         .ok()
@@ -392,6 +463,70 @@ mod tests {
     #[test]
     fn removing_a_root_path_is_refused() {
         assert!(remove_item(Path::new("C:\\")).is_err());
+    }
+
+    #[test]
+    fn a_disabled_mod_is_still_listed_under_its_own_name() {
+        // 禁用的模组不能从列表里消失：玩家会以为没装，然后重新下一份。
+        let tmp = crate::testutil::fresh_dir("inst-mods-off");
+        let mods = tmp.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("sodium.jar"), b"12345").unwrap();
+        std::fs::write(mods.join("lithium.jar.disabled"), b"123").unwrap();
+        std::fs::write(mods.join("readme.txt"), b"x").unwrap();
+
+        let items = list_mods(&mods);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "两个都要在：{:?}", names);
+        assert!(names.contains(&"sodium.jar"));
+        assert!(names.contains(&"lithium.jar.disabled"));
+        assert_eq!(mod_display_name("lithium.jar.disabled"), "lithium.jar");
+        assert_eq!(mod_display_name("sodium.jar"), "sodium.jar");
+
+        crate::testutil::cleanup(&tmp);
+    }
+
+    #[test]
+    fn turning_a_mod_off_and_on_again_keeps_the_same_bytes() {
+        let tmp = crate::testutil::fresh_dir("inst-mods-toggle");
+        let mods = tmp.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let jar = mods.join("sodium.jar");
+        std::fs::write(&jar, b"12345").unwrap();
+
+        let off = set_mod_enabled(&jar, false).unwrap();
+        assert_eq!(off, mods.join("sodium.jar.disabled"));
+        assert!(!jar.exists() && off.is_file());
+        assert!(is_disabled(&off));
+        assert_eq!(std::fs::read(&off).unwrap(), b"12345");
+
+        // 再关一次是幂等的，不该报错也不该变成 .disabled.disabled。
+        assert_eq!(set_mod_enabled(&off, false).unwrap(), off);
+
+        let on = set_mod_enabled(&off, true).unwrap();
+        assert_eq!(on, jar);
+        assert!(!is_disabled(&on));
+        assert_eq!(std::fs::read(&on).unwrap(), b"12345");
+
+        crate::testutil::cleanup(&tmp);
+    }
+
+    #[test]
+    fn enabling_a_mod_will_not_clobber_a_file_already_sitting_there() {
+        // 玩家手里有一份同名的启用版时，改名会把它盖掉 —— 那等于悄悄删了一个模组。
+        let tmp = crate::testutil::fresh_dir("inst-mods-clash");
+        let mods = tmp.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let off = mods.join("sodium.jar.disabled");
+        std::fs::write(&off, b"old").unwrap();
+        std::fs::write(mods.join("sodium.jar"), b"new").unwrap();
+
+        let err = set_mod_enabled(&off, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(off.is_file(), "撞名时原文件必须原地不动");
+        assert_eq!(std::fs::read(mods.join("sodium.jar")).unwrap(), b"new");
+
+        crate::testutil::cleanup(&tmp);
     }
 
     #[test]

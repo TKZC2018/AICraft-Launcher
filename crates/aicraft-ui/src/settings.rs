@@ -24,8 +24,6 @@ pub(crate) fn describe_java(path: &std::path::Path, runtimes: Option<&[java::Jav
     format!("已指定：{}", path.display())
 }
 
-
-
 /// 页面上表达的动作，出页面后由 `main.rs` 执行。
 pub enum Action {
     /// 把日志导出成文件
