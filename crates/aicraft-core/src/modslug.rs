@@ -178,11 +178,11 @@ impl Cache {
             return Ok(());
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("建缓存目录失败: {}", e))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建缓存目录：{}", e))?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, self.to_json()).map_err(|e| format!("写缓存失败: {}", e))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("保存缓存失败: {}", e))?;
+        std::fs::write(&tmp, self.to_json()).map_err(|e| format!("无法写入缓存：{}", e))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("无法保存缓存：{}", e))?;
         self.dirty = false;
         Ok(())
     }
@@ -276,12 +276,12 @@ where
         }
     }
     if pending.is_empty() {
-        on_progress(asks.len(), asks.len(), "都认得");
+        on_progress(asks.len(), asks.len(), "均已在缓存中");
         return found;
     }
 
     // 一、算指纹（纯磁盘活，不联网）
-    on_progress(0, pending.len(), "计算文件指纹");
+    on_progress(0, pending.len(), "正在计算文件指纹");
     let mut hashes: Vec<String> = Vec::with_capacity(pending.len());
     let mut owner: Vec<usize> = Vec::with_capacity(pending.len());
     for (index, ask) in pending.iter().enumerate() {
@@ -308,12 +308,12 @@ where
         }
     }
     if unknown.is_empty() {
-        on_progress(pending.len(), pending.len(), "指纹都对上了");
+        on_progress(pending.len(), pending.len(), "指纹均已匹配");
         return found;
     }
 
     // 三、批量反查：指纹 → 项目 id
-    on_progress(0, unknown.len(), "向 Modrinth 反查这些模组");
+    on_progress(0, unknown.len(), "正在向 Modrinth 反查模组来源");
     let mut project_of: HashMap<usize, String> = HashMap::new();
     for chunk in unknown.chunks(BATCH) {
         let list: Vec<String> = chunk
@@ -349,7 +349,7 @@ where
         }
     }
     if project_of.is_empty() {
-        on_progress(pending.len(), pending.len(), "这些模组都不在 Modrinth 上");
+        on_progress(pending.len(), pending.len(), "这些模组均未收录于 Modrinth");
         return found;
     }
 
@@ -357,7 +357,7 @@ where
     let mut unique: Vec<String> = project_of.values().cloned().collect();
     unique.sort();
     unique.dedup();
-    on_progress(0, unique.len(), "查询项目名");
+    on_progress(0, unique.len(), "正在查询项目名称");
     let info = project_info(&unique);
     for (index, project_id) in &project_of {
         let Some(project) = info.get(project_id) else {
@@ -371,7 +371,7 @@ where
             None => continue,
         }
     }
-    on_progress(pending.len(), pending.len(), "认完了");
+    on_progress(pending.len(), pending.len(), "识别完成");
     found
 }
 
@@ -583,7 +583,7 @@ mod tests {
             last = what.to_string();
         });
         assert_eq!(found.len(), 2);
-        assert_eq!(last, "都认得");
+        assert_eq!(last, "均已在缓存中");
         // 顺序跟输入一致，界面按列表位置配对
         assert_eq!(found[0].0, one.path);
         assert_eq!(found[1].0, two.path);

@@ -297,7 +297,7 @@ pub fn set_mod_enabled(path: &Path, enabled: bool) -> std::io::Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径没有文件名"))?;
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径中没有文件名"))?;
     let currently_disabled = is_disabled(path);
     if currently_disabled == !enabled {
         return Ok(path.to_path_buf());
@@ -311,7 +311,7 @@ pub fn set_mod_enabled(path: &Path, enabled: bool) -> std::io::Result<PathBuf> {
     if target.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            format!("{} 已经存在，先处理掉它再改这个", target.display()),
+            format!("{} 已存在，请先处理后再修改此项", target.display()),
         ));
     }
     std::fs::rename(path, &target)?;

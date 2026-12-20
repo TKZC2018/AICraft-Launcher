@@ -58,7 +58,7 @@ impl Stage {
     /// 给界面用的一句话。
     pub fn label(&self) -> String {
         match self {
-            Stage::Querying => "正在查下载地址…".to_string(),
+            Stage::Querying => "正在查询下载地址…".to_string(),
             Stage::Downloading { got, total } => {
                 if *total > 0 {
                     format!("正在下载 Java：{} / {}", mb(*got), mb(*total))
@@ -133,31 +133,31 @@ pub fn find(major: u32) -> Result<Package, String> {
         arch()
     );
     let text = crate::transport::fetch_text(&url)
-        .map_err(|e| format!("查 Java {} 的下载地址失败: {}", major, e))?;
+        .map_err(|e| format!("无法查询 Java {} 的下载地址：{}", major, e))?;
     parse_package(&text)
 }
 
 /// 从 Adoptium 的响应里取出第一个包的地址与校验值。
 pub fn parse_package(text: &str) -> Result<Package, String> {
-    let root = crate::json::parse(text).map_err(|e| format!("下载地址不是合法 JSON: {}", e))?;
-    let list = root.as_array().ok_or("下载地址不像 Adoptium 的响应")?;
+    let root = crate::json::parse(text).map_err(|e| format!("下载地址不是合法的 JSON：{}", e))?;
+    let list = root.as_array().ok_or("下载地址与 Adoptium 的响应格式不符")?;
     let first = list.first().ok_or_else(|| {
-        "Adoptium 没有给这个版本发包（可能这个主版本的 JRE 已经不再发布）".to_string()
+        "Adoptium 未发布该版本（该主版本的 JRE 可能已停止发布）".to_string()
     })?;
 
-    let binary = first.get("binary").ok_or("响应里没有 binary")?;
-    let package = binary.get("package").ok_or("响应里没有 package")?;
+    let binary = first.get("binary").ok_or("响应中缺少 binary 字段")?;
+    let package = binary.get("package").ok_or("响应中缺少 package 字段")?;
     let version = first.get("version");
 
     let name = package
         .get("name")
         .and_then(|v| v.as_str())
-        .ok_or("响应里没有文件名")?
+        .ok_or("响应中缺少文件名")?
         .to_string();
     let url = package
         .get("link")
         .and_then(|v| v.as_str())
-        .ok_or("响应里没有下载地址")?
+        .ok_or("响应中缺少下载地址")?
         .to_string();
     let sha256 = package
         .get("checksum")
@@ -165,7 +165,7 @@ pub fn parse_package(text: &str) -> Result<Package, String> {
         .unwrap_or_default()
         .to_string();
     if sha256.is_empty() {
-        return Err("响应里没有 SHA-256，不敢下这种没校验的包".to_string());
+        return Err("响应中缺少 SHA-256，无法校验该安装包，已中止下载".to_string());
     }
 
     Ok(Package {
@@ -209,7 +209,7 @@ pub fn install(
 ) -> Result<crate::java::JavaRuntime, String> {
     if !SUPPORTED.contains(&major) {
         return Err(format!(
-            "Java {} 不在自动下载的范围内（只有 {}）",
+            "Java {} 不在自动下载的范围内（仅支持 {}）",
             major,
             SUPPORTED
                 .iter()
@@ -222,7 +222,7 @@ pub fn install(
     on_progress(Stage::Querying);
     let package = find(major)?;
     on_log(format!(
-        "Java {} 最新一版是 {}（{}）",
+        "Java {} 的最新版本为 {}（{}）",
         major,
         package.version,
         package.name
@@ -235,7 +235,7 @@ pub fn install(
     if target.is_dir() {
         if let Some(rt) = probe_dir(&target) {
             on_log(format!(
-                "{} 里已经有一份能用的 Java {}，直接用",
+                "{} 中已存在可用的 Java {}，将直接使用",
                 target.display(),
                 rt.major_version
             ));
@@ -244,14 +244,14 @@ pub fn install(
     }
 
     std::fs::create_dir_all(&root)
-        .map_err(|e| format!("创建 {} 失败: {}", root.display(), e))?;
+        .map_err(|e| format!("无法创建 {}：{}", root.display(), e))?;
 
     let cache = root.join(".cache");
-    std::fs::create_dir_all(&cache).map_err(|e| format!("创建缓存目录失败: {}", e))?;
+    std::fs::create_dir_all(&cache).map_err(|e| format!("无法创建缓存目录：{}", e))?;
     let zip = cache.join(&package.name);
 
     if zip.is_file() && !sha256_matches(&zip, &package.sha256) {
-        on_log("缓存里的包校验对不上，删掉重下".to_string());
+        on_log("缓存中的安装包校验不一致，将删除后重新下载".to_string());
         let _ = std::fs::remove_file(&zip);
     }
 
@@ -272,7 +272,7 @@ pub fn install(
         None => {
             let _ = std::fs::remove_dir_all(&temp);
             return Err(format!(
-                "解压完了但 {} 里找不到能跑的 java.exe",
+                "解压完成，但 {} 中没有可运行的 java.exe",
                 temp.display()
             ));
         }
@@ -280,7 +280,7 @@ pub fn install(
     if !runtime.satisfies(major) {
         let _ = std::fs::remove_dir_all(&temp);
         return Err(format!(
-            "下下来的 Java 是 {}，但需要 {} —— 可能只拿到了旧版本",
+            "下载得到的 Java 为 {}，需要 {}；可能只获取到旧版本",
             runtime.major_version, major
         ));
     }
@@ -289,7 +289,7 @@ pub fn install(
         let _ = std::fs::remove_dir_all(&target);
     }
     std::fs::rename(&temp, &target)
-        .map_err(|e| format!("把解好的 Java 搬到 {} 失败: {}", target.display(), e))?;
+        .map_err(|e| format!("无法将解压后的 Java 移动到 {}：{}", target.display(), e))?;
 
     // 包留着没用：下次要重装还是先问 API 要新地址。
     let _ = std::fs::remove_file(&zip);
@@ -297,7 +297,7 @@ pub fn install(
     let mut runtime = runtime;
     runtime.path = target.join("bin").join(exe_name());
     on_log(format!(
-        "Java {} 装好了：{}",
+        "Java {} 安装完成：{}",
         runtime.major_version,
         target.display()
     ));
@@ -351,27 +351,27 @@ fn download(
             return Err("已取消".to_string());
         }
         let label = if index == 0 { "镜像" } else { "官方" };
-        on_log(format!("从{}下载 {}", label, package.name));
+        on_log(format!("正在从{}下载 {}", label, package.name));
         match download_one(url, dest, package.size, cancel, on_progress) {
             Ok(()) => {
                 if sha256_matches(dest, &package.sha256) {
-                    on_log(format!("{} 下好了，校验通过", package.name));
+                    on_log(format!("{} 下载完成，校验通过", package.name));
                     return Ok(());
                 }
                 let _ = std::fs::remove_file(dest);
-                last = format!("{} 的 SHA-256 对不上", label);
-                on_log(format!("{}，换下一个地址", last));
+                last = format!("{} 的 SHA-256 校验不一致", label);
+                on_log(format!("{}，改用下一个下载地址", last));
             }
             Err(e) => {
                 if cancel.is_cancelled() {
                     return Err("已取消".to_string());
                 }
-                last = format!("{}下载失败: {}", label, e);
+                last = format!("{}下载失败：{}", label, e);
                 on_log(last.clone());
             }
         }
     }
-    Err(format!("Java {} 没下下来（{}）", major, last))
+    Err(format!("Java {} 下载未成功（{}）", major, last))
 }
 
 /// 单条下载 + 进度回报。
@@ -414,7 +414,7 @@ fn download_one(
 
     result
         .map(|_| ())
-        .map_err(|e| format!("下载 {} 失败: {}", url, e))
+        .map_err(|e| format!("下载 {} 失败：{}", url, e))
 }
 
 /// `download_with_cancel` 的临时文件名规则，和它保持一致。
@@ -436,11 +436,11 @@ fn extract(
     cancel: &CancelToken,
 ) -> Result<(), String> {
     let entries = crate::natives::read_zip_entries(zip)
-        .map_err(|e| format!("读 {} 失败: {}", zip.display(), e))?;
+        .map_err(|e| format!("无法读取 {}：{}", zip.display(), e))?;
     let prefix = common_prefix(&entries);
     let files: Vec<_> = entries.iter().filter(|e| !e.is_dir).collect();
     let total = files.len();
-    std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败: {}", dir.display(), e))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{}", dir.display(), e))?;
 
     for (index, entry) in files.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -457,15 +457,15 @@ fn extract(
         let target = dir.join(&safe);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建 {} 失败: {}", parent.display(), e))?;
+                .map_err(|e| format!("无法创建 {}：{}", parent.display(), e))?;
         }
         let data = entry
             .read_data(zip)
-            .map_err(|e| format!("解压 {} 失败: {}", entry.name, e))?;
+            .map_err(|e| format!("解压 {} 失败：{}", entry.name, e))?;
         let mut file =
-            std::fs::File::create(&target).map_err(|e| format!("写 {} 失败: {}", target.display(), e))?;
+            std::fs::File::create(&target).map_err(|e| format!("无法写入 {}：{}", target.display(), e))?;
         file.write_all(&data)
-            .map_err(|e| format!("写 {} 失败: {}", target.display(), e))?;
+            .map_err(|e| format!("无法写入 {}：{}", target.display(), e))?;
 
         // 每 32 个报一次：一千多个小文件，逐条刷界面反而看不清。
         if index % 32 == 0 {
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn an_empty_release_list_says_so() {
         let err = parse_package("[]").unwrap_err();
-        assert!(err.contains("没有给这个版本发包"), "实际得到：{}", err);
+        assert!(err.contains("未发布该版本"), "实际得到：{}", err);
     }
 
     #[test]

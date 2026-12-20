@@ -112,7 +112,7 @@ impl Wardrobe {
 
 /// 解析 GET /minecraft/profile（以及所有写操作）的响应。
 pub fn parse_profile(text: &str) -> Result<Wardrobe, String> {
-    let root = json::parse(text).map_err(|e| format!("档案不是 JSON：{}", e))?;
+    let root = json::parse(text).map_err(|e| format!("皮肤档案不是合法的 JSON：{}", e))?;
     let uuid = root
         .get("id")
         .and_then(Json::as_str)
@@ -196,14 +196,14 @@ pub struct SkinShape {
 /// 除了尺寸，也顺手确认它是真的 PNG —— 把一张 jpg 改名成 .png 传上去，
 /// 服务端也只会回一个含糊的错误。
 pub fn check_skin_png(bytes: &[u8]) -> Result<SkinShape, String> {
-    let image = png::decode(bytes).map_err(|e| format!("这张图不是能用的 PNG：{}", e))?;
+    let image = png::decode(bytes).map_err(|e| format!("该图片不是有效的 PNG：{}", e))?;
     let shape = SkinShape {
         width: image.width,
         height: image.height,
     };
     if shape.width != 64 || (shape.height != 64 && shape.height != 32) {
         return Err(format!(
-            "皮肤图要是 64×64 或 64×32，这张是 {}×{}",
+            "皮肤图尺寸需为 64×64 或 64×32，当前为 {}×{}",
             shape.width, shape.height
         ));
     }
@@ -267,7 +267,7 @@ pub fn reset_skin(http: &dyn Http, token: &str) -> Result<Wardrobe, String> {
 pub fn set_cape(http: &dyn Http, token: &str, cape_id: &str) -> Result<Wardrobe, String> {
     let cape_id = cape_id.trim();
     if cape_id.is_empty() {
-        return Err("没选披风".to_string());
+        return Err("未选择披风".to_string());
     }
     let url = format!("{}/minecraft/profile/capes/active", API_ROOT);
     let body = format!("{{\"capeId\":\"{}\"}}", escape(cape_id));
@@ -279,7 +279,7 @@ pub fn set_cape(http: &dyn Http, token: &str, cape_id: &str) -> Result<Wardrobe,
             &[("Authorization", &bearer(token))],
             Some(body.as_bytes()),
         )
-        .map_err(|e| format!("换披风失败：{}", e))?;
+        .map_err(|e| format!("更换披风失败：{}", e))?;
     read_wardrobe(response.status, &response.body)
 }
 
@@ -288,7 +288,7 @@ pub fn clear_cape(http: &dyn Http, token: &str) -> Result<Wardrobe, String> {
     let url = format!("{}/minecraft/profile/capes/active", API_ROOT);
     let response = http
         .send("DELETE", &url, None, &[("Authorization", &bearer(token))], None)
-        .map_err(|e| format!("摘披风失败：{}", e))?;
+        .map_err(|e| format!("移除披风失败：{}", e))?;
     read_wardrobe(response.status, &response.body)
 }
 
@@ -298,12 +298,12 @@ pub fn clear_cape(http: &dyn Http, token: &str) -> Result<Wardrobe, String> {
 /// 走的是二进制通道 —— 档案里的 url 只保证能下，不保证别人替你缓存过。
 pub fn fetch_skin_png(url: &str) -> Result<Vec<u8>, String> {
     if url.trim().is_empty() {
-        return Err("这张皮肤没有贴图地址".to_string());
+        return Err("该皮肤没有贴图地址".to_string());
     }
     let bytes = crate::transport::fetch_bytes(url.trim())
         .map_err(|e| format!("下载皮肤贴图失败：{}", e.message))?;
     // 顺手确认服务端回的是张图，而不是一节 404 的 HTML。
-    png::decode(&bytes).map_err(|e| format!("皮肤贴图不是能用的 PNG：{}", e))?;
+    png::decode(&bytes).map_err(|e| format!("皮肤贴图不是有效的 PNG：{}", e))?;
     Ok(bytes)
 }
 
@@ -335,10 +335,10 @@ fn multipart_skin(boundary: &str, png_bytes: &[u8], variant: Variant) -> Vec<u8>
 fn read_wardrobe(status: u16, body: &str) -> Result<Wardrobe, String> {
     match status {
         200..=299 => parse_profile(body),
-        400 => Err(format!("服务端不接受这张图{}", snippet(body))),
+        400 => Err(format!("服务端未接受该图片{}", snippet(body))),
         401 => Err("登录已过期，请重新登录后再试".to_string()),
-        403 => Err(format!("这个账号没有权限改材质{}", snippet(body))),
-        429 => Err("改得太频繁了，等一会儿再试".to_string()),
+        403 => Err(format!("该账号没有修改材质的权限{}", snippet(body))),
+        429 => Err("操作过于频繁，请稍后再试".to_string()),
         other => Err(format!("服务端返回 {}{}", other, snippet(body))),
     }
 }

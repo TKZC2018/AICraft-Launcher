@@ -245,14 +245,14 @@ fn cached(dir: &Path, stamp: &str) -> Option<egui::ColorImage> {
 pub fn prepare(dir: &Path, stamp: &str) -> Result<egui::ColorImage, String> {
     if stamp == DEFAULT_KEY {
         // 内置壁纸跟着 exe 走，每次都是同一张，缓存也帮不上忙。
-        return decode(DEFAULT_IMAGE).ok_or_else(|| "这张图解不开，换一张试试".to_string());
+        return decode(DEFAULT_IMAGE).ok_or_else(|| "这张图片无法解码，请更换一张".to_string());
     }
     if let Some(image) = cached(dir, stamp) {
         return Ok(image);
     }
     let path = dir.join(aicraft_core::settings::BACKGROUND_FILE);
-    let bytes = std::fs::read(&path).map_err(|e| format!("读不了这张图：{}", e))?;
-    let image = decode(&bytes).ok_or_else(|| "这张图解不开，换一张试试".to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("无法读取这张图片：{}", e))?;
+    let image = decode(&bytes).ok_or_else(|| "这张图片无法解码，请更换一张".to_string())?;
     remember(dir, stamp, &image);
     Ok(image)
 }
@@ -378,7 +378,7 @@ mod tests {
     fn a_missing_original_is_reported() {
         let dir = aicraft_core::testutil::fresh_dir("wp-cache-missing");
         let message = prepare(&dir, "1000:7").expect_err("没有原图就该报错");
-        assert!(message.contains("读不了"), "{}", message);
+        assert!(message.contains("无法读取"), "{}", message);
     }
 
     /// 出厂壁纸编在 exe 里，没有文件也解得开。

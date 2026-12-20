@@ -82,9 +82,9 @@ pub fn needed_libraries(game_dir: &Path, ctx: &RuleContext) -> Result<HashSet<St
     let mut needed = HashSet::new();
     for instance in crate::install::installed_instances(game_dir) {
         let chain = crate::version::load_chain_from_dir(game_dir, &instance)
-            .map_err(|e| format!("读不了 {} 的清单：{}", instance, e.message))?;
+            .map_err(|e| format!("无法读取 {} 的清单：{}", instance, e.message))?;
         let resolved = crate::resolve::resolve(&chain)
-            .map_err(|e| format!("合并不了 {} 的清单：{}", instance, e.message))?;
+            .map_err(|e| format!("无法合并 {} 的清单：{}", instance, e.message))?;
         for lib in resolved.effective_libraries(ctx) {
             for rel in library_paths(lib) {
                 needed.insert(rel);

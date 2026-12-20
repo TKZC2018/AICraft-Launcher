@@ -209,7 +209,7 @@ pub fn candidate_paths() -> Vec<(PathBuf, String)> {
             for exe in ["javaw.exe", "java.exe"] {
                 let p = dir.join("bin").join(exe);
                 if p.is_file() {
-                    out.push((p, format!("扫描: {}", root.display())));
+                    out.push((p, format!("扫描位置：{}", root.display())));
                 }
             }
             // macOS 的 Contents/Home 结构

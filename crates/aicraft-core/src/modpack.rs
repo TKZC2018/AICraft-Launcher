@@ -195,14 +195,14 @@ pub fn safe_relative(path: &str) -> Option<PathBuf> {
 
 /// 解析 `modrinth.index.json`。
 pub fn parse_modrinth(text: &str) -> Result<PackManifest, String> {
-    let root = json::parse(text).map_err(|e| format!("整合包清单不是合法 JSON: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("整合包清单不是合法的 JSON：{}", e))?;
 
     let game_version = root
         .get("dependencies")
         .and_then(|d| d.get("minecraft"))
         .and_then(Json::as_str)
         .map(str::to_string)
-        .ok_or_else(|| "整合包没写要哪个 Minecraft 版本".to_string())?;
+        .ok_or_else(|| "整合包中未指明所需的 Minecraft 版本".to_string())?;
 
     let loader = modrinth_loader(&root);
 
@@ -286,11 +286,11 @@ fn modrinth_loader(root: &Json) -> Option<(LoaderKind, String)> {
 /// 游戏版本，装成原版实例。
 pub fn parse_hmcl(modpack: &str, pack: Option<&str>) -> Result<PackManifest, String> {
     let root =
-        json::parse(modpack).map_err(|e| format!("整合包清单不是合法 JSON: {}", e))?;
+        json::parse(modpack).map_err(|e| format!("整合包清单不是合法的 JSON：{}", e))?;
 
     let pack_json = match pack {
         Some(text) if !text.trim().is_empty() => {
-            Some(json::parse(text).map_err(|e| format!("pack.json 不是合法 JSON: {}", e))?)
+            Some(json::parse(text).map_err(|e| format!("pack.json 不是合法的 JSON：{}", e))?)
         }
         _ => None,
     };
@@ -303,7 +303,7 @@ pub fn parse_hmcl(modpack: &str, pack: Option<&str>) -> Result<PackManifest, Str
         .and_then(hmcl_jar_id)
         .or_else(|| text_of(&root, "gameVersion"))
         .or_else(|| pack_json.as_ref().and_then(hmcl_inherits_game))
-        .ok_or_else(|| "整合包没写要哪个 Minecraft 版本".to_string())?;
+        .ok_or_else(|| "整合包中未指明所需的 Minecraft 版本".to_string())?;
 
     let loader = pack_json.as_ref().and_then(loader_from_pack);
 
@@ -455,13 +455,13 @@ pub fn extract_overrides(
         let target = dest.join(&rel);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录失败: {}（{}）", e, parent.display()))?;
+                .map_err(|e| format!("无法创建目录：{}（{}）", e, parent.display()))?;
         }
         let data = entry
             .read_data(jar)
-            .map_err(|e| format!("解压 {} 失败: {}", name, e))?;
+            .map_err(|e| format!("解压 {} 失败：{}", name, e))?;
         std::fs::write(&target, data)
-            .map_err(|e| format!("写入 {} 失败: {}", target.display(), e))?;
+            .map_err(|e| format!("无法写入 {}：{}", target.display(), e))?;
         written += 1;
     }
     Ok(written)
@@ -826,13 +826,13 @@ where
         });
     }
 
-    on_progress(PackProgress::Stage("读取整合包".to_string()));
+    on_progress(PackProgress::Stage("正在读取整合包".to_string()));
     let entries = crate::natives::read_zip_entries(archive)
-        .map_err(|e| format!("这个文件不是能读的压缩包: {}", e))?;
+        .map_err(|e| format!("无法读取该文件，它可能不是有效的压缩包：{}", e))?;
     let format = sniff(&entries).ok_or_else(|| {
-        "认不出这是什么整合包。目前支持 Modrinth（.mrpack）和 HMCL 导出的整合包。".to_string()
+        "无法识别该整合包的格式。目前支持 Modrinth（.mrpack）与 HMCL 导出的整合包。".to_string()
     })?;
-    on_log(&format!("认出来了：{}", format.label()));
+    on_log(&format!("已识别格式：{}", format.label()));
 
     let manifest = read_manifest(archive, &entries, format)?;
     on_log(&manifest.summary());
@@ -843,7 +843,7 @@ where
 
     // 1. 原版：整合包只写「我要 26.3」，底座得自己装。
     on_progress(PackProgress::Stage(format!(
-        "安装 Minecraft {}",
+        "正在安装 Minecraft {}",
         manifest.game_version
     )));
     install_base(config, &manifest, on_progress, &mut on_log)?;
@@ -854,7 +854,7 @@ where
     // 2. 加载器
     if let Some((kind, version)) = manifest.loader.clone() {
         on_progress(PackProgress::Stage(format!(
-            "安装 {} {}",
+            "正在安装 {} {}",
             kind.label(),
             version
         )));
@@ -866,12 +866,12 @@ where
 
     // 3. 铺 overrides。目录在装原版时已经建好（见 `install_base` 里的
     //    `ensure_instance`），这里只往里写文件。
-    on_progress(PackProgress::Stage("铺开整合包自带的文件".to_string()));
+    on_progress(PackProgress::Stage("正在铺开整合包自带的文件".to_string()));
     let instance_dir = crate::instance::version_dir(config.game_dir, config.instance);
     std::fs::create_dir_all(&instance_dir)
-        .map_err(|e| format!("创建实例目录失败: {}（{}）", e, instance_dir.display()))?;
+        .map_err(|e| format!("无法创建实例目录：{}（{}）", e, instance_dir.display()))?;
     let overrides = extract_overrides(archive, &entries, &manifest, &instance_dir)?;
-    on_log(&format!("铺开 {} 个自带文件", overrides));
+    on_log(&format!("已铺开 {} 个自带文件", overrides));
 
     // 4. 下载清单点名的文件
     let (downloaded, failures) = download_files(config, &manifest, &instance_dir, on_progress, &mut on_log)?;
@@ -903,9 +903,9 @@ fn cancelled(instance: &str) -> ImportReport {
 /// 点取消了。
 pub fn inspect(archive: &Path) -> Result<PackManifest, String> {
     let entries = crate::natives::read_zip_entries(archive)
-        .map_err(|e| format!("这个文件不是能读的压缩包: {}", e))?;
+        .map_err(|e| format!("无法读取该文件，它可能不是有效的压缩包：{}", e))?;
     let format = sniff(&entries).ok_or_else(|| {
-        "认不出这是什么整合包。目前支持 Modrinth（.mrpack）和 HMCL 导出的整合包。".to_string()
+        "无法识别该整合包的格式。目前支持 Modrinth（.mrpack）与 HMCL 导出的整合包。".to_string()
     })?;
     read_manifest(archive, &entries, format)
 }
@@ -921,31 +921,31 @@ fn read_manifest(
         };
         let bytes = entry
             .read_data_within(archive, MAX_MANIFEST_BYTES)
-            .map_err(|e| format!("解压 {} 失败: {}", name, e))?;
+            .map_err(|e| format!("解压 {} 失败：{}", name, e))?;
         String::from_utf8(bytes)
             .map(Some)
-            .map_err(|_| format!("{} 不是 UTF-8 文本", name))
+            .map_err(|_| format!("{} 不是 UTF-8 编码文本", name))
     };
 
     match format {
         PackFormat::Modrinth => {
-            let text = read(MODRINTH_INDEX)?.ok_or_else(|| "压缩包里没有清单".to_string())?;
+            let text = read(MODRINTH_INDEX)?.ok_or_else(|| "压缩包中缺少清单文件".to_string())?;
             parse_modrinth(&text)
         }
         PackFormat::Hmcl => {
-            let text = read(HMCL_MANIFEST)?.ok_or_else(|| "压缩包里没有清单".to_string())?;
+            let text = read(HMCL_MANIFEST)?.ok_or_else(|| "压缩包中缺少清单文件".to_string())?;
             let pack = read(HMCL_PACK)?;
             parse_hmcl(&text, pack.as_deref())
         }
         PackFormat::CurseForge => {
             let text = read(crate::curseforge::CURSEFORGE_MANIFEST)?
-                .ok_or_else(|| "压缩包里没有清单".to_string())?;
+                .ok_or_else(|| "压缩包中缺少清单文件".to_string())?;
             match crate::curseforge::parse_manifest(&text)? {
                 Some(found) => Ok(parse_curseforge(found)),
                 // `sniff` 只是按文件名挑的候选，这里发现不是 CurseForge
                 // 就得说清楚，不然玩家只会看到「认不出这是什么整合包」。
                 None => Err(
-                    "这个 manifest.json 不是 CurseForge 的整合包清单（manifestType 对不上）"
+                    "该 manifest.json 不是 CurseForge 整合包清单（manifestType 不匹配）"
                         .to_string(),
                 ),
             }
@@ -1012,22 +1012,22 @@ where
     let game_version = manifest.game_version.as_str();
     // 控制文档先问官方：整合包里的文件地址全是从这几份文档派生出来的。
     let list = crate::install::fetch_manifest_preferring_official(config.mirror)
-        .map_err(|e| format!("获取版本清单失败: {}", e))?;
+        .map_err(|e| format!("获取版本清单失败：{}", e))?;
     let summary = list.find(game_version).ok_or_else(|| {
         format!(
-            "官方版本清单里没有 {}，可能整合包写的版本号不对",
+            "官方版本清单中没有 {}，整合包标注的版本号可能有误",
             game_version
         )
     })?;
 
-    on_log(&format!("下载 {} 的清单…", game_version));
+    on_log(&format!("正在下载 {} 的清单…", game_version));
     let version_url = summary.url.clone();
     let version_sha1 = summary.sha1.clone();
     let version_json =
         crate::install::fetch_control_document(&version_url, version_sha1.as_deref(), config.mirror)
-            .map_err(|e| format!("下载版本 JSON 失败: {}", e))?;
+            .map_err(|e| format!("下载版本 JSON 失败：{}", e))?;
     let parsed = crate::version::parse_version(&version_json)
-        .map_err(|e| format!("解析版本 JSON 失败: {}", e))?;
+        .map_err(|e| format!("解析版本 JSON 失败：{}", e))?;
 
     // 加载器层要 `inheritsFrom` 指向原版，所以原版必须以官方名装一份。
     let base_instance = if manifest.loader.is_some() {
@@ -1039,14 +1039,14 @@ where
     if !crate::install::is_installed(config.game_dir, &base_instance) {
         let index_text = match &parsed.asset_index.url {
             Some(url) => {
-                on_log("下载资源索引…");
+                on_log("正在下载资源索引…");
                 Some(
                     crate::install::fetch_control_document(
                         url,
                         parsed.asset_index.sha1.as_deref(),
                         config.mirror,
                     )
-                    .map_err(|e| format!("下载资源索引失败: {}", e))?,
+                    .map_err(|e| format!("下载资源索引失败：{}", e))?,
                 )
             }
             None => None,
@@ -1087,7 +1087,7 @@ where
             return Err(format!("{} 个文件下载失败", report.failed));
         }
     } else {
-        on_log(&format!("{} 已经装过，跳过", base_instance));
+        on_log(&format!("{} 已安装，跳过该步骤", base_instance));
     }
 
     // 实例目录（`versions/<实例>/mods` 等）得先有，否则下一步铺文件时
@@ -1148,7 +1148,7 @@ where
     }
     if outcome.instance != config.instance {
         on_log(&format!(
-            "注意：加载器实际落成了 {}，不是 {}",
+            "请注意：加载器实际安装到 {}，而非 {}",
             outcome.instance, config.instance
         ));
     }
@@ -1173,7 +1173,7 @@ fn download_files(
     if total == 0 {
         return Ok((0, Vec::new()));
     }
-    on_log(&format!("下载 {} 个清单文件…", total));
+    on_log(&format!("正在下载 {} 个清单文件…", total));
 
     let budget = Budget::new(config.limit_kbps);
     let mut downloaded = 0;
@@ -1211,7 +1211,7 @@ fn download_files(
 
         if let Some(parent) = dest.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
-                failures.push((file.path.clone(), format!("建目录失败: {}", e)));
+                failures.push((file.path.clone(), format!("无法创建目录：{}", e)));
                 continue;
             }
         }
@@ -1264,7 +1264,7 @@ fn gather_tasks(
             manifest.cf_files.len()
         ));
         on_progress(PackProgress::Stage(
-            "查 CurseForge 下载地址".to_string(),
+            "正在查询 CurseForge 下载地址".to_string(),
         ));
         let resolved = crate::curseforge::resolve_files(&manifest.cf_files)?;
 
@@ -1283,7 +1283,7 @@ fn gather_tasks(
             .collect();
         if !blocked.is_empty() {
             return Err(format!(
-                "这 {} 个文件查不到下载地址，需要你手动去 CurseForge 网页下：{}",
+                "以下 {} 个文件未查到下载地址，需手动前往 CurseForge 网页下载：{}",
                 blocked.len(),
                 blocked.join("、")
             ));

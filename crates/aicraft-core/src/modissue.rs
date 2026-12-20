@@ -37,6 +37,7 @@ const MAX_REQUIREMENTS: usize = 6;
 /// 认不出结构时，最多抄几行原文。
 const MAX_LEFTOVERS: usize = 6;
 
+
 /// 找崩溃报告时往前放宽多少秒。
 ///
 /// 文件时间戳本身精度够，但系统时钟回拨、网络盘与 FAT 的时间粒度都可能让
@@ -48,14 +49,16 @@ const MTIME_SLACK: Duration = Duration::from_secs(5);
 pub enum Kind {
     /// 缺前置：某个模组要求的东西不在盘上
     MissingDependency,
-    /// 版本对不上：装了，但要求的是别的版本
+    /// 版本不匹配：装了，但要求的是别的版本
     VersionMismatch,
-    /// 同一个模组装了两份
+    /// 同一模组重复安装了两份
     DuplicateMod,
     /// 加载器层面判定整组模组不兼容
     IncompatibleSet,
     /// 游戏崩了，但看不出和模组有关
     Crashed,
+    /// 进程退掉了，日志里一个字都没留下
+    Unexplained,
 }
 
 impl Kind {
@@ -63,10 +66,14 @@ impl Kind {
     pub fn title(self) -> &'static str {
         match self {
             Kind::MissingDependency => "缺少模组前置",
-            Kind::VersionMismatch => "模组版本对不上",
-            Kind::DuplicateMod => "有模组装了两份",
-            Kind::IncompatibleSet => "模组之间有冲突",
-            Kind::Crashed => "游戏没能启动",
+            Kind::VersionMismatch => "模组版本不匹配",
+            Kind::DuplicateMod => "存在重复安装的模组",
+            Kind::IncompatibleSet => "模组之间存在冲突",
+            // 这个词两种时刻都得站得住：开不出来是它，玩到一半炸了也是它。
+            // 原先写「游戏没能启动」，可看门狗拉回来的那一趟里，游戏明明
+            // 已经跑了几十分钟才炸 —— 那时候说「没能启动」是在撒谎。
+            Kind::Crashed => "游戏已崩溃",
+            Kind::Unexplained => "游戏异常退出",
         }
     }
 
@@ -74,12 +81,15 @@ impl Kind {
     pub fn hint(self) -> &'static str {
         match self {
             Kind::MissingDependency => {
-                "把下面点名的模组装进这个实例的 mods 目录，注意装对版本。装完再启动一次。"
+                "请将下列模组安装至本实例的 mods 目录，并确认版本相符，随后重新启动。"
             }
-            Kind::VersionMismatch => "下面写了要什么版本，按那个版本重新下一个，别用现在这份。",
-            Kind::DuplicateMod => "同一个模组留一份就够：删掉旧的或新的一份，再启动一次。",
-            Kind::IncompatibleSet => "按下面的提示卸掉或替换点名的那几个模组。",
-            Kind::Crashed => "看崩溃报告里 Description 那一段，通常写着直接原因。",
+            Kind::VersionMismatch => "请按下列要求的版本重新获取该模组，勿沿用当前这一份。",
+            Kind::DuplicateMod => "同一模组仅需保留一份：删除旧的一份后再启动。",
+            Kind::IncompatibleSet => "请按下列提示卸载或替换被指明的模组。",
+            Kind::Crashed => "请查看崩溃报告中 Description 一段，直接原因通常记录在此。",
+            Kind::Unexplained => {
+                "日志中未记录原因。请查看「崩溃日志」末尾数十行，其中为退出前最后的输出。"
+            }
         }
     }
 }
@@ -133,6 +143,21 @@ pub struct Issue {
     /// 和 `log_dir` 分开存：目录只是「去哪儿找」，玩家真正要读的是那一份文件。
     /// 文件不存在时是 `None` —— 按钮跟着不出现，比按下去没反应好。
     pub log_file: Option<PathBuf>,
+    /// 从日志里自动认出来的毛病，一句话。
+    ///
+    /// 和 `kind` 不是一回事：`kind` 说的是「失败的大类」（缺前置、崩了…），
+    /// 这里说的是「具体是哪一种崩法」—— 内存爆了、Java 版本低了、两个模组
+    /// 抢着改同一处代码。认不出来就是 `None`，弹窗少一行，不瞎猜。
+    pub diagnosis: Option<String>,
+    /// 这一次具体能试什么。空表示只有 `kind.hint()` 那句通用的话。
+    ///
+    /// 认得出毛病时是**针对这一种**的办法，认不出才退回按类分的通用建议 ——
+    /// 玩家要的是「现在该动哪个」，不是「这一类问题一般怎么回事」。
+    pub advice: Vec<String>,
+    /// 报告里点名的「就是它」：模组 id，或者被 tick 的实体 / 方块。
+    ///
+    /// 这是玩家真正需要的那一个词 —— 没有它，「有模组注入失败」等于什么都没说。
+    pub blamed: Option<String>,
 }
 
 impl Issue {
@@ -460,11 +485,11 @@ pub fn describe(found: &Found) -> Vec<String> {
             .filter(|req| &req.dep == dep && req.state == *state)
             .collect();
         let mut head = match state {
-            DepState::Missing => format!("缺前置「{}」", dep),
-            DepState::Incompatible => format!("前置「{}」的版本对不上", dep),
+            DepState::Missing => format!("缺少前置「{}」", dep),
+            DepState::Incompatible => format!("前置「{}」版本不符", dep),
         };
         if members.len() > 1 {
-            head.push_str(&format!("，{} 个模组都在等它", members.len()));
+            head.push_str(&format!("，另有 {} 个模组均依赖此模组", members.len()));
         }
         lines.push(head);
         for req in members {
@@ -496,8 +521,8 @@ fn requester_line(req: &Requirement) -> String {
         text.push_str(&format!(" · 需要 {}", want));
     }
     match req.state {
-        DepState::Missing => text.push_str(" · mods 里没有它"),
-        DepState::Incompatible => text.push_str(" · 装的那份不符合"),
+        DepState::Missing => text.push_str(" · mods 目录中未找到"),
+        DepState::Incompatible => text.push_str(" · 已安装的版本不符"),
     }
     text
 }
@@ -516,9 +541,9 @@ fn duplicate_line(line: &str) -> String {
         })
         .collect();
     if jars.len() >= 2 {
-        format!("同一个模组在 mods 里有两份：{} —— 留一份就够。", jars.join("、"))
+        format!("同一模组在 mods 目录中存在两份：{}，保留其一即可。", jars.join("、"))
     } else {
-        format!("同一个模组装了两份：{}", tidy(line))
+        format!("同一模组重复安装：{}", tidy(line))
     }
 }
 
@@ -554,25 +579,66 @@ fn body(line: &str) -> &str {
     text
 }
 
-/// 崩溃报告里的两行关键信息：`Description:` 与第一条异常。
+/// 崩溃报告里 `Description:` 那一行。
+///
+/// 报告一开头就写着「崩的时候在干什么」（`Rendering overlay`、`Ticking entity`），
+/// 这是整份文件里唯一一句作者写给人看的话。后面那一大段异常名不给玩家看 ——
+/// 那是给 ["crashsign"] 认字用的，认得出来就换成中文结论，认不出来也不必摆原话。
 pub fn crash_headline(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("Description:") {
-            out.push(format!("崩溃报告里写的直接原因：{}", rest.trim()));
-        }
-    }
-    if let Some(line) = text
-        .lines()
+    text.lines()
         .map(str::trim)
-        .find(|l| l.contains("Exception:") || l.contains("Error:"))
-    {
-        out.push(format!("第一条异常：{}", line));
-    }
-    out.truncate(2);
-    out
+        .filter_map(|line| line.strip_prefix("Description:"))
+        .map(|rest| format!("崩溃报告中记录的场景：{}", rest.trim()))
+        .filter(|line| !line.ends_with('：'))
+        .take(1)
+        .collect()
 }
+
+/// 认一遍这段日志，把「具体是什么毛病」和「这次能试什么」一并交回去。
+///
+/// 认不出就只剩按类分的通用建议 —— 那也算话，只是没那么准。`kind` 传进来是
+/// 为了在认不出时挑对那一套通用建议（缺前置的通用建议和内存溢出的差得远）。
+fn advice_from(kind: Kind, text: &str) -> (Option<String>, Vec<String>, Option<String>) {
+    match crate::crashsign::read(text) {
+        Some(reading) => (Some(reading.what), reading.advice, reading.blamed),
+        None => (None, advice_for(kind), None),
+    }
+}
+
+/// 这一类的失败还能试什么。
+///
+/// 和 `Kind::hint()` 分开：hint 是「按下面写的做」那一句，这里写的是
+/// 「按那个做也没好，下一步试什么」—— 玩家真正卡住的地方在后面。
+pub fn advice_for(kind: Kind) -> Vec<String> {
+    let lines: &[&str] = match kind {
+        Kind::MissingDependency => &[
+            "请在 Modrinth 或 CurseForge 检索下列模组编号，获取与本实例游戏版本、加载器均相符的版本。",
+            "前置未装齐时，加载器的报错会逐条减少；请安装后重新启动，确认剩余条目。",
+        ],
+        Kind::VersionMismatch => &[
+            "请将现有文件移出 mods 目录，替换为下列指定版本，避免两份并存。",
+            "模组版本应与游戏版本对应：更换游戏版本后，模组需整批重新选取。",
+        ],
+        Kind::DuplicateMod => &[
+            "mods 目录中同一模组只保留一份：可依据 jar 文件名中的模组名删除重复项。",
+            "整合包自带与手动安装各存一份的情况较为常见，也最易被忽略。",
+        ],
+        Kind::IncompatibleSet => &[
+            "请按下列提示先卸载其中一项再启动，若能通过即可确认冲突来源。",
+            "常见情形为同类功能安装了两份（两个小地图、两个优化核心），彼此拒绝加载。",
+        ],
+        Kind::Crashed => &[
+            "请先查看崩溃报告中的 Description 一行：显卡驱动、内存不足、模组注入失败均记录于此。",
+            "若近期调整过模组，请将这一批全部撤下；能够启动即可确认问题在其中一份。",
+        ],
+        Kind::Unexplained => &[
+            "请查看「崩溃日志」末尾数十行，其中为游戏退出前的最后输出。",
+            "若完全无输出，多属 JVM 层面问题：Java 版本不符、内存分配过低，或被安全软件拦截。",
+        ],
+    };
+    lines.iter().map(|line| line.to_string()).collect()
+}
+
 
 /// 读文件末尾的一段。文件不存在、读不动都返回空串：诊断失败不该盖过
 /// 「游戏确实没能启动」这件事本身。
@@ -615,6 +681,15 @@ pub fn newest_crash_report(run_dir: &Path) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
+/// 启动器替游戏接住的那一份控制台输出落在哪儿。
+///
+/// 启动器是 GUI 子系统，没有控制台可写；拉起 `javaw` 时不把 stdout/stderr
+/// 重定向掉，游戏在窗口出现前说的话就随进程一起消失了 —— 而加载器拒绝启动时
+/// 说的正是那几句话。路径固定，[`diagnose`] 自己会来读，调用方不必记住。
+pub fn capture_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("logs").join("launcher-capture.log")
+}
+
 /// 读一次启动失败的现场。
 ///
 /// `run_dir` 是游戏真正的工作目录（隔离实例是 `versions/<id>/`）；
@@ -638,20 +713,32 @@ pub fn diagnose(run_dir: &Path, extra: &[PathBuf], since: Option<SystemTime>) ->
     });
 
     // 先看加载器拒绝启动时会写的地方：原因只在那里。
+    //
+    // 顺序有讲究：`latest.log` 排在接住的输出前面。两份都有内容时，游戏自己
+    // 写的那份是 UTF-8，而接住的那份走的是 JVM 的控制台编码（这台机器上是
+    // GBK），中文抄进弹窗会变成乱码。只有 `latest.log` 读不出东西时才轮到它。
     let mut sources: Vec<PathBuf> = extra.to_vec();
     sources.push(log_dir.join("latest.log"));
+    let capture = capture_path(run_dir);
+    if !sources.contains(&capture) {
+        sources.push(capture);
+    }
 
     for source in &sources {
         let text = read_tail(source);
         if let Some(found) = classify(&text) {
             let mut details = describe(&found);
             details.extend(found.leftovers);
+            let (diagnosis, advice, blamed) = advice_from(found.kind, &text);
             return Some(Issue {
                 kind: found.kind,
                 details,
                 report,
                 log_dir: Some(log_dir),
                 log_file,
+                diagnosis,
+                advice,
+                blamed,
             });
         }
     }
@@ -660,6 +747,7 @@ pub fn diagnose(run_dir: &Path, extra: &[PathBuf], since: Option<SystemTime>) ->
     if let Some(report) = report {
         let text = read_tail(&report);
         let details = crash_headline(&text);
+        let (diagnosis, advice, blamed) = advice_from(Kind::Crashed, &text);
         return Some(Issue {
             kind: Kind::Crashed,
             details: if details.is_empty() {
@@ -670,6 +758,9 @@ pub fn diagnose(run_dir: &Path, extra: &[PathBuf], since: Option<SystemTime>) ->
             report: Some(report),
             log_dir: Some(log_dir),
             log_file,
+            diagnosis,
+            advice,
+            blamed,
         });
     }
 
@@ -681,17 +772,180 @@ pub fn diagnose(run_dir: &Path, extra: &[PathBuf], since: Option<SystemTime>) ->
         .find(|line| line.contains("/ERROR]") || line.contains("/FATAL]"))
         .map(tidy)
         .filter(|line| !line.is_empty());
-    last_error.map(|line| Issue {
-        kind: Kind::Crashed,
-        details: vec![line],
-        report: None,
-        log_dir: Some(log_dir),
-        log_file,
+    last_error.map(|line| {
+        let (diagnosis, advice, blamed) = advice_from(Kind::Crashed, &text);
+        // 认得出毛病时就不要那行英文了 —— 结论已经把它说清楚了，
+        // 摆着原话只是让弹窗更难读。认不出才留着：那是唯一的信息。
+        let details = if diagnosis.is_some() {
+            Vec::new()
+        } else {
+            vec![line]
+        };
+        Issue {
+            kind: Kind::Crashed,
+            details,
+            report: None,
+            log_dir: Some(log_dir),
+            log_file,
+            diagnosis,
+            advice,
+            blamed,
+        }
     })
 }
+
+/// 记在盘上的「这一局还没人看结果」。
+///
+/// 默认设置是「关掉启动器、游戏结束后再把自己拉回来」：启动器在窗口出现时
+/// 就已经退出，之后游戏崩不崩、退得干不干净，**没有进程在场**。等它被
+/// 拉回来的时候，启动器只知道「上回有一局」，不知道那一局是怎么结束的。
+///
+/// 所以退出前把现场写下来：游戏目录 + 这一局的开始时刻。看门狗等游戏真的
+/// 消失之后再把启动器拉起来（带上 `--after-game`），启动器一睁眼就去读这份
+/// 记录，按它把那一局的结局读一遍。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// 这一局真正的工作目录（隔离实例是 `versions/<id>/`）。
+    pub run_dir: PathBuf,
+    /// 这一局开始的时刻（Unix 毫秒）。早于它的崩溃报告算上一局留下的。
+    pub started_ms: u64,
+}
+
+/// 记录文件的头一行。改它等于让旧记录失效 —— 旧记录本来就该失效。
+const PENDING_MAGIC: &str = "aicraft-pending-crash 1";
+
+/// 记录文件放哪儿：数据目录根下，和日志目录并排。
+fn pending_path() -> PathBuf {
+    crate::settings::data_dir().join("pending-crash.txt")
+}
+
+/// 退出前把这一局记下来。写不进去只是少了一条线索，不该拦住启动流程。
+pub fn arm_pending(run_dir: &Path, since: SystemTime) -> bool {
+    let started_ms = since
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let path = pending_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = format!("{}\n{}\n{}\n", PENDING_MAGIC, started_ms, run_dir.display());
+    std::fs::write(&path, text).is_ok()
+}
+
+/// 读走上一次的记录（读到就删：同一局不该被读第二遍）。
+///
+/// 读不出来、格式不认识、路径不存在，一律当没有 —— 界面上多一张凭空出现的
+/// 「崩溃了」比少一张更糟。
+pub fn take_pending() -> Option<Pending> {
+    let path = pending_path();
+    let text = std::fs::read_to_string(&path).ok();
+    // 不管读成没读成，这条记录都到此为止。
+    let _ = std::fs::remove_file(&path);
+    let text = text?;
+    let mut lines = text.lines();
+    if lines.next()? != PENDING_MAGIC {
+        return None;
+    }
+    let started_ms: u64 = lines.next()?.trim().parse().ok()?;
+    let run_dir = PathBuf::from(lines.next()?.trim());
+    if !run_dir.is_dir() {
+        return None;
+    }
+    Some(Pending { run_dir, started_ms })
+}
+
+/// 一张纸条最多算数多久。
+///
+/// 看门狗是「游戏一结束就立刻把启动器拉回来」的，两者前后差几秒。留一天，
+/// 是为了容忍机器休眠、玩家顺手关掉又隔天开机这类正常情形；再久就不算数了 ——
+/// 一张两天前的纸条配上两天前的日志，报出来的早已不是「刚才那一局」。
+const PENDING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+impl Pending {
+    /// 把记录里的毫秒数还原成时刻。
+    pub fn started_at(&self) -> SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_millis(self.started_ms)
+    }
+
+    /// 这张纸条是不是还算数。
+    ///
+    /// 过期的不报：隔着好几天去解释「上一局为什么崩」，说的多半是玩家
+    /// 早就翻过篇的事，而弹窗本身是有代价的。
+    pub fn is_fresh(&self) -> bool {
+        match SystemTime::now().duration_since(self.started_at()) {
+            Ok(age) => age <= PENDING_MAX_AGE,
+            // 时间戳落在未来（改过系统时间）就当新的，别拿它当过期丢掉。
+            Err(_) => true,
+        }
+    }
+}
+
+/// 这一局是自己关掉的吗？
+///
+/// 游戏正常退出时，最后总会落一句 `Stopping!`（Minecraft 自己关停时写的）；
+/// 崩溃、被杀、被系统掐掉的都走不到那一行。判断只用它 —— 比看退出码可靠：
+/// 崩溃和「玩家点了退出」在退出码上未必分得开，而且我们连退出码都拿不到。
+pub fn exited_cleanly(run_dir: &Path) -> bool {
+    let text = read_tail(&run_dir.join("logs").join("latest.log"));
+    text.lines().any(|line| line.contains("Stopping!"))
+}
+
+/// 上一局的结局：该说点什么就给一份 `Issue`，正常退出就 `None`。
+///
+/// 正常退出**必须**安静：默认设置是「关掉启动器、游戏结束后拉回来」，
+/// 每一局玩完都会被拉回来一次。要是那一下也弹个「游戏异常退出」，
+/// 玩家每关一次游戏就挨一记误报。
+pub fn verdict(run_dir: &Path, started: SystemTime) -> Option<Issue> {
+    if exited_cleanly(run_dir) {
+        return None;
+    }
+    Some(diagnose(run_dir, &[], Some(started)).unwrap_or_else(|| unexplained(run_dir)))
+}
+
+/// 进程退掉了，日志里却没有一句话说为什么。
+///
+/// 这条和 `diagnose` 是**两种不同**的沉默：`diagnose` 读不出东西就不说话，
+/// 界面安安静静；而这里是「退出码确实不是 0，可盘上什么原因都没留下」——
+/// 玩家看到的是游戏一闪而过，同样需要一个说法，哪怕这个说法是「没找到原因」。
+///
+/// 仍然带上日志与报告的位置：下一步就是让人自己去看最后那几行。
+pub fn unexplained(run_dir: &Path) -> Issue {
+    let log_dir = run_dir.join("logs");
+    let latest = log_dir.join("latest.log");
+    let log_file = latest.is_file().then_some(latest);
+    let report = newest_crash_report(run_dir);
+    Issue {
+        kind: Kind::Unexplained,
+        details: vec![
+            "游戏进程已退出，但日志中未记录可定位的报错信息。".to_string(),
+        ],
+        report,
+        log_dir: Some(log_dir),
+        log_file,
+        diagnosis: None,
+        advice: advice_for(Kind::Unexplained),
+        blamed: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 启动器接住的 stderr 也算线索：进程没活到写 latest.log 就退掉时，
+    /// 加载器那几句拒绝启动的话只留在这里。
+    #[test]
+    fn the_capture_file_is_read_even_without_a_latest_log() {
+        let dir = crate::testutil::fresh_dir("modissue-capture");
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(capture_path(&dir), FABRIC_MISSING).unwrap();
+
+        let issue = diagnose(&dir, &[], None).expect("接住的输出也要读");
+        assert_eq!(issue.kind, Kind::MissingDependency);
+        assert!(issue.log_file.is_none(), "没有 latest.log 就不该给这个按钮");
+    }
 
     /// Fabric 拒绝启动时的真实写法：先一句结论，再一段带 `-` 的清单。
     const FABRIC_MISSING: &str = concat!(
@@ -738,13 +992,13 @@ mod tests {
         let found = classify(FABRIC_MISSING).unwrap();
         let lines = describe(&found);
         assert!(
-            lines[0].starts_with("缺前置「sodium」") && lines[0].contains("2 个模组"),
+            lines[0].starts_with("缺少前置「sodium」") && lines[0].contains("2 个模组"),
             "{lines:?}"
         );
         // 明细行以「·」开头，写着谁在等、要什么版本、现在什么状况。
         assert!(lines[1].starts_with('·') && lines[1].contains("Sodium Extra"), "{lines:?}");
         assert!(lines[1].contains("不限版本"), "{lines:?}");
-        assert!(lines[1].contains("mods 里没有它"), "{lines:?}");
+        assert!(lines[1].contains("mods 目录中未找到"), "{lines:?}");
         // 不给玩家看英文原话。
         assert!(
             lines.iter().all(|l| !l.contains("which is missing") && !l.contains("requires")),
@@ -775,8 +1029,8 @@ mod tests {
         assert_eq!(found.requirements[0].dep, "flywheel");
         assert_eq!(found.requirements[0].want, "版本 0.6.x");
         let lines = describe(&found);
-        assert!(lines[0].contains("版本对不上"), "{lines:?}");
-        assert!(lines[1].contains("装的那份不符合"), "{lines:?}");
+        assert!(lines[0].contains("版本不符"), "{lines:?}");
+        assert!(lines[1].contains("已安装的版本不符"), "{lines:?}");
     }
 
     #[test]
@@ -904,5 +1158,192 @@ mod tests {
             issue.details
         );
         assert!(issue.report.is_some());
+    }
+
+    #[test]
+    fn an_out_of_memory_crash_is_answered_with_memory_advice() {
+        // 玩家要的不是「原话」，是「那我该动哪儿」。
+        let dir = crate::testutil::fresh_dir("modissue-oom");
+        std::fs::create_dir_all(dir.join("crash-reports")).unwrap();
+        std::fs::write(
+            dir.join("crash-reports").join("crash-2026-12-01_10.00.00-client.txt"),
+            concat!(
+                "Description: Rendering overlay\n\n",
+                "java.lang.OutOfMemoryError: Java heap space\n",
+            ),
+        )
+        .unwrap();
+
+        let issue = diagnose(&dir, &[], Some(SystemTime::now())).expect("该读出一份说明");
+        let said = issue.diagnosis.expect("该认出内存溢出");
+        assert!(said.contains("内存"), "{said}");
+        assert!(
+            issue.advice.iter().any(|a| a.contains("内存")),
+            "建议要跟着认出来的毛病走：{:?}",
+            issue.advice
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_crash_falls_back_to_the_generic_advice() {
+        // 认不出来时不能硬编一个结论，但也不能什么都不说。
+        let dir = crate::testutil::fresh_dir("modissue-unknown");
+        std::fs::create_dir_all(dir.join("crash-reports")).unwrap();
+        std::fs::write(
+            dir.join("crash-reports").join("crash-2026-12-01_11.00.00-client.txt"),
+            "java.lang.NullPointerException: 说不出道理\n",
+        )
+        .unwrap();
+
+        let issue = diagnose(&dir, &[], Some(SystemTime::now())).expect("该读出一份说明");
+        assert!(issue.diagnosis.is_none(), "{:?}", issue.diagnosis);
+        assert!(issue.advice == advice_for(Kind::Crashed));
+    }
+
+    #[test]
+    fn every_kind_has_advice() {
+        // 弹窗里如果「建议的处理方式」是空的，那段高度就白占；而且玩家确实需要一条路。
+        for kind in [
+            Kind::MissingDependency,
+            Kind::VersionMismatch,
+            Kind::DuplicateMod,
+            Kind::IncompatibleSet,
+            Kind::Crashed,
+            Kind::Unexplained,
+        ] {
+            let advice = advice_for(kind);
+            assert!(!advice.is_empty(), "{kind:?} 没有建议");
+            assert!(
+                advice.iter().all(|a| !a.trim().is_empty()),
+                "{kind:?} 有空白建议"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mixin_crash_names_the_mod_in_the_details() {
+        // 「有模组注入失败」不给名字等于没说：玩家得知道该移走哪一份。
+        let dir = crate::testutil::fresh_dir("modissue-mixin");
+        std::fs::create_dir_all(dir.join("crash-reports")).unwrap();
+        std::fs::write(
+            dir.join("crash-reports").join("crash-2026-12-01_12.00.00-client.txt"),
+            concat!(
+                "Description: Rendering screen\n\n",
+                "Mixin apply for mod sodium-extra failed\n",
+            ),
+        )
+        .unwrap();
+
+        let issue = diagnose(&dir, &[], Some(SystemTime::now())).expect("该读出一份说明");
+        assert_eq!(issue.blamed.as_deref(), Some("sodium-extra"));
+        assert!(
+            issue.advice.iter().any(|a| a.contains("移出")),
+            "{:?}",
+            issue.advice
+        );
+    }
+
+    #[test]
+    fn a_quiet_crash_still_gets_a_face() {
+        // 进程退掉了、日志一个字都没写：这恰恰是玩家眼里「什么都没发生」的那种。
+        let dir = crate::testutil::fresh_dir("modissue-unexplained");
+        let issue = unexplained(&dir);
+        assert_eq!(issue.kind, Kind::Unexplained);
+        assert!(!issue.details.is_empty());
+        assert!(issue.advice == advice_for(Kind::Unexplained));
+    }
+
+    #[test]
+    fn a_clean_shutdown_is_left_quiet() {
+        // 玩家自己点了退出，日志里会有 Stopping!。这时候弹「异常退出」是打脸。
+        let dir = crate::testutil::fresh_dir("modissue-clean");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(
+            dir.join("logs").join("latest.log"),
+            concat!(
+                "[Render thread/INFO]: Stopping worker threads\n",
+                "[Render thread/INFO]: Stopping!\n",
+            ),
+        )
+        .unwrap();
+        assert!(exited_cleanly(&dir));
+        assert!(verdict(&dir, SystemTime::now()).is_none());
+    }
+
+    #[test]
+    fn a_killed_game_is_reported() {
+        // 没有 Stopping! 就是没走完关停流程 —— 被杀、被掐、崩了都算。
+        let dir = crate::testutil::fresh_dir("modissue-killed");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(
+            dir.join("logs").join("latest.log"),
+            FABRIC_MISSING,
+        )
+        .unwrap();
+        let issue = verdict(&dir, SystemTime::now()).expect("该报出来");
+        assert_eq!(issue.kind, Kind::MissingDependency);
+    }
+
+    #[test]
+    fn a_game_that_left_no_words_still_gets_reported() {
+        let dir = crate::testutil::fresh_dir("modissue-nowords");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(
+            dir.join("logs").join("latest.log"),
+            "[Render thread/INFO]: Setting user: Steve\n",
+        )
+        .unwrap();
+        let issue = verdict(&dir, SystemTime::now()).expect("退出没写原因也要报");
+        assert_eq!(issue.kind, Kind::Unexplained);
+    }
+
+    #[test]
+    fn the_pending_ticket_survives_one_reading_only() {
+        // 看门狗把「这一局跑在哪」塞给下一次启动；读一次就得撕掉，
+        // 否则那个弹窗以后每一局都会跳出来。
+        let dir = crate::testutil::fresh_dir("modissue-pending");
+        let since = SystemTime::now();
+        assert!(arm_pending(&dir, since));
+        let taken = take_pending().expect("刚埋下的纸条不该丢");
+        assert_eq!(taken.run_dir.as_path(), &*dir);
+        assert!(take_pending().is_none(), "读第二次就没有了");
+    }
+
+    #[test]
+    fn an_old_ticket_is_not_worth_a_popup() {
+        // 纸条是「看门狗马上就会带你回来」的凭据，不是一块旧疤。
+        // 隔了几天才开机，日志里那点事早就不该再弹到人眼前。
+        let dir = crate::testutil::fresh_dir("modissue-stale");
+        let fresh = Pending {
+            run_dir: dir.to_path_buf(),
+            started_ms: now_ms(),
+        };
+        assert!(fresh.is_fresh());
+
+        let stale = Pending {
+            run_dir: dir.to_path_buf(),
+            started_ms: now_ms() - PENDING_MAX_AGE.as_millis() as u64 - 1,
+        };
+        assert!(!stale.is_fresh(), "过了期限就不该再报");
+    }
+
+    #[test]
+    fn a_ticket_from_the_future_is_still_trusted() {
+        // 机器时间被改过（对时、装完双系统）之后，时间戳可能落在未来。
+        // 那时候拿它当「过期」丢掉，等于把一次真的崩溃吞了。
+        let dir = crate::testutil::fresh_dir("modissue-future");
+        let ahead = Pending {
+            run_dir: dir.to_path_buf(),
+            started_ms: now_ms() + 60_000,
+        };
+        assert!(ahead.is_fresh());
+    }
+
+    /// 当前毫秒时间戳。
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
     }
 }

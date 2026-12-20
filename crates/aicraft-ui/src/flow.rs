@@ -37,21 +37,24 @@ pub fn row(ui: &mut egui::Ui, text: &str, picked: bool, last: bool) -> bool {
 
     // 选中 / 悬停的底色上下各让出 3px：行与行之间有线，色块顶到线会显得糊。
     let boxed = rect.shrink2(egui::vec2(0.0, 3.0));
+    let hot = theme::hover_t(
+        ui.ctx(),
+        response.id.with("hover"),
+        !picked && response.hovered(),
+    );
     let fill = if picked {
         theme::accent_soft()
-    } else if response.hovered() {
-        theme::CARD_HOVER
     } else {
-        egui::Color32::TRANSPARENT
+        theme::hover_fill(egui::Color32::TRANSPARENT, theme::CARD_HOVER, hot)
     };
     if fill != egui::Color32::TRANSPARENT {
         ui.painter()
-            .rect_filled(boxed, egui::CornerRadius::same(7), fill);
+            .rect_filled(boxed, egui::CornerRadius::same(theme::RADIUS_CONTROL), fill);
     }
     if picked {
         ui.painter().rect_stroke(
             boxed,
-            egui::CornerRadius::same(7),
+            egui::CornerRadius::same(theme::RADIUS_CONTROL),
             egui::Stroke::new(1.0, theme::accent_fill()),
             egui::StrokeKind::Inside,
         );

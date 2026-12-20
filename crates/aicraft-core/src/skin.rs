@@ -57,14 +57,14 @@ pub fn head_for(
     let url = profile_url(api_root, uuid);
     let response: HttpResponse = http
         .get(&url, &[("Accept", "application/json")])
-        .map_err(|e| format!("查询皮肤失败: {}", e))?;
+        .map_err(|e| format!("查询皮肤失败：{}", e))?;
     if !response.is_success() {
-        return Err(format!("会话服务器返回 {}", response.status));
+        return Err(format!("会话服务器返回状态码 {}", response.status));
     }
     let skin_url = skin_url_from_profile(&response.body)?;
 
     let png_bytes = crate::transport::fetch_bytes(&skin_url)
-        .map_err(|e| format!("下载皮肤失败: {}", e))?;
+        .map_err(|e| format!("下载皮肤失败：{}", e))?;
     let head = head_from_skin_png(&png_bytes)?;
 
     // 缓存写失败不算错：下次再下一遍就是了。
@@ -79,28 +79,41 @@ pub fn head_for(
 
 /// 从档案 JSON 里挖出皮肤地址。
 pub fn skin_url_from_profile(text: &str) -> Result<String, String> {
-    let root = json::parse(text).map_err(|e| format!("档案不是 JSON: {}", e))?;
+    Ok(skin_texture_from_profile(text)?.0)
+}
+
+/// 从档案 JSON 里挖出皮肤地址与手臂模型（`metadata.model == "slim"` 为真）。
+///
+/// 旧调用方只要地址，继续走 [`skin_url_from_profile`]；离线皮肤要按原版
+/// 的手臂粗细落地，所以把 metadata 一起读出来。
+pub fn skin_texture_from_profile(text: &str) -> Result<(String, bool), String> {
+    let root = json::parse(text).map_err(|e| format!("皮肤档案不是合法的 JSON：{}", e))?;
     let properties = root
         .get("properties")
         .and_then(Json::as_array)
-        .ok_or("这个档案里没有签名属性")?;
+        .ok_or("该档案中缺少签名属性")?;
     let textures = properties
         .iter()
         .find(|p| p.get("name").and_then(Json::as_str) == Some("textures"))
         .and_then(|p| p.get("value").and_then(Json::as_str))
-        .ok_or("档案里没有 textures 属性")?;
+        .ok_or("该档案中缺少 textures 属性")?;
 
     let decoded = base64_decode(textures)?;
-    let decoded = String::from_utf8(decoded).map_err(|e| format!("皮肤数据不是文本: {}", e))?;
-    let skin = json::parse(&decoded)
-        .map_err(|e| format!("皮肤数据不是 JSON: {}", e))?
-        .get("textures")
-        .and_then(|t| t.get("SKIN"))
+    let decoded = String::from_utf8(decoded).map_err(|e| format!("皮肤数据不是文本：{}", e))?;
+    let payload = json::parse(&decoded).map_err(|e| format!("皮肤数据不是合法的 JSON：{}", e))?;
+    let texture = payload.get("textures").and_then(|t| t.get("SKIN"));
+    let skin = texture
         .and_then(|s| s.get("url"))
         .and_then(Json::as_str)
-        .ok_or("这个账号没有设置皮肤")?
+        .ok_or("该账号未设置皮肤")?
         .to_string();
-    Ok(skin)
+    let slim = texture
+        .and_then(|s| s.get("metadata"))
+        .and_then(|m| m.get("model"))
+        .and_then(Json::as_str)
+        .map(|model| model.eq_ignore_ascii_case("slim"))
+        .unwrap_or(false);
+    Ok((skin, slim))
 }
 
 /// 原版默认皮肤里那张 8×8 的脸。
@@ -414,7 +427,7 @@ fn upscale_face(face_hex: &str) -> Vec<u8> {
 pub fn head_from_skin_png(data: &[u8]) -> Result<Vec<u8>, String> {
     let image = png::decode(data)?;
     if image.width < 16 || image.height < 16 {
-        return Err(format!("皮肤尺寸不对: {}×{}", image.width, image.height));
+        return Err(format!("皮肤尺寸不正确：{}×{}", image.width, image.height));
     }
     if has_outer_layer(&image) {
         Ok(layered_head(&image))
@@ -571,7 +584,7 @@ fn over(top: [u8; 4], bottom: [u8; 4]) -> [u8; 4] {
 ///
 /// 不用 [`crate::codec::base64url_nopad_decode`]：Mojang 的签名属性用的是
 /// 普通字母表，`+` 和 `/` 在 URL 版本里是非法字符。
-fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let mut acc = 0u32;
     let mut bits = 0u32;
@@ -584,7 +597,7 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
             b'/' => 63,
             b'=' => break,
             b'\r' | b'\n' | b' ' | b'\t' => continue,
-            _ => return Err(format!("皮肤数据里有非法字符: {}", ch as char)),
+            _ => return Err(format!("皮肤数据中包含非法字符：{}", ch as char)),
         } as u32;
         acc = (acc << 6) | value;
         bits += 6;

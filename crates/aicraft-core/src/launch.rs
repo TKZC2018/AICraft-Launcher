@@ -196,6 +196,15 @@ pub struct LaunchConfig {
     /// 这里是我们为了让它跑起来必须加的东西（第三方登录的
     /// `-javaagent:authlib-injector.jar`），不该混进玩家的输入框。
     pub injected_jvm_args: Vec<String>,
+    /// 最后落的一层 JVM 参数，排在 `extra_jvm_args` 之后。
+    ///
+    /// 只放「必须压过玩家手写同名参数」的东西：JVM 对同名的 `-D` 系统属性
+    /// 取后出现的那个。玩家设置里可能写着别的启动器留下的
+    /// `-Dminecraft.api.*.host`（例如 Minecraft Service Proxy 那一套），
+    /// 离线皮肤的本地地址若排在前头就会被它们盖掉；放进这里才能保证
+    /// 最终指向本机。第三方登录的 `-javaagent` 仍留在 `injected_jvm_args`，
+    /// 顺序不受影响。
+    pub override_jvm_args: Vec<String>,
     /// 额外游戏参数。
     pub extra_game_args: Vec<String>,
     /// 游戏窗口宽度（像素）。None 表示交给游戏自己决定。
@@ -228,6 +237,7 @@ impl LaunchConfig {
             java_major: None,
             extra_jvm_args: Vec::new(),
             injected_jvm_args: Vec::new(),
+            override_jvm_args: Vec::new(),
             extra_game_args: Vec::new(),
             window_width: None,
             window_height: None,
@@ -463,6 +473,16 @@ pub fn build_plan(
         ));
     }
 
+    // 控制台输出按 UTF-8 写。启动器会把游戏的 stdout/stderr 接进
+    // `logs/launcher-capture.log`，而 JVM 默认按系统代码页（这台机器上是
+    // GBK）编码 —— 中文提示抄进诊断弹窗就成了一串问号。Java 18 之前这两条
+    // 属性没人认，只是被当成普通系统属性收下，不影响启动。
+    for key in ["-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"] {
+        if !jvm_args.iter().any(|a| a.starts_with(key.split('=').next().unwrap_or(key))) {
+            jvm_args.push(key.to_string());
+        }
+    }
+
     // 确保 classpath 一定被传入：若清单没给 -cp，补上
     if !jvm_args.iter().any(|a| a == "-cp" || a == "-classpath") {
         jvm_args.push("-cp".to_string());
@@ -481,6 +501,8 @@ pub fn build_plan(
 
     jvm_args.extend(config.injected_jvm_args.iter().cloned());
     jvm_args.extend(config.extra_jvm_args.iter().cloned());
+    // 最后一层：排在玩家手写参数之后，压过同名的 `-D`（见 `override_jvm_args`）。
+    jvm_args.extend(config.override_jvm_args.iter().cloned());
 
     // 到这里 jvm_args 已经定型，可以反推出原生库该落在哪个目录。
     let natives_dir = library_path_dir(&jvm_args, config);
@@ -1099,5 +1121,137 @@ mod tests {
         let s = plan.classpath_string();
         let sep = if cfg!(windows) { ';' } else { ':' };
         assert!(s.contains(sep), "classpath 应含分隔符 {:?}: {}", sep, s);
+    }
+
+    /// 玩家手写的 `-Dminecraft.api.*.host`（例如 MSP 那一套）排在前面，
+    /// 启动器为离线皮肤注入的本地地址必须排在它们之后：JVM 对同名 `-D`
+    /// 取后出现的那个，排在前面等于没注入。
+    #[test]
+    fn offline_skin_api_hosts_override_the_players_own_microsoft_api_hosts() {
+        let version = simple_version();
+        let account = Account::offline("A");
+        let msp = [
+            "-Dminecraft.api.auth.host=https://auth.msp.fallenbreath.me",
+            "-Dminecraft.api.account.host=https://account.msp.fallenbreath.me",
+            "-Dminecraft.api.session.host=https://session.msp.fallenbreath.me",
+            "-Dminecraft.api.services.host=https://services.msp.fallenbreath.me",
+            "-Dminecraft.api.profiles.host=https://profiles.msp.fallenbreath.me",
+            "-Dminecraft.api.discovery.host=https://discovery.msp.fallenbreath.me/minecraft/client",
+        ];
+        let local = "http://127.0.0.1:7896";
+        let ours = crate::offline_skin::api_host_args("26.3", local).unwrap();
+        assert_eq!(ours.len(), 1, "26.3 只给 discovery.host");
+        assert_eq!(
+            ours[0],
+            "-Dminecraft.api.discovery.host=http://127.0.0.1:7896/minecraft/client"
+        );
+
+        let mut cfg = LaunchConfig::new("C:\\\\mc");
+        cfg.injected_jvm_args
+            .push("-javaagent:authlib-injector.jar=http://example.invalid".to_string());
+        cfg.extra_jvm_args = msp.iter().map(|s| s.to_string()).collect();
+        cfg.override_jvm_args = ours.clone();
+        let plan = build_plan(&version, &account, &cfg);
+
+        // 同名键取最后出现的那一个，必须是我们注入的本地地址。
+        let key = "-Dminecraft.api.discovery.host=";
+        let effective = plan
+            .jvm_args
+            .iter()
+            .rev()
+            .find(|a| a.starts_with(key))
+            .unwrap();
+        assert_eq!(effective, &ours[0]);
+        let ours_at = plan.jvm_args.iter().position(|a| a == effective).unwrap();
+        let theirs_at = plan.jvm_args.iter().position(|a| a == msp[5]).unwrap();
+        assert!(theirs_at < ours_at, "本地地址必须排在玩家手写参数之后");
+        // 到真正交给进程的 argv 里也仍是玩家参数在前、本地地址在后、主类之前。
+        let argv = plan.to_argv();
+        let player_at = argv.iter().position(|a| a == msp[5]).unwrap();
+        let local_at = argv.iter().position(|a| a == &ours[0]).unwrap();
+        let main_at = argv
+            .iter()
+            .position(|a| a == "net.minecraft.client.main.Main")
+            .unwrap();
+        assert!(player_at < local_at && local_at < main_at);
+
+        // 玩家手写的其它 msp 参数原样保留，一个不删。
+        for arg in &msp[..5] {
+            assert!(plan.jvm_args.iter().any(|a| a == arg));
+        }
+        // 第三方登录的 -javaagent 仍在玩家参数之前，顺序不受影响。
+        let agent_at = plan
+            .jvm_args
+            .iter()
+            .position(|a| a.starts_with("-javaagent:authlib-injector.jar="))
+            .unwrap();
+        assert!(agent_at < theirs_at);
+    }
+
+    /// 1.16.4~1.20.1 这一段：本地成套覆盖 auth/account/session/services；
+    /// 玩家残留的 profiles.host 旧版本不认，原样留着也无害。
+    #[test]
+    fn on_old_bands_the_complete_local_set_is_the_last_word_and_extra_args_survive() {
+        let version = simple_version();
+        let mut cfg = LaunchConfig::new("C:\\\\mc");
+        cfg.extra_jvm_args = vec![
+            "-Dminecraft.api.auth.host=https://auth.msp.fallenbreath.me".to_string(),
+            "-Dminecraft.api.account.host=https://account.msp.fallenbreath.me".to_string(),
+            "-Dminecraft.api.session.host=https://session.msp.fallenbreath.me".to_string(),
+            "-Dminecraft.api.services.host=https://services.msp.fallenbreath.me".to_string(),
+            "-Dminecraft.api.profiles.host=https://profiles.msp.fallenbreath.me".to_string(),
+            "-Dfoo=bar".to_string(),
+        ];
+        let local = "http://127.0.0.1:7896";
+        cfg.override_jvm_args = crate::offline_skin::api_host_args("1.19.2", local).unwrap();
+        let plan = build_plan(&version, &Account::offline("A"), &cfg);
+        let effective = |key: &str| {
+            plan.jvm_args
+                .iter()
+                .rev()
+                .find(|a| a.starts_with(key))
+                .cloned()
+        };
+        for key in ["auth", "account", "session", "services"] {
+            assert_eq!(
+                effective(&format!("-Dminecraft.api.{}.host=", key)),
+                Some(format!("-Dminecraft.api.{}.host={}", key, local)),
+                "{} 必须由本地地址压过玩家手写值",
+                key
+            );
+        }
+        // 该版本段不认识的 profiles 留给玩家，原样保留，我们不多加。
+        assert_eq!(
+            effective("-Dminecraft.api.profiles.host="),
+            Some("-Dminecraft.api.profiles.host=https://profiles.msp.fallenbreath.me".to_string())
+        );
+        assert!(plan.jvm_args.iter().any(|a| a == "-Dfoo=bar"));
+        // 每段注入的键数是对的：1.19.2 是 4 个，不多不少。
+        let ours = plan
+            .jvm_args
+            .iter()
+            .filter(|a| a.ends_with("=http://127.0.0.1:7896"))
+            .count();
+        assert_eq!(ours, 4);
+    }
+
+    /// 没有离线皮肤这一层时，玩家手写的参数原封不动、不出现任何本地地址。
+    #[test]
+    fn without_an_override_layer_the_players_arguments_are_left_verbatim() {
+        let version = simple_version();
+        let mut cfg = LaunchConfig::new("C:\\\\mc");
+        cfg.extra_jvm_args = vec![
+            "-Dminecraft.api.session.host=https://session.msp.fallenbreath.me".to_string(),
+            "-Dsun.java2d.noddraw=true".to_string(),
+        ];
+        let plan = build_plan(&version, &Account::offline("A"), &cfg);
+        let count = plan
+            .jvm_args
+            .iter()
+            .filter(|a| a.as_str() == "-Dminecraft.api.session.host=https://session.msp.fallenbreath.me")
+            .count();
+        assert_eq!(count, 1);
+        assert!(plan.jvm_args.iter().any(|a| a == "-Dsun.java2d.noddraw=true"));
+        assert!(!plan.jvm_args.iter().any(|a| a.contains("127.0.0.1")));
     }
 }

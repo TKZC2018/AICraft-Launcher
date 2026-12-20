@@ -450,7 +450,7 @@ pub fn plan(req: &UpgradeRequest<'_>, on_log: &mut dyn FnMut(&str)) -> Result<Up
                 filename: check.filename,
                 title: check.title,
                 carried_over: false,
-                reason: format!("{} 上没有可用版本，未迁移", to_game_version),
+                reason: format!("{} 上没有可用版本，未予迁移", to_game_version),
             });
             continue;
         }
@@ -459,7 +459,7 @@ pub fn plan(req: &UpgradeRequest<'_>, on_log: &mut dyn FnMut(&str)) -> Result<Up
                 filename: check.filename.clone(),
                 title: None,
                 carried_over: true,
-                reason: "无法识别该模组，已原样迁移；它在新版本上可能无法运行".to_string(),
+                reason: "无法识别该模组，已原样迁移；该模组在新版本上可能无法运行".to_string(),
             });
         }
         if let Some(latest) = check.latest {
@@ -567,7 +567,7 @@ fn run_steps(
         on_log(&format!("{} 已安装，本次跳过", plan.to_game_version));
     } else {
         on_progress(UpgradeProgress::Stage(format!(
-            "安装 Minecraft {}",
+            "正在安装 Minecraft {}",
             plan.to_game_version
         )));
         install_base(plan, config, on_progress, on_log)?;
@@ -579,7 +579,7 @@ fn run_steps(
     // 二、加载器
     if let Some(loader_plan) = &plan.loader {
         on_progress(UpgradeProgress::Stage(format!(
-            "安装 {} {}",
+            "正在安装 {} {}",
             loader_plan.kind.label(),
             loader_plan.to
         )));
@@ -594,8 +594,8 @@ fn run_steps(
     // 先把这个实例的目录骨架建出来。底座与加载器都会建，但「底座早就装过」
     // 那条路一个文件都不落，不建目录就没地方复制。
     instance::ensure_instance(&plan.game_dir, &plan.target_instance)
-        .map_err(|e| format!("建新实例目录失败: {}", e))?;
-    on_progress(UpgradeProgress::Stage("复制存档与配置".to_string()));
+        .map_err(|e| format!("无法创建新实例目录：{}", e))?;
+    on_progress(UpgradeProgress::Stage("正在复制存档与配置".to_string()));
     let (copied, copied_bytes) = copy_all(plan, config, on_progress, on_log)?;
     if config.cancel.is_cancelled() {
         return Err(CANCELLED.to_string());
@@ -805,15 +805,15 @@ fn copy_all(
         } else {
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("建目录失败 {}: {}", parent.display(), e))?;
+                    .map_err(|e| format!("无法创建目录 {}：{}", parent.display(), e))?;
             }
             std::fs::copy(&from, &to)
-                .map_err(|e| format!("复制 {} 失败: {}", from.display(), e))?;
+                .map_err(|e| format!("无法复制 {}：{}", from.display(), e))?;
             sink(&to, item.bytes)?;
         }
     }
     on_log(&format!(
-        "复制了 {} 个文件（{:.1} MB）",
+        "已复制 {} 个文件（{:.1} MB）",
         done,
         bytes as f64 / 1_048_576.0
     ));
@@ -841,7 +841,7 @@ fn update_mods(
             return Err(CANCELLED.to_string());
         }
         on_progress(UpgradeProgress::Stage(format!(
-            "更新模组 {}/{}：{}",
+            "正在更新模组 {}/{}：{}",
             index + 1,
             total,
             item.title.as_deref().unwrap_or(&item.filename)
@@ -1042,7 +1042,7 @@ fn copy_tree<F>(from: &Path, to: &Path, sink: &mut F) -> Result<(), String>
 where
     F: FnMut(&Path, u64) -> Result<(), String>,
 {
-    std::fs::create_dir_all(to).map_err(|e| format!("建目录失败 {}: {}", to.display(), e))?;
+    std::fs::create_dir_all(to).map_err(|e| format!("无法创建目录 {}：{}", to.display(), e))?;
     let Ok(read) = std::fs::read_dir(from) else {
         return Ok(());
     };
@@ -1063,7 +1063,7 @@ where
             copy_tree(&source, &dest, sink)?;
         } else if meta.is_file() {
             std::fs::copy(&source, &dest)
-                .map_err(|e| format!("复制 {} 失败: {}", source.display(), e))?;
+                .map_err(|e| format!("无法复制 {}：{}", source.display(), e))?;
             sink(&dest, meta.len())?;
         }
         // 符号链接之类的一律跳过：复制过去指向的还是原路径，等于没复制。

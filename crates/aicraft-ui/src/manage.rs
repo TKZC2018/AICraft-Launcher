@@ -8,7 +8,6 @@
 //! 让玩家自己去 `versions/<版本>/` 里翻，等于什么都没做。
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use aicraft_core::instance::{self, Item};
 use aicraft_core::loader::{LoaderKind, LoaderVersion};
@@ -17,6 +16,20 @@ use aicraft_core::packexport::ExportFormat;
 use aicraft_core::upgrade::{CopyGroup, CopyItem};
 
 use crate::theme;
+
+/// 管理页左栏的宽度（含左右内边距）。
+///
+/// 比主界面的导航栏（`crate::NAV_WIDTH` = 146）宽 32：这一栏要放版本号、
+/// 带计数的分区名，还有「浏览更多」。两处宽度不同，所以进来时要用
+/// [`theme::NavTween`] 从主界面的宽度过渡过来，不能瞬间跳；栏里的文字
+/// 也在同一条时间轴上淡入，不会一帧就整块换掉。
+const NAV_WIDTH: f32 = 178.0;
+
+/// 管理页左栏进来时的起点形态：和主界面导航一样宽（146）、文字完全透明。
+const NAV_ENTER_FROM: theme::NavShape = theme::NavShape::new(crate::NAV_WIDTH, 0.0);
+
+/// 管理页左栏站定后的形态：本页自己的宽度（178）、文字完全可见。
+const NAV_SETTLED: theme::NavShape = theme::NavShape::new(NAV_WIDTH, 1.0);
 
 /// 「自动选择」到底会选中哪一个 Java。
 ///
@@ -185,6 +198,15 @@ pub enum Action {
         /// 玩家勾中的顶层条目（`mods`、`config`、`saves` …）。
         include: Vec<String>,
     },
+    /// 去资源下载页给这一份实例找模组：装到哪儿、游戏版本、加载器都按它设好。
+    DownloadMods {
+        /// 装进哪个实例（版本目录名）。
+        instance: String,
+        /// 这一份实例挂在哪个原版上。
+        game_version: String,
+        /// 它用的加载器；纯原版没有。
+        loader: Option<LoaderKind>,
+    },
 }
 
 impl Action {
@@ -237,21 +259,141 @@ impl Action {
                 version,
                 include.join("、")
             ),
+            Action::DownloadMods { instance, .. } => {
+                format!("管理页：去给 {} 下载模组", instance)
+            }
             Action::SaveGameConfig(config) => {
                 if config.follow_global {
                     "管理页：游戏设置改为沿用全局".to_string()
                 } else {
                     format!(
-                        "管理页：游戏设置改为单独一套（内存 {} MiB，Java {}）",
+                        "管理页：游戏设置改为单独一套（内存 {} MiB，窗口 {}，Java {}，JVM 调优{}）",
                         config.memory_mb(),
+                        crate::window_choice::text(
+                            config.window_mode,
+                            config.window_width,
+                            config.window_height,
+                        ),
                         match &config.java_path {
                             Some(path) => path.display().to_string(),
                             None => "自动".to_string(),
-                        }
+                        },
+                        if config.tune_jvm { "开启" } else { "关闭" },
                     )
                 }
             }
         }
+    }
+}
+
+/// 「校验资源」全部完整时，页头右侧弹出的那一条短暂提示。
+///
+/// 只记起点时刻；淡入、停留、淡出由 [`verify_toast_frame`] 按已经过去
+/// 多少秒算。重复触发时整块换新，旧计时自然作废。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VerifyToast {
+    /// 起点（egui 秒）。触发时先留空，第一次画的那一帧才用当时的时间钉住 ——
+    /// 后台回报发生在 `poll()` 里，那会儿手里没有时钟，也不该用墙钟去猜。
+    started: Option<f64>,
+}
+
+impl VerifyToast {
+    fn new() -> Self {
+        Self { started: None }
+    }
+
+    /// 已经过去多少秒：第一次问时把起点钉在 `now`，之后不再重设。
+    fn elapsed(&mut self, now: f64) -> f32 {
+        let start = *self.started.get_or_insert(now);
+        (now - start).max(0.0) as f32
+    }
+}
+
+/// 提示淡入时长（秒）。
+const VERIFY_TOAST_IN_SECS: f32 = 0.15;
+/// 提示完全可见的停留时长（秒）。
+const VERIFY_TOAST_HOLD_SECS: f32 = 2.50;
+/// 提示淡出时长（秒）。
+const VERIFY_TOAST_OUT_SECS: f32 = 0.35;
+/// 提示总寿命（秒）：淡入 + 停留 + 淡出 = 3.00 秒。
+const VERIFY_TOAST_SECS: f32 = VERIFY_TOAST_IN_SECS + VERIFY_TOAST_HOLD_SECS + VERIFY_TOAST_OUT_SECS;
+/// 入场时从下方浮上来多少（逻辑像素）。
+const VERIFY_TOAST_RISE_PX: f32 = 6.0;
+/// 提示文字。书面语、简洁明确；失败时走原来的 `verify_prompt` 弹窗，文案不动。
+const VERIFY_TOAST_TEXT: &str = "校验完成，资源完整";
+/// 提示中心相对右侧内容区水平中线向左让多少（逻辑像素）。
+///
+/// 默认 900×620 逻辑像素的窗口（125% 缩放即 1125×775 的截屏）下，右侧内容区
+/// 中线在 x≈539，让 50 后到 x≈489（截屏 ≈611），正落在用户标出的那块空白中间。
+const VERIFY_TOAST_SHIFT_LEFT: f32 = 50.0;
+/// 提示框顶沿相对右侧内容区顶沿往下多少（逻辑像素）。
+///
+/// 提示框高 38（上下内边距 8 + 一行内容 22；含描边，由渲染测试钉住
+/// `[517,53]-[686,91]`）。几何中心因此落在内容区顶沿 + 15 + 19 = +34，
+/// 即 38 + 34 = 72：和「概览」标题中线（67）同一水平行、略低 5px，底沿 91
+/// 正好落到第一张卡片顶沿，不压卡片。
+///
+/// 用 `pivot(CENTER_TOP)` 钉住顶沿，而不按中心对齐：`Area` 的 sizing pass
+/// 量到的尺寸比实际矮 4px，按 CENTER_CENTER 摆会让第一帧下移 2px、下一帧再跳回去；
+/// 钉住上沿后第一帧起位置就是最终位置（横向的宽度在 sizing pass 已量准）。
+/// 真实 900×620 逻辑窗口（125% 缩放即 1125×775 截屏）下中心在逻辑 (489,72)，
+/// 即物理约 (611,90) —— 在玩家红框中心 (601,93.5) 附近；框纵跨物理约 66..114。
+const VERIFY_TOAST_TOP: f32 = 15.0;
+
+/// 提示这一帧的样子：整条的不透明度、相对最终位置还往下偏多少像素、是否可见。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VerifyToastFrame {
+    alpha: f32,
+    rise: f32,
+    visible: bool,
+}
+
+/// 校验完成提示在「已经过去 `elapsed` 秒」这一刻的样子。
+///
+/// - 动画开着：`0..0.15` 三次缓出淡入并从下方 6px 浮到位；`0.15..2.65` 完全可见；
+///   `2.65..3.00` 线性淡出；`>= 3.00`（或负数）不可见。
+/// - 动画关着：显示期间始终 `alpha = 1`、`rise = 0`，不播淡入淡出与位移；
+///   到 3.00 秒同样到期消失。
+fn verify_toast_frame(elapsed: f32, animate: bool) -> VerifyToastFrame {
+    let hidden = VerifyToastFrame {
+        alpha: 0.0,
+        rise: 0.0,
+        visible: false,
+    };
+    if !(0.0..VERIFY_TOAST_SECS).contains(&elapsed) {
+        return hidden;
+    }
+    if !animate {
+        return VerifyToastFrame {
+            alpha: 1.0,
+            rise: 0.0,
+            visible: true,
+        };
+    }
+    if elapsed < VERIFY_TOAST_IN_SECS {
+        let t = elapsed / VERIFY_TOAST_IN_SECS;
+        let rest = 1.0 - t.clamp(0.0, 1.0);
+        let eased = 1.0 - rest * rest * rest;
+        return VerifyToastFrame {
+            alpha: eased,
+            rise: VERIFY_TOAST_RISE_PX * (1.0 - eased),
+            visible: true,
+        };
+    }
+    if elapsed < VERIFY_TOAST_IN_SECS + VERIFY_TOAST_HOLD_SECS {
+        return VerifyToastFrame {
+            alpha: 1.0,
+            rise: 0.0,
+            visible: true,
+        };
+    }
+    let t = ((elapsed - VERIFY_TOAST_IN_SECS - VERIFY_TOAST_HOLD_SECS) / VERIFY_TOAST_OUT_SECS)
+        .clamp(0.0, 1.0);
+    let alpha = 1.0 - t;
+    VerifyToastFrame {
+        alpha,
+        rise: 0.0,
+        visible: alpha > 0.0,
     }
 }
 
@@ -315,6 +457,11 @@ pub struct State {
     pub update_busy: Option<String>,
     /// 更新完留一句结果在标题旁边，不用去翻日志。
     pub update_notice: Option<(String, bool)>,
+    /// 「校验资源」全部完整后的短暂提示；None = 没在显示（或刚过期被清掉）。
+    ///
+    /// 挂在 `State` 上而不是 App 上：它随这份实例的管理页生灭，退出管理页
+    /// 或换到另一份实例时自然不再画；换分栏不会重建 `State`，计时不重置。
+    pub verify_toast: Option<VerifyToast>,
     /// 「全部更新」那张勾选表的草稿；None 表示没开着。
     ///
     /// 里面存的是**勾中的那些 jar 的路径**，不是下标：对话框开着的时候
@@ -356,13 +503,19 @@ pub struct State {
     /// 排队期间有没有请求过滚动。请求过就必须等落定；本来就整张可见的
     /// 那一种当场开，不用白等一帧。
     pub info_scrolled: bool,
-    /// 页头开始横移的时刻；None = 早就落位了。
+    /// 页头开始从上往下落的时刻；None = 早就落位了。
     ///
     /// 进这一页、或者在左栏换了分区，都该重新播一次 —— 换了一栏等于换了
     /// 一页内容，标题和列表一起重来才读得出「这是一份新的东西」。
-    pub head_at: Option<Instant>,
+    pub head_at: Option<theme::Clock>,
     /// 列表逐行进场的起点；None = 这一批早就进场完了。
-    pub reveal_at: Option<Instant>,
+    pub reveal_at: Option<theme::Clock>,
+    /// 左栏从主界面导航的形态（146、文字透明）过渡到本页形态（178、文字完全可见）。
+    ///
+    /// 每次新进管理页都从主界面的 146 起跑（`State::new`），宽出来那 32
+    /// 像素是慢慢长出来的，不是一下子蹦出来的；文字走同一条时钟淡入。
+    /// 换分区、刷新都不重来。
+    pub nav_enter: theme::NavTween,
     /// 是不是从首页那颗齿轮进来的。
     ///
     /// 只影响一件事：左上角「返回」该回到主页还是版本列表。管理页盖住
@@ -418,7 +571,7 @@ pub struct ModInfo {
     pub height: Option<f32>,
     pub links: Links,
     pub veil: crate::launchview::Veil,
-    pub pop_at: Option<Option<Instant>>,
+    pub pop_at: Option<Option<theme::Clock>>,
 }
 
 impl ModInfo {
@@ -565,9 +718,18 @@ fn link_row(ui: &mut egui::Ui, label: &str, url: Option<&str>) -> bool {
             egui::Sense::hover()
         },
     );
+    let hot = theme::hover_t(
+        ui.ctx(),
+        response.id.with("hover"),
+        enabled && (response.hovered() || response.is_pointer_button_down_on()),
+    );
     let painter = ui.painter();
-    if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
-        painter.rect_filled(rect, egui::CornerRadius::same(6), theme::accent_soft());
+    if hot > 0.0 {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(theme::RADIUS_CONTROL),
+            theme::hover_fill(egui::Color32::TRANSPARENT, theme::accent_soft(), hot),
+        );
     }
     painter.text(
         rect.left_center() + egui::vec2(8.0, 0.0),
@@ -582,7 +744,7 @@ fn link_row(ui: &mut egui::Ui, label: &str, url: Option<&str>) -> bool {
     if enabled {
         theme::hand(response).clicked()
     } else {
-        response.on_hover_text("作者没有留下这个地址");
+        response.on_hover_text("作者未提供此地址");
         false
     }
 }
@@ -688,7 +850,8 @@ fn mod_info_popup(ctx: &egui::Context, state: &mut State) -> Option<Action> {
     };
     // 露出来的范围就是卡片自己那一块，不往外扩：扩一点儿，清楚区和糊底之间
     // 就多出一圈「既不是卡片也不是背景」的东西，看着像糊漏了。
-    info.veil.paint_keeping(ctx, info.card, theme::CARD_RADIUS, veil_alpha);
+    info.veil
+        .paint_keeping(ctx, info.card, theme::CARD_RADIUS, veil_alpha);
 
     // 高度要画一帧才量得出来，第一帧先按内容估一个，之后用真实值 ——
     // 否则位置会在第一帧跳到第二帧，看着像气泡自己弹了一下。
@@ -930,12 +1093,12 @@ pub struct UpgradeDraft {
     /// 弹出动画播到哪儿了。外层 None = 还没问过，内层 None = 这一轮演完了。
     ///
     /// 不跟草稿一起出生：糊底要等一帧才抓到，卡片也是那一帧才第一次画出来。
-    pub pop_at: Option<Option<Instant>>,
+    pub pop_at: Option<Option<theme::Clock>>,
     /// 翻页动画的起点：`(从第几页, 到第几页, 什么时候按的)`。
     ///
     /// 留着「到第几页」是为了演完之后还记得方向 —— 抹掉的话，下一次按
     /// 返回箭头会被当成第一次翻页，往左滑。
-    pub slide: Option<(usize, usize, Instant)>,
+    pub slide: Option<(usize, usize, theme::Clock)>,
     /// 弹窗背后那层糊掉的界面。
     pub veil: crate::launchview::Veil,
 }
@@ -1066,6 +1229,26 @@ impl Default for UpgradeDraft {
     }
 }
 impl State {
+    /// 后台回报「校验资源」结束（`problems` 个问题）。
+    ///
+    /// 只有 0 个问题、并且校验的正是当前这份实例时，才在页头弹出成功提示并
+    /// 返回 true。重复校验成功会把提示整个换新：内容与计时都从头开始，
+    /// 旧计时不可能提前关掉新提示。有问题的情况由调用方接着弹原来的
+    /// `verify_prompt` 确认框，这里不出提示，免得两层叠在一起。
+    pub fn notice_verified(&mut self, version: &str, problems: usize) -> bool {
+        if version != self.version {
+            return false;
+        }
+        if problems != 0 {
+            // 另一趟校验发现了问题：原来那条「资源完整」的提示不能再挂着，
+            // 否则会和接下来的确认框说两套话。
+            self.verify_toast = None;
+            return false;
+        }
+        self.verify_toast = Some(VerifyToast::new());
+        true
+    }
+
     pub fn new(game_dir: &Path, version: &str) -> Self {
         let mut state = State {
             version: version.to_string(),
@@ -1095,6 +1278,7 @@ impl State {
             updates: Vec::new(),
             update_busy: None,
             update_notice: None,
+            verify_toast: None,
             update_pick: None,
             game: aicraft_core::instancecfg::load(game_dir, version),
             export: None,
@@ -1107,8 +1291,9 @@ impl State {
             info_pending: None,
             info_rect: None,
             info_scrolled: false,
-            head_at: Some(Instant::now()),
-            reveal_at: Some(Instant::now()),
+            head_at: Some(theme::Clock::new()),
+            reveal_at: Some(theme::Clock::new()),
+            nav_enter: theme::NavTween::starting(NAV_ENTER_FROM, NAV_SETTLED),
             from_home: false,
             more_open: false,
         };
@@ -1158,7 +1343,7 @@ impl State {
         self.info_pending = None;
         self.info_rect = None;
         self.info_scrolled = false;
-        let mods = instance::list_mods(&self.root.join("mods"));
+        let mut mods = instance::list_mods(&self.root.join("mods"));
         // 名字得问 jar 自己：文件名是作者随手起的（`sodium-fabric-0.5.0`），
         // jar 里那句 `"name"` 才是它认的名字。列表每帧都画，所以在这里
         // 一次算完，画的时候只查表。
@@ -1166,6 +1351,13 @@ impl State {
             .iter()
             .map(|item| (item.path.clone(), mod_title(item)))
             .collect();
+        // 模组按名字排，不按修改时间：玩家找的是「那个模组」，不是「最近动过
+        // 的那个」。名字就取上面那张表里的，也就是画在第一行的那串 —— 排出来
+        // 的顺序和眼睛看到的对得上。大小写不计，同名的按路径定序，结果稳定。
+        mods.sort_by_cached_key(|item| {
+            let title = self.mod_titles.get(&item.path).cloned().unwrap_or_default();
+            (title.to_lowercase(), item.path.clone())
+        });
         // 顺手把「还认不出」的那些排给后台：气泡里的 Modrinth 链接要的是
         // 短名，而 jar 里的 id 常常不是它（见 `modslug`）。认过的就不再排，
         // 所以每个 jar 的指纹一辈子只算一次。
@@ -1207,7 +1399,7 @@ impl State {
         }
         // 重扫之后列表是另一批东西了，逐行进场从头再来一遍；标题没换，
         // 页头就不必重播。
-        self.reveal_at = Some(Instant::now());
+        self.reveal_at = Some(theme::Clock::new());
         self.error = None;
     }
 
@@ -1290,9 +1482,9 @@ impl State {
         // 说「你不用动」的行。
         self.updates = list.into_iter().filter(|c| c.is_update()).collect();
         self.update_notice = Some(if self.updates.is_empty() {
-            ("检查完了：模组都是最新的".to_string(), true)
+            ("检查完成：模组均为最新版本".to_string(), true)
         } else {
-            (format!("{} 个模组有新版本", self.updates.len()), true)
+            (format!("{} 个模组存在新版本", self.updates.len()), true)
         });
     }
 
@@ -1328,9 +1520,75 @@ impl State {
     }
 }
 
-/// 左栏最底下那组「浏览更多」：一个可以展开的头，底下两项直接开资源管理器。
+/// 「浏览更多」里的一行。
+struct MoreRow {
+    /// 界面上看得见的那几个字。
+    label: &'static str,
+    /// 要打开的目录；`None` 表示它现在不在盘上 —— 这一行照画，只是灰着。
+    dir: Option<PathBuf>,
+    /// 操作日志里那句话的前半截，后面接目标路径。
+    ///
+    /// 单独写一份而不是拿 `label` 拼：前两项的文案是「游戏日志」/「崩溃日志」，
+    /// 日志里一直写作「打开日志目录」/「打开崩溃日志目录」，那两句已经在玩家
+    /// 的操作日志里出现过，不能因为这次加了新入口就跟着变。
+    audit: &'static str,
+}
+
+/// 「浏览更多」展开之后那五行，从上到下。
 ///
-/// 它不是分区 —— 点这两项不换页，页号还停在原来那一栏上，所以状态跟
+/// 五处都从 `run_dir`（游戏真正写东西的地方）算：隔离实例是 `versions/<名字>`，
+/// 共享模式是 `.minecraft` 根，两边底下都是同一套 `logs/`、`crash-reports/`、
+/// `config/`、`screenshots/`。顺序是「先查问题、再找东西」：日志两项在前
+/// （原来就在那儿），游戏目录、配置文件、游戏截图接在后面。
+///
+/// 只问不建：目录不在就返回 `None`，交给界面灰着。这个函数每帧都会被调一次，
+/// 顺手建目录等于玩家什么都没点，盘上就多出两个空文件夹。
+fn more_rows(run_dir: &Path) -> [MoreRow; 5] {
+    [
+        MoreRow {
+            label: "游戏日志",
+            dir: crate::game_log_dir(run_dir),
+            audit: "管理页：打开日志目录",
+        },
+        MoreRow {
+            label: "崩溃日志",
+            dir: crate::game_crash_dir(run_dir),
+            audit: "管理页：打开崩溃日志目录",
+        },
+        MoreRow {
+            label: "游戏目录",
+            dir: crate::game_root_dir(run_dir),
+            audit: "管理页：打开游戏目录",
+        },
+        MoreRow {
+            label: "配置文件",
+            dir: crate::game_config_dir(run_dir),
+            audit: "管理页：打开配置文件目录",
+        },
+        MoreRow {
+            label: "游戏截图",
+            dir: crate::game_screens_dir(run_dir),
+            audit: "管理页：打开游戏截图目录",
+        },
+    ]
+}
+
+/// 画「浏览更多」里的一行，点着了把目标目录交出去。
+fn folder_row(ui: &mut egui::Ui, row: &MoreRow) -> Option<PathBuf> {
+    let clicked = theme::nav_action_sub(ui, row.label, row.dir.is_some(), true).clicked();
+    // 灰着的时候 `nav_action_sub` 只给 hover 响应，本来点不着；这里再挡一道，
+    // 免得将来换成别的控件之后，`None` 被当成「打开当前目录」。
+    let dir = row.dir.as_ref()?;
+    if !clicked {
+        return None;
+    }
+    aicraft_core::audit::detail(format!("{} {}", row.audit, dir.display()));
+    Some(dir.clone())
+}
+
+/// 左栏最底下那组「浏览更多」：一个可以展开的头，底下五项直接开资源管理器。
+///
+/// 它不是分区 —— 点这几项不换页，页号还停在原来那一栏上，所以状态跟
 /// `section` 分开记（`State::more_open`）。展开 / 收起交给 `CollapsingState`：
 /// 它自带 openness 补间，也会记住上一次完全展开时的高度，逐帧裁出正在长
 /// 出来的那一截，不用自己算。
@@ -1349,11 +1607,16 @@ fn more_group(ui: &mut egui::Ui, state: &mut State, action: &mut Option<Action>)
     // 头像一行：箭头 + 「浏览更多」。整行都能点，不用非得戳中那颗小箭头。
     let (rect, response) =
         ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(8), theme::CARD_HOVER);
+    // 悬停底色 120ms 淡进来，字色也跟着一起走。
+    let hot = theme::hover_t(ui.ctx(), response.id.with("hover"), response.hovered());
+    if hot > 0.0 {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(theme::RADIUS_CONTROL),
+            theme::hover_fill(egui::Color32::TRANSPARENT, theme::CARD_HOVER, hot),
+        );
     }
-    let color = if response.hovered() {
+    let color = if hot > 0.0 {
         theme::accent_strong()
     } else {
         theme::TEXT_WEAK
@@ -1387,27 +1650,22 @@ fn more_group(ui: &mut egui::Ui, state: &mut State, action: &mut Option<Action>)
         state.more_open = !state.more_open;
     }
 
-    // 两处目录都按「游戏真正会写进去的地方」算，跟版本列表那张卡片同一套判断。
+    // 五处目录都按「游戏真正会写进去的地方」算，跟版本列表那张卡片同一套判断。
+    // 每帧现算、不缓存：玩家可能在游戏里刚截了图，切回来这一项就该能点了。
     let run_dir = state.root.clone();
-    let log_dir = crate::game_log_dir(&run_dir);
-    let crash_dir = crate::game_crash_dir(&run_dir);
+    let rows = more_rows(&run_dir);
 
     let running = openness > 0.0;
     if running {
         collapsing.show_body_unindented(ui, |ui| {
             ui.add_space(4.0);
-            if theme::nav_action_sub(ui, "游戏日志", log_dir.is_some(), true).clicked()
-                && let Some(dir) = &log_dir
-            {
-                aicraft_core::audit::detail(format!("管理页：打开日志目录 {}", dir.display()));
-                *action = Some(Action::OpenFolder(dir.clone()));
-            }
-            ui.add_space(2.0);
-            if theme::nav_action_sub(ui, "崩溃日志", crash_dir.is_some(), true).clicked()
-                && let Some(dir) = &crash_dir
-            {
-                aicraft_core::audit::detail(format!("管理页：打开崩溃日志目录 {}", dir.display()));
-                *action = Some(Action::OpenFolder(dir.clone()));
+            for (index, row) in rows.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(2.0);
+                }
+                if let Some(dir) = folder_row(ui, row) {
+                    *action = Some(Action::OpenFolder(dir));
+                }
             }
         });
     } else {
@@ -1415,6 +1673,24 @@ fn more_group(ui: &mut egui::Ui, state: &mut State, action: &mut Option<Action>)
     }
 
     (state.more_open && openness < 1.0) || (!state.more_open && openness > 0.0)
+}
+
+/// 这一帧管理页左栏的形态：新进来的第一帧宽 146（主界面导航的宽度）、
+/// 内容完全透明；之后在 [`theme::NAV_WIDTH_SECS`] 内栏宽长到本页的 178，
+/// 文字同步淡入到完全可见。
+///
+/// 抽出来是为了让测试直接盯住「起点、终点、关动画直接到终态」，
+/// 不用把整页画一遍。
+fn nav_entering_now(state: &mut State, animate: bool, ctx: &egui::Context) -> theme::NavShape {
+    state.nav_enter.shape(animate, ctx)
+}
+
+/// 左栏这一刻的宽度（不推进时钟）。
+///
+/// 离开管理页时主界面导航要从这个宽度接着往回收：若管理页刚进来、还在
+/// 146 → 178 的长途中就被叫回，起点就是此刻的宽度，不会先跳回 178。
+pub(crate) fn nav_width_now(state: &State) -> f32 {
+    state.nav_enter.current().width
 }
 
 /// 画整页。调用方保证当前处于「管理」状态。
@@ -1434,9 +1710,15 @@ pub fn page(
 ) -> Option<Action> {
     let mut action = None;
 
+    // 左栏从主界面导航的宽度（146）过渡到本页的宽度（178）：点进管理页的
+    // 那一瞬，两边的左栏正好一样宽，多出来的 32px 是缓缓长出来的；
+    // 栏里的文字跟着同一条时间轴淡入，不再是下一帧就整块换掉。
+    // 动画关着时直接给终态；演完（或槽本来就是 None）也直接给终态。
+    let nav_in = nav_entering_now(state, settings.animate_ui, ui.ctx());
+
     egui::Panel::left("manage-nav")
-        .exact_size(178.0)
-        // 固定宽度，别让右边缘出现左右调整光标（布局本来就只按 178 算）。
+        .exact_size(nav_in.width)
+        // 固定宽度，别让右边缘出现左右调整光标（布局只按这一帧的宽度算）。
         .resizable(false)
         .show_separator_line(false)
         .frame(
@@ -1445,6 +1727,13 @@ pub fn page(
                 .inner_margin(egui::Margin::symmetric(12, 14)),
         )
         .show(ui, |ui| {
+            // 只淡内容（返回键、标题、版本号、页签、「浏览更多」）：底板是
+            // Panel 的 Frame 在外层 `panel_ui` 上画的，不受这一句影响，
+            // 所以左栏始终是实心的一整块，淡的只是上面的字与控件。
+            // `set_opacity` 只乘颜色、不动交互，淡入期间照样点得到。
+            // 起步帧是 0：字还没画出来（Painter 直接把图形收成 Noop），
+            // 不会出现「先闪一下再淡入」。
+            ui.set_opacity(nav_in.content_alpha);
             // 顶上一行：返回贴左，标题压在中轴上 —— 下面每一行都围着
             // 中轴排，标题要是不在，整列看着就缺了个头。
             //
@@ -1469,8 +1758,7 @@ pub fn page(
                         )),
                         theme::back_button,
                     )
-                    .inner
-                    .on_hover_text("返回上一页");
+                    .inner;
                 if back.clicked() {
                     action = Some(Action::Close);
                 }
@@ -1533,8 +1821,8 @@ pub fn page(
                             state.section = section;
                             // 换了一栏等于换了一页：标题重新从右边进来，列表再一条条
                             // 浮上来。跟「资源下载」切类别时重播页头是同一个道理。
-                            state.head_at = Some(Instant::now());
-                            state.reveal_at = Some(Instant::now());
+                            state.head_at = Some(theme::Clock::new());
+                            state.reveal_at = Some(theme::Clock::new());
                         }
                         ui.add_space(2.0);
                     }
@@ -1555,42 +1843,35 @@ pub fn page(
                 });
         });
 
-    egui::CentralPanel::default()
+    let central = egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
                 .fill(theme::bg_bottom())
                 .inner_margin(egui::Margin::symmetric(22, 18)),
         )
         .show(ui, |ui| {
-            // 页头横移的进度与列表逐行进场各算各的：标题先落位，行再一条条
+            // 页头落位的进度与列表逐行进场各算各的：标题先落位，行再一条条
             // 从下面浮上来，跟「下载版本」那一页是同一个节奏。
-            let head = theme::head_elapsed_with(
-                &mut state.head_at,
-                settings.animate_ui,
-                ui.ctx(),
-                theme::HEAD_TOTAL_SECS,
-            );
-            // 标题与目录整块从右侧滑进来，跟「下载版本」那一页同一个起手式。
-            let slide = theme::slide_progress(head, 0.0, theme::TITLE_SLIDE_SECS);
-            let head_action = theme::title_slide(ui, slide, |ui| header_row(ui, state, busy));
+            let head = theme::head_elapsed(&mut state.head_at, settings.animate_ui, ui.ctx());
+            // 这一页没有卡片，只挪那行字本身。
+            let drop = theme::drop_progress(head);
+            let head_action = theme::title_drop(ui, drop, |ui| header_row(ui, state, busy));
             if let Some(next) = head_action {
                 action = Some(next);
             }
             ui.add_space(10.0);
-            let reveal = if state.section.has_files() {
-                theme::row_reveal_elapsed(
-                    &mut state.reveal_at,
-                    settings.animate_ui,
-                    ui.ctx(),
-                    theme::ROW_REVEAL_DELAY,
-                )
-            } else {
-                None
-            };
+            // 每一栏的内容都排队进场：文件列表逐行浮上来，概览和游戏设置的
+            // 卡片也按同样的节奏一张张浮上来，不再是标题落完、底下直接砸在眼前。
+            let reveal = theme::row_reveal_elapsed(
+                &mut state.reveal_at,
+                settings.animate_ui,
+                ui.ctx(),
+                theme::ROW_REVEAL_DELAY,
+            );
 
             match state.section {
                 Section::Loader => {
-                    if let Some(next) = loader_section(ui, state, game_dir, busy) {
+                    if let Some(next) = loader_section(ui, state, game_dir, busy, reveal) {
                         action = Some(next);
                     }
                 }
@@ -1602,7 +1883,7 @@ pub fn page(
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if let Some(next) =
-                                game_section(ui, state, game_dir, settings, java, busy)
+                                game_section(ui, state, game_dir, settings, java, busy, reveal)
                             {
                                 action = Some(next);
                             }
@@ -1613,7 +1894,7 @@ pub fn page(
                         ui,
                         state,
                         &state.mods.clone(),
-                        "还没有模组。把 .jar 丢进这个文件夹就会出现在这里。",
+                        "尚无模组。将 .jar 文件放入此文件夹后即会显示在此处。",
                         icons,
                         Rows {
                             look: Look::Mod,
@@ -1629,7 +1910,7 @@ pub fn page(
                         ui,
                         state,
                         &state.packs.clone(),
-                        "还没有资源包。把 .zip 或解压开的文件夹丢进这个文件夹就会出现在这里。",
+                        "尚无资源包。将 .zip 文件或解压后的文件夹放入此文件夹后即会显示在此处。",
                         icons,
                         Rows {
                             look: Look::Pack,
@@ -1645,7 +1926,7 @@ pub fn page(
                         ui,
                         state,
                         &state.shaderpacks.clone(),
-                        "还没有光影包。把 .zip 或解压开的文件夹丢进这个文件夹，进游戏后在「视频设置 → 光影」里选它。",
+                        "尚无光影包。将 .zip 文件或解压后的文件夹放入此文件夹，进入游戏后在「视频设置 → 光影」中选择。",
                         icons,
                         Rows {
                             look: Look::Shader,
@@ -1661,7 +1942,7 @@ pub fn page(
                         ui,
                         state,
                         &state.saves.clone(),
-                        "还没有存档。进游戏存一次，或者把别人的存档文件夹放进来。",
+                        "尚无存档。在游戏中保存一次，或将其他存档文件夹放入此文件夹。",
                         icons,
                         Rows {
                             look: Look::Save,
@@ -1677,7 +1958,7 @@ pub fn page(
                         ui,
                         state,
                         &state.backups.clone(),
-                        "还没有备份。游戏里存过一次世界之后，备份会出现在这里。",
+                        "尚无备份。在游戏中保存过一次世界后，备份会显示在此处。",
                         icons,
                         Rows {
                             look: Look::Save,
@@ -1709,7 +1990,104 @@ pub fn page(
     if let Some(next) = mod_info_popup(ui.ctx(), state) {
         action = Some(next);
     }
+    // 提示画在所有浮层之后：它不接点击（`interactable(false)`），只负责让人看见。
+    // 位置取右侧内容区（`central.response.rect`）：横向随窗口宽窄自适应，
+    // 纵向贴着内容区顶沿，换分栏时不动。
+    verify_toast(ui.ctx(), &mut state.verify_toast, central.response.rect, settings.animate_ui);
     action
+}
+
+/// 在管理页右侧内容区顶部画出「校验完成，资源完整」提示；返回这一帧是否画了。
+///
+/// 位置固定在右侧内容区的同一处（与「概览」等页标题同一水平行、标题右侧的空白
+/// 处、第一张卡片上方），不随分栏变化。整块是一枚 `Foreground` 层的 `Area`：
+/// `interactable(false)` 让点击与滚轮全部穿过去，不会挡住下面任何按钮；
+/// `pivot(CENTER_TOP)` 让传入坐标就是提示框的上沿中点（位置不随 Area 量到的
+/// 高度变化而上下漂）。
+///
+/// 计时：起点由 [`VerifyToast::elapsed`] 在第一帧钉住，之后不因重画、切分栏而重置；
+/// 到期后把 `toast` 清成 `None`，之后不再建 `Area`、也不再请求重绘。
+fn verify_toast(
+    ctx: &egui::Context,
+    toast: &mut Option<VerifyToast>,
+    anchor: egui::Rect,
+    animate: bool,
+) -> bool {
+    let Some(active) = toast.as_mut() else {
+        return false;
+    };
+    let now = ctx.input(|i| i.time);
+    let elapsed = active.elapsed(now);
+    let frame = verify_toast_frame(elapsed, animate);
+    if !frame.visible {
+        *toast = None;
+        return false;
+    }
+    // 重绘驱动：动画开着时每帧都要醒着（淡入、停留后按时淡出）；
+    // 关着动画时只在到期那一刻叫醒一次，不必空转。
+    if animate {
+        ctx.request_repaint();
+    } else {
+        let left = (VERIFY_TOAST_SECS - elapsed).max(0.0) as f64;
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
+    let top = egui::pos2(
+        anchor.center().x - VERIFY_TOAST_SHIFT_LEFT,
+        anchor.top() + VERIFY_TOAST_TOP + frame.rise,
+    );
+    egui::Area::new(egui::Id::unique("manage-verify-toast"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .movable(false)
+        .fixed_pos(top)
+        .pivot(egui::Align2::CENTER_TOP)
+        .constrain(true)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_opacity(frame.alpha);
+            egui::Frame::NONE
+                .fill(theme::card_fill())
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 2],
+                    blur: 10,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(14),
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        verify_toast_check(ui);
+                        ui.label(
+                            egui::RichText::new(VERIFY_TOAST_TEXT)
+                                .size(13.0)
+                                .strong()
+                                .color(theme::TEXT),
+                        );
+                    });
+                });
+        });
+    true
+}
+
+/// 提示前那枚小对勾：浅绿圆底 + 强调色的一笔勾。
+///
+/// 自己画而不用「✓」字符：不依赖字体里有没有这个符号，换字体也不会变方框。
+fn verify_toast_check(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let c = rect.center();
+    painter.circle_filled(c, 8.0, theme::accent_soft());
+    painter.add(egui::Shape::line(
+        vec![
+            c + egui::vec2(-3.4, 0.1),
+            c + egui::vec2(-1.0, 2.5),
+            c + egui::vec2(3.6, -2.4),
+        ],
+        egui::Stroke::new(1.7, theme::accent_strong()),
+    ));
 }
 
 /// 每页顶上那一条：标题 + 目录 + 刷新 / 打开文件夹。
@@ -1756,15 +2134,10 @@ fn header_row(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action
                 }
             }
         }
-        if let Some(text) = &state.update_busy {
-            ui.add_space(8.0);
-            ui.spinner();
-            ui.label(
-                egui::RichText::new(text)
-                    .size(11.0)
-                    .color(theme::accent_strong()),
-            );
-        } else if let Some((text, ok)) = &state.update_notice {
+        // 进行中的检查/更新不再在页头画内联转圈与文字：进度与速度由悬浮任务窗口
+        // （最小化后是左下角徽标）呈现，页头只在有结果/取消提示时显示一行 `update_notice`。
+        // `state.update_busy` 仍保留，用来禁用「检查更新 / 全部更新」并在收尾时清空。
+        if let Some((text, ok)) = &state.update_notice {
             ui.add_space(8.0);
             ui.label(egui::RichText::new(text).size(11.0).color(if *ok {
                 theme::accent_strong()
@@ -1774,9 +2147,7 @@ fn header_row(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if state.section.has_files()
-                && theme::small_ghost_button(ui, "打开文件夹", !busy, 92.0)
-                    .on_hover_text("在资源管理器里打开这个目录")
-                    .clicked()
+                && theme::small_ghost_button(ui, "打开文件夹", !busy, 92.0).clicked()
             {
                 action = Some(Action::OpenFolder(section_dir(state, state.section)));
             }
@@ -1786,18 +2157,25 @@ fn header_row(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action
             if state.section == Section::Mods {
                 let can_check = !busy && state.update_busy.is_none() && !state.mods.is_empty();
                 ui.add_space(6.0);
-                if theme::small_ghost_button(ui, "检查更新", can_check, 80.0)
-                    .on_hover_text("按文件指纹去 Modrinth 问一遍有没有新版本")
-                    .clicked()
+                if theme::small_ghost_button(ui, "检查更新", can_check, 80.0).clicked()
                 {
                     action = Some(Action::CheckUpdates);
+                }
+                // 找新模组和查更新是两件事：这颗键把玩家送去资源下载页，
+                // 那一页的「安装到 / 版本 / 加载器」都按这一份实例预先设好。
+                ui.add_space(6.0);
+                if theme::small_ghost_button(ui, "下载模组", !busy, 80.0).clicked()
+                {
+                    action = Some(Action::DownloadMods {
+                        instance: state.version.clone(),
+                        game_version: state.mc_version.clone(),
+                        loader: state.loader.as_ref().map(|(kind, _)| *kind),
+                    });
                 }
                 if !state.updates.is_empty() {
                     ui.add_space(6.0);
                     let label = format!("全部更新（{}）", state.updates.len());
-                    if theme::small_ghost_button(ui, &label, can_check, 104.0)
-                        .on_hover_text("先挑一挑，再一个个换成新版本")
-                        .clicked()
+                    if theme::small_ghost_button(ui, &label, can_check, 104.0).clicked()
                     {
                         // 默认全勾上：既然按了「全部更新」，多半就是想全要；
                         // 不想动的那几个当场取消勾选就行。
@@ -1818,7 +2196,7 @@ fn header_row(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action
         );
         if state.shared {
             ui.label(
-                egui::RichText::new("这个版本是共享目录：这里的文件由 .minecraft 根目录共用，改动会影响所有共享版本。")
+                egui::RichText::new("此版本使用共享目录：这里的文件与 .minecraft 根目录共用，改动会影响所有共享版本。")
                     .size(10.5)
                     .color(theme::WARN),
             );
@@ -1868,15 +2246,19 @@ fn icon_slot(ui: &mut egui::Ui, icons: &mut crate::icons::Cache, key: &str, read
     match (ready, icons.texture(key)) {
         (true, Some(texture)) => {
             egui::Image::from_texture(texture)
-                .corner_radius(egui::CornerRadius::same(9))
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
                 .paint_at(ui, rect);
         }
         _ => {
             let painter = ui.painter();
-            painter.rect_filled(rect, egui::CornerRadius::same(9), theme::BG_BOTTOM);
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                theme::BG_BOTTOM,
+            );
             painter.rect_stroke(
                 rect,
-                egui::CornerRadius::same(9),
+                egui::CornerRadius::same(theme::RADIUS_CONTROL),
                 egui::Stroke::new(1.0, theme::BORDER),
                 egui::StrokeKind::Inside,
             );
@@ -2005,6 +2387,14 @@ fn mod_title(item: &Item) -> String {
     }
 }
 
+/// 调试用：`AICRAFT_MANAGE_SCROLL=<像素>`，没设就返回 None（照常让人滚）。
+fn debug_scroll_offset() -> Option<f32> {
+    std::env::var("AICRAFT_MANAGE_SCROLL")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| *v > 0.0)
+}
+
 fn item_list(
     ui: &mut egui::Ui,
     state: &mut State,
@@ -2028,9 +2418,18 @@ fn item_list(
     }
 
     let dir = state.root.join(sub_dir_name(state.section));
-    egui::ScrollArea::vertical()
+    // 滚动条往右沿外面长，不压在卡片上（见 `theme::scroll_outside`）。
+    theme::scroll_outside(ui);
+    let mut area = egui::ScrollArea::vertical()
         .id_salt("manage-list")
-        .max_height((ui.available_height() - 8.0).max(160.0))
+        .max_height((ui.available_height() - 8.0).max(160.0));
+    // 调试用：`AICRAFT_MANAGE_SCROLL=<像素>` 把列表钉在那个滚动位置上。
+    // 截「视口上沿把卡片切成什么样」时不必真去滚鼠标 —— 静图上滚轮
+    // 不好复现，位置一飘截图就对不上了。
+    if let Some(offset) = debug_scroll_offset() {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let list_out = area
         .show(ui, |ui| {
             // 滚动区真正看得见的那一块。要点开某一行的气泡时，得先确认
             // 那张卡整张都在这块里面 —— 露出来的区域要跟卡片严丝合缝。
@@ -2138,12 +2537,12 @@ fn item_list(
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "{} → {}",
-                                        check.current.as_deref().unwrap_or("现在这版"),
+                                        check.current.as_deref().unwrap_or("当前版本"),
                                         check
                                             .latest
                                             .as_ref()
                                             .map(|l| l.version_number.as_str())
-                                            .unwrap_or("新版")
+                                            .unwrap_or("最新版本")
                                     ))
                                     .size(10.5)
                                     .color(theme::accent_strong()),
@@ -2170,9 +2569,9 @@ fn item_list(
                                     )
                                     .inner
                                     .on_hover_text(if disabled {
-                                        "启用：改名去掉 .disabled，游戏下次启动就会加载它"
+                                        "启用：重命名去除 .disabled 后缀，游戏下次启动时会加载"
                                     } else {
-                                        "停用：改名加上 .disabled，文件原样留在 mods/ 里"
+                                        "停用：重命名添加 .disabled 后缀，文件仍保留在 mods/ 目录中"
                                     });
                                 if toggle.clicked() && !busy {
                                     action = Some(Action::ToggleMod {
@@ -2267,6 +2666,8 @@ fn item_list(
                 ui.add_space(6.0);
             }
         });
+    // 这一页原先连渐变都没垫：卡片滚到边上是被一刀平切的，补上渐变遮一下。
+    theme::fade_scrolled(ui, &list_out);
     let _ = dir;
     action
 }
@@ -2310,8 +2711,11 @@ fn loader_section(
     state: &mut State,
     game_dir: &Path,
     busy: bool,
+    reveal: Option<f32>,
 ) -> Option<Action> {
     let mut action = None;
+    // 这一页的卡片按自己的出场次序排队，跟文件列表的行号是同一个意思。
+    let mut index = 0usize;
 
     // 从整合包导入的实例：游戏版本与加载器种类都锁住。
     // 包里那一套组合是打包的人验过的，换掉之后模组大概率当场报错，
@@ -2319,49 +2723,52 @@ fn loader_section(
     // 加载器版本仍然可以换（同一种加载器内的版本更替不影响包的兼容性）。
     let from_pack = state.game.from_pack;
 
-    theme::card().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("Minecraft {}", state.mc_version))
-                    .size(12.5)
-                    .color(theme::TEXT),
-            );
-            // 加载器是谁：版本列表那一行只画了一枚形状，这儿补上名字。
-            if let Some((kind, version)) = state.loader.clone() {
-                ui.add_space(6.0);
-                theme::chip_loader(ui, Some(kind), &format!("{} {}", kind.label(), version));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if from_pack {
-                    theme::chip(ui, "整合包锁定");
-                } else if theme::small_ghost_button(ui, "更换", !busy, 58.0).clicked() {
-                    state.change_game = Some(ChangeGameDraft::new(&state.mc_version));
+    theme::reveal_row(ui, index, reveal, |ui| {
+        theme::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Minecraft {}", state.mc_version))
+                        .size(12.5)
+                        .color(theme::TEXT),
+                );
+                // 加载器是谁：版本列表那一行只画了一枚形状，这儿补上名字。
+                if let Some((kind, version)) = state.loader.clone() {
+                    ui.add_space(6.0);
+                    theme::chip_loader(ui, Some(kind), &format!("{} {}", kind.label(), version));
                 }
-                ui.add_space(6.0);
-                // 版本列表那一行原来挂着「校验资源」，详情卡片撤掉之后
-                // 这个动作归到「概览」：它管的正是这一份实例整体完不完整。
-                if theme::small_ghost_button(ui, "校验资源", !busy, 76.0).clicked()
-                {
-                    action = Some(Action::VerifyResources);
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if from_pack {
+                        theme::chip(ui, "整合包锁定");
+                    } else if theme::small_ghost_button(ui, "更换", !busy, 58.0).clicked() {
+                        state.change_game = Some(ChangeGameDraft::new(&state.mc_version));
+                    }
+                    ui.add_space(6.0);
+                    // 版本列表那一行原来挂着「校验资源」，详情卡片撤掉之后
+                    // 这个动作归到「概览」：它管的正是这一份实例整体完不完整。
+                    if theme::small_ghost_button(ui, "校验资源", !busy, 76.0).clicked()
+                    {
+                        action = Some(Action::VerifyResources);
+                    }
+                });
             });
-        });
-        ui.add_space(2.0);
-        // 副标题给的是这一份实例的目录：玩家想加模组、找存档、改配置，
-        // 最终都要落到这个路径上，写出来比「现在用 Fabric x.y」有用。
-        // 加载器是谁，下面三张卡片已经说得更清楚了。
-        let path_text = state.version_path.display().to_string();
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(&path_text)
-                    .size(11.0)
-                    .color(theme::TEXT_WEAK),
+            ui.add_space(2.0);
+            // 副标题给的是这一份实例的目录：玩家想加模组、找存档、改配置，
+            // 最终都要落到这个路径上，写出来比「现在用 Fabric x.y」有用。
+            // 加载器是谁，下面三张卡片已经说得更清楚了。
+            let path_text = state.version_path.display().to_string();
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&path_text)
+                        .size(11.0)
+                        .color(theme::TEXT_WEAK),
+                )
+                .truncate(),
             )
-            .truncate(),
-        )
-        .on_hover_text(path_text);
+            .on_hover_text(path_text);
+        });
     });
+    index += 1;
     ui.add_space(10.0);
 
     // 只在真的缺底座时出现：清单里写着父版本，盘上却没有那个目录。
@@ -2369,48 +2776,50 @@ fn loader_section(
     // 压平之后它自己就是完整的，连底座都不用装。
     if let Some(parent) = state.missing_parent.clone() {
         let mut flatten = false;
-        theme::card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            // 按钮就贴着标题放，不用右对齐：内容区一旦比窗口宽，
-            // 右对齐会把按钮顶到可视范围之外（这一页的卡片本来就容易溢出）。
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("缺底座：{}", parent))
-                        .size(12.5)
-                        .color(theme::WARN),
+        theme::reveal_row(ui, index, reveal, |ui| {
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                // 按钮就贴着标题放，不用右对齐：内容区一旦比窗口宽，
+                // 右对齐会把按钮顶到可视范围之外（这一页的卡片本来就容易溢出）。
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("缺少前置版本：{}", parent))
+                            .size(12.5)
+                            .color(theme::WARN),
+                    );
+                    ui.add_space(10.0);
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("压平"))
+                        .clicked()
+                    {
+                        flatten = true;
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "清单声明它建立在 {} 之上，但 versions/{} 目录不存在，因此当前无法启动。",
+                            parent, parent
+                        ))
+                        .size(10.5)
+                        .color(theme::TEXT_WEAK),
+                    )
+                    .wrap(),
                 );
-                ui.add_space(10.0);
-                if ui
-                    .add_enabled(!busy, egui::Button::new("压平"))
-                    .on_hover_text("把继承链合并进这一份清单，实例里的东西不动")
-                    .clicked()
-                {
-                    flatten = true;
-                }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "压平会将 {} 的内容合并进当前清单，之后无需安装它即可启动。",
+                            parent
+                        ))
+                        .size(10.5)
+                        .color(theme::TEXT_WEAK),
+                    )
+                    .wrap(),
+                );
             });
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!(
-                        "这份清单说它建立在 {} 上，但 versions/{} 不在盘上，所以现在启动不了。",
-                        parent, parent
-                    ))
-                    .size(10.5)
-                    .color(theme::TEXT_WEAK),
-                )
-                .wrap(),
-            );
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!(
-                        "压平会把 {} 的内容合并进来，之后不用装它也能启动。",
-                        parent
-                    ))
-                    .size(10.5)
-                    .color(theme::TEXT_WEAK),
-                )
-                .wrap(),
-            );
         });
+        index += 1;
         ui.add_space(10.0);
         if flatten {
             // 立刻交出去：下面的加载器列表还可能再发一次「取版本列表」，
@@ -2430,143 +2839,146 @@ fn loader_section(
         let mut toggled = false;
         let mut chosen: Option<String> = None;
 
-        theme::card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                // 图标排在名字前面：三家的名字头两个字母一模一样，
-                // 一列排下来光读字很难分，有个形状先落进眼睛里。
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-                theme::loader_glyph(ui, icon_rect, Some(kind));
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(kind.label())
-                        .size(13.5)
-                        .strong()
-                        .color(if blocked {
-                            theme::TEXT_FAINT
+        theme::reveal_row(ui, index, reveal, |ui| {
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    // 图标排在名字前面：三家的名字头两个字母一模一样，
+                    // 一列排下来光读字很难分，有个形状先落进眼睛里。
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                    theme::loader_glyph(ui, icon_rect, Some(kind));
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(kind.label())
+                            .size(13.5)
+                            .strong()
+                            .color(if blocked {
+                                theme::TEXT_FAINT
+                            } else {
+                                theme::TEXT
+                            }),
+                    );
+                    ui.add_space(8.0);
+                    match &installed {
+                        Some((k, version)) if *k == kind => {
+                            theme::chip(ui, "已安装");
+                            ui.label(
+                                egui::RichText::new(version)
+                                    .size(11.5)
+                                    .color(theme::TEXT_WEAK),
+                            );
+                        }
+                        Some((k, version)) => {
+                            ui.label(
+                                egui::RichText::new(if locked {
+                                    // 锁住时换个说法：不是「换了会怎样」，而是「不给换」。
+                                    format!("整合包已锁定 {}，仅可更换其版本", k.label())
+                                } else {
+                                    format!("安装此项将替换现有的 {} {}", k.label(), version)
+                                })
+                                .size(11.0)
+                                .color(if locked { theme::TEXT_FAINT } else { theme::WARN }),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new("可安装")
+                                    .size(11.0)
+                                    .color(theme::accent_strong()),
+                            );
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let chevron = theme::chevron_button(ui, open, !busy && !locked);
+                        // 锁定这件事不说清，玩家只会以为箭头坏了。
+                        let chevron = if locked {
+                            chevron.on_hover_text("此实例由整合包导入，加载器种类已锁定")
                         } else {
-                            theme::TEXT
-                        }),
-                );
+                            chevron
+                        };
+                        if chevron.clicked() {
+                            toggled = true;
+                        }
+                    });
+                });
+
+                if !open {
+                    return;
+                }
+
                 ui.add_space(8.0);
-                match &installed {
-                    Some((k, version)) if *k == kind => {
-                        theme::chip(ui, "已安装");
+                if state.loader_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
                         ui.label(
-                            egui::RichText::new(version)
-                                .size(11.5)
+                            egui::RichText::new(format!("正在获取 {} 的版本列表…", kind.label()))
+                                .size(11.0)
                                 .color(theme::TEXT_WEAK),
                         );
-                    }
-                    Some((k, version)) => {
-                        ui.label(
-                            egui::RichText::new(if locked {
-                                // 锁住时换个说法：不是「换了会怎样」，而是「不给换」。
-                                format!("整合包锁住了 {}，只能换它的版本", k.label())
-                            } else {
-                                format!("换成这个会替掉 {} {}", k.label(), version)
-                            })
-                            .size(11.0)
-                            .color(if locked { theme::TEXT_FAINT } else { theme::WARN }),
-                        );
-                    }
-                    None => {
-                        ui.label(
-                            egui::RichText::new("可安装")
-                                .size(11.0)
-                                .color(theme::accent_strong()),
-                        );
-                    }
+                    });
+                    return;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let chevron = theme::chevron_button(ui, open, !busy && !locked);
-                    // 锁定这件事不说清，玩家只会以为箭头坏了。
-                    let chevron = if locked {
-                        chevron.on_hover_text("这份实例是从整合包导入的，加载器种类锁住了")
-                    } else {
-                        chevron
-                    };
-                    if chevron.clicked() {
-                        toggled = true;
-                    }
-                });
-            });
-
-            if !open {
-                return;
-            }
-
-            ui.add_space(8.0);
-            if state.loader_loading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
+                if let Some(err) = &state.loader_error {
                     ui.label(
-                        egui::RichText::new(format!("正在要 {} 的版本列表…", kind.label()))
+                        egui::RichText::new(format!("未能获取版本列表：{}", err))
                             .size(11.0)
-                            .color(theme::TEXT_WEAK),
+                            .color(theme::DANGER),
                     );
-                });
-                return;
-            }
-            if let Some(err) = &state.loader_error {
-                ui.label(
-                    egui::RichText::new(format!("没拿到列表：{}", err))
-                        .size(11.0)
-                        .color(theme::DANGER),
-                );
-                return;
-            }
-            if state.loader_versions.is_empty() {
-                return;
-            }
-            let current = installed
-                .as_ref()
-                .filter(|(k, _)| *k == kind)
-                .map(|(_, version)| version.clone());
-            let versions = state.loader_versions.clone();
-            egui::ScrollArea::vertical()
-                .id_salt("manage-loader-list")
-                .max_height(168.0)
-                .show(ui, |ui| {
-                    for lv in versions {
-                        let is_current = current.as_deref() == Some(lv.version.as_str());
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&lv.version).size(12.0).color(
-                                if is_current {
-                                    theme::accent_strong()
-                                } else {
-                                    theme::TEXT
-                                },
-                            ));
-                            if is_current {
-                                theme::chip(ui, "当前");
-                            } else if !lv.stable {
-                                theme::chip(ui, "预览版");
-                            }
-                            if is_current {
-                                return;
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    // 已经有一个加载器时（不管是同一家换版本，还是换另一家），
-                                    // 这一行的动作都是「切换」；纯原版装第一个才叫「安装」。
-                                    let label = if current.is_some() || blocked {
-                                        "切换"
+                    return;
+                }
+                if state.loader_versions.is_empty() {
+                    return;
+                }
+                let current = installed
+                    .as_ref()
+                    .filter(|(k, _)| *k == kind)
+                    .map(|(_, version)| version.clone());
+                let versions = state.loader_versions.clone();
+                egui::ScrollArea::vertical()
+                    .id_salt("manage-loader-list")
+                    .max_height(168.0)
+                    .show(ui, |ui| {
+                        for lv in versions {
+                            let is_current = current.as_deref() == Some(lv.version.as_str());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&lv.version).size(12.0).color(
+                                    if is_current {
+                                        theme::accent_strong()
                                     } else {
-                                        "安装"
-                                    };
-                                    if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                                        chosen = Some(lv.version.clone());
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                    }
-                });
+                                        theme::TEXT
+                                    },
+                                ));
+                                if is_current {
+                                    theme::chip(ui, "当前");
+                                } else if !lv.stable {
+                                    theme::chip(ui, "预览版");
+                                }
+                                if is_current {
+                                    return;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        // 已经有一个加载器时（不管是同一家换版本，还是换另一家），
+                                        // 这一行的动作都是「切换」；纯原版装第一个才叫「安装」。
+                                        let label = if current.is_some() || blocked {
+                                            "切换"
+                                        } else {
+                                            "安装"
+                                        };
+                                        if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                                            chosen = Some(lv.version.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
         });
+        index += 1;
 
         if toggled {
             if open {
@@ -2598,71 +3010,78 @@ fn loader_section(
     // 「整份实例」的动作收在一张卡里：升级、导出、删除，动辄影响整个目录，
     // 和上面那几个「装哪个加载器」不是一类事。以前它们散在三处（升级按钮在
     // 版本行、导出和删除各占一张卡），一页看下来像三张不同的页面拼起来的。
-    theme::card().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("这一份实例")
-                    .size(12.5)
-                    .color(theme::TEXT),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // 删除排最右、还隔着一颗「导出整合包」：别让它紧贴着主按钮，
-                // 手指从「版本升级」上滑一下不该落到唯一不可逆的那一颗上。
-                if theme::small_danger_button(ui, "删除实例", !busy, 76.0).clicked()
-                {
-                    action = Some(Action::DeleteInstance);
-                }
-                ui.add_space(6.0);
-                let can_export = !busy && state.exporting.is_none();
-                if theme::small_ghost_button(ui, "导出整合包", can_export, 88.0).clicked()
-                {
-                    let rows =
-                        aicraft_core::packexport::catalog(&state.version_path, &state.version);
-                    state.export = Some(ExportDraft::new(&state.version, rows));
-                    state.export_notice = None;
-                }
-                ui.add_space(6.0);
-                // 版本升级：不是把这一份就地改上去，而是复制成一份挂在更高
-                // 版本上的新实例。原地升不可逆，出事只能重装，所以按钮上写的
-                // 是「升级」，做出来的是一份新的。
-                let can_upgrade = !busy && !from_pack;
-                if theme::small_primary_button(ui, "版本升级", can_upgrade, 88.0).clicked()
-                {
-                    state.upgrade = Some(upgrade_draft_for(state, game_dir));
-                }
-            });
-        });
-        if let Some(text) = &state.exporting {
-            ui.add_space(4.0);
+    theme::reveal_row(ui, index, reveal, |ui| {
+        theme::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spinner();
                 ui.label(
-                    egui::RichText::new(text)
-                        .size(11.0)
-                        .color(theme::accent_strong()),
+                    egui::RichText::new("当前实例")
+                        .size(12.5)
+                        .color(theme::TEXT),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 删除排最右、还隔着一颗「导出整合包」：别让它紧贴着主按钮，
+                    // 手指从「版本升级」上滑一下不该落到唯一不可逆的那一颗上。
+                    if theme::small_danger_button(ui, "删除实例", !busy, 76.0).clicked()
+                    {
+                        action = Some(Action::DeleteInstance);
+                    }
+                    ui.add_space(6.0);
+                    let can_export = !busy && state.exporting.is_none();
+                    if theme::small_ghost_button(ui, "导出整合包", can_export, 88.0).clicked()
+                    {
+                        let rows =
+                            aicraft_core::packexport::catalog(&state.version_path, &state.version);
+                        state.export = Some(ExportDraft::new(&state.version, rows));
+                        state.export_notice = None;
+                    }
+                    ui.add_space(6.0);
+                    // 版本升级：不是把这一份就地改上去，而是复制成一份挂在更高
+                    // 版本上的新实例。原地升不可逆，出事只能重装，所以按钮上写的
+                    // 是「升级」，做出来的是一份新的。
+                    let can_upgrade = !busy && !from_pack;
+                    if theme::small_primary_button(ui, "版本升级", can_upgrade, 88.0).clicked()
+                    {
+                        state.upgrade = Some(upgrade_draft_for(state, game_dir));
+                    }
+                });
             });
-        } else if let Some((text, ok)) = &state.export_notice {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(text).size(11.0).color(if *ok {
-                theme::accent_strong()
-            } else {
-                theme::DANGER
-            }));
-        }
+            if let Some(text) = &state.exporting {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(text)
+                            .size(11.0)
+                            .color(theme::accent_strong()),
+                    );
+                });
+            } else if let Some((text, ok)) = &state.export_notice {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(text).size(11.0).color(if *ok {
+                    theme::accent_strong()
+                } else {
+                    theme::DANGER
+                }));
+            }
+        });
     });
+    index += 1;
     ui.add_space(8.0);
 
     // 只在纯原版时留一句说明：装好加载器之后，那几行状态（「已安装」/「会替掉 …」）
     // 已经把该说的都说完了，底下再挂一段小字只会让这一页更啰嗦。
     if action.is_none() && installed.is_none() {
         ui.add_space(2.0);
-        ui.label(
-            egui::RichText::new("这些加载器都建立在同一个原版之上：装好后启动参数会自动带上它们。")
+        theme::reveal_row(ui, index, reveal, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "这些加载器均基于同一个原版版本：安装后启动参数会自动包含它们。",
+                )
                 .size(10.5)
                 .color(theme::TEXT_FAINT),
-        );
+            );
+        });
     }
 
     action
@@ -2681,8 +3100,11 @@ fn game_section(
     settings: &aicraft_core::settings::Settings,
     java: &mut crate::settings::JavaScan,
     busy: bool,
+    reveal: Option<f32>,
 ) -> Option<Action> {
     let mut action = None;
+    // 这一栏的出场次序：先勾选框那一行，再是下面的设置卡片。
+    let mut index = 0usize;
     // 「自动选择」挑谁，取决于这一份版本的清单，两张卡都要用同一个结论。
     let instance = state.version.clone();
     java.start();
@@ -2693,18 +3115,21 @@ fn game_section(
 
     // 勾选框这一行永远在：取消勾选之后要能勾回去。
     let mut toggled = false;
-    ui.horizontal(|ui| {
-        let response = ui.add_enabled(
-            !busy,
-            egui::Checkbox::new(&mut game.follow_global, "沿用全局设置"),
-        );
-        toggled = theme::hand(response).changed();
-        ui.label(
-            egui::RichText::new("关掉之后这一份用自己的 Java、内存和 JVM 参数")
-                .size(10.5)
-                .color(theme::TEXT_WEAK),
-        );
+    theme::reveal_row(ui, index, reveal, |ui| {
+        ui.horizontal(|ui| {
+            let response = ui.add_enabled(
+                !busy,
+                egui::Checkbox::new(&mut game.follow_global, "沿用全局设置"),
+            );
+            toggled = theme::hand(response).changed();
+            ui.label(
+                egui::RichText::new("取消勾选后，此实例使用独立的内存、窗口、Java 与 JVM 参数")
+                    .size(10.5)
+                    .color(theme::TEXT_WEAK),
+            );
+        });
     });
+    index += 1;
     // 勾回去是「不再用自己那一套」这个决定本身，不用再点一次保存：
     // 不落盘的话下次启动还会捡起旧的那份设置，勾选框就成了摆设。
     if toggled && game.follow_global {
@@ -2713,16 +3138,32 @@ fn game_section(
 
     if game.follow_global {
         ui.add_space(10.0);
-        theme::card().show(ui, |ui| {
-            ui.set_width((ui.available_width() - 32.0 - 24.0).max(320.0));
-            label_row(ui, "内存", &format!("{} MiB", settings.memory_mb()));
-            let java_value = match &settings.java_path {
-                Some(path) => crate::settings::describe_java(path, runtimes),
-                // 自动也有确定的答案：这一份版本实际会用哪个 Java。
-                None => auto.text.clone(),
-            };
-            label_row(ui, "Java", &java_value);
-            label_row(ui, "JVM 参数", &jvm_preview(&settings.jvm_args));
+        theme::reveal_row(ui, index, reveal, |ui| {
+            theme::card().show(ui, |ui| {
+                ui.set_width((ui.available_width() - 32.0 - 24.0).max(320.0));
+                label_row(ui, "内存", &format!("{} MiB", settings.memory_mb()));
+                let java_value = match &settings.java_path {
+                    Some(path) => crate::settings::describe_java(path, runtimes),
+                    // 自动也有确定的答案：这一份版本实际会用哪个 Java。
+                    None => auto.text.clone(),
+                };
+                label_row(
+                    ui,
+                    "游戏窗口大小",
+                    &crate::window_choice::text(
+                        settings.window_mode,
+                        settings.window_width,
+                        settings.window_height,
+                    ),
+                );
+                label_row(ui, "Java", &java_value);
+                label_row(ui, "JVM 参数", &jvm_preview(&settings.jvm_args));
+                label_row(
+                    ui,
+                    "自动优化 JVM 参数",
+                    if settings.tune_jvm { "开启" } else { "关闭" },
+                );
+            });
         });
         // 注意别直接 return None：刚勾回「沿用全局」时那一次保存就挂在这里。
         return action;
@@ -2736,159 +3177,235 @@ fn game_section(
     }
 
     ui.add_space(10.0);
-    theme::card().show(ui, |ui| {
-        ui.set_width((ui.available_width() - 32.0 - 24.0).max(320.0));
+    theme::reveal_row(ui, index, reveal, |ui| {
+        theme::card().show(ui, |ui| {
+            ui.set_width((ui.available_width() - 32.0 - 24.0).max(320.0));
 
-        // ---- 内存 ----
-        ui.label(
-            egui::RichText::new("内存")
-                .size(12.0)
-                .color(theme::TEXT_WEAK),
-        );
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if theme::radio(ui, game.auto_memory, "自动分配内存").clicked() {
-                game.auto_memory = true;
-            }
-            ui.add_space(18.0);
-            if theme::radio(ui, !game.auto_memory, "手动选择内存").clicked() {
-                if game.auto_memory
-                    && let Some(memory) = aicraft_core::meminfo::cached() {
-                    game.max_memory_mb = aicraft_core::meminfo::recommended_mb(memory.total_mb);
-                }
-                game.auto_memory = false;
-            }
-        });
-        ui.add_space(8.0);
-        let manual = !game.auto_memory;
-        let shown_mb = game.memory_mb();
-        ui.horizontal(|ui| {
-            const BOX_W: f32 = 74.0;
-            let slider_w = (ui.available_width() - BOX_W - 46.0).max(80.0);
-            let ceil = aicraft_core::meminfo::cached()
-                .map(|m| crate::settings::slider_ceiling(m.total_mb))
-                .unwrap_or(crate::settings::MEMORY_CEIL_MB);
-            let mut ratio = (shown_mb.saturating_sub(crate::settings::MEMORY_FLOOR_MB) as f32
-                / (ceil - crate::settings::MEMORY_FLOOR_MB) as f32)
-                .clamp(0.0, 1.0);
-            let drag = ui
-                .allocate_ui_with_layout(
-                    egui::vec2(slider_w, 24.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| theme::slider(ui, &mut ratio, manual),
-                )
-                .inner;
-            if drag.changed() && manual {
-                game.max_memory_mb = crate::settings::snap_mb(
-                    crate::settings::MEMORY_FLOOR_MB
-                        + (ratio * (ceil - crate::settings::MEMORY_FLOOR_MB) as f32) as u32,
-                );
-            }
-            ui.add_space(8.0);
-            let mut typed = shown_mb;
-            let box_resp = ui.add_enabled(
-                manual,
-                egui::DragValue::new(&mut typed)
-                    .range(
-                        crate::settings::MEMORY_FLOOR_MB..=crate::settings::MEMORY_CEIL_MB,
-                    )
-                    .speed(64.0)
-                    .suffix(""),
-            );
-            if box_resp.changed() {
-                game.max_memory_mb = crate::settings::snap_mb(typed);
-            }
-            ui.label(egui::RichText::new("MiB").size(11.5).color(theme::TEXT_WEAK));
-        });
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(if game.auto_memory {
-                format!("按本机内存自动分配，现在是 {} MiB。", game.memory_mb())
-            } else {
-                format!(
-                    "手动指定 {} MiB，会作为 -Xmx 传给这一份游戏。",
-                    game.max_memory_mb
-                )
-            })
-            .size(10.5)
-            .color(theme::TEXT_WEAK),
-        );
-
-        crate::settings::divider(ui);
-
-        // ---- Java ----
-        ui.label(
-            egui::RichText::new("Java")
-                .size(12.0)
-                .color(theme::TEXT_WEAK),
-        );
-        ui.add_space(4.0);
-        let current_text = match &game.java_path {
-            None => auto.text.clone(),
-            Some(path) => crate::settings::describe_java(path, runtimes),
-        };
-        let combo = theme::combo(
-            ui,
-            "manage-java-choice",
-            egui::RichText::new(current_text).size(12.0),
-            ui.available_width(),
-            |ui| {
-                ui.selectable_value(&mut game.java_path, None, "自动选择");
-                match runtimes {
-                    None => {
-                        ui.label(
-                            egui::RichText::new("正在扫描本机的 Java…")
-                                .size(11.0)
-                                .color(theme::TEXT_WEAK),
-                        );
-                    }
-                    Some([]) => {
-                        ui.label(
-                            egui::RichText::new("没扫到本机的 Java；去设置页「添加 Java 路径」挑一个")
-                                .size(11.0)
-                                .color(theme::TEXT_WEAK),
-                        );
-                    }
-                    Some(list) => {
-                        for rt in list {
-                            let label =
-                                format!("Java {} · {}", rt.major_version, rt.home().display());
-                            ui.selectable_value(&mut game.java_path, Some(rt.path.clone()), label);
-                        }
-                    }
-                }
-            },
-        );
-        theme::hand(combo);
-
-        crate::settings::divider(ui);
-
-        // ---- JVM 参数 ----
-        ui.label(
-            egui::RichText::new("JVM 参数")
-                .size(12.0)
-                .color(theme::TEXT_WEAK),
-        );
-        ui.add_space(4.0);
-        let mut resp = ui.add(
-            egui::TextEdit::multiline(&mut game.jvm_args)
-                .hint_text("-XX:+UseG1GC")
-                .desired_rows(2)
-                .desired_width(f32::INFINITY),
-        );
-        theme::input_menu(&mut resp, &mut game.jvm_args, false);
-
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if theme::primary_button(ui, "保存", !busy).clicked() {
-                action = Some(Action::SaveGameConfig(Box::new(game.clone())));
-            }
-            ui.add_space(8.0);
+            // ---- 内存 ----
             ui.label(
-                egui::RichText::new("只影响这一份；下次启动生效。")
-                    .size(10.5)
+                egui::RichText::new("内存")
+                    .size(12.0)
                     .color(theme::TEXT_WEAK),
             );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if theme::radio(ui, game.auto_memory, "自动分配内存").clicked() {
+                    game.auto_memory = true;
+                }
+                ui.add_space(18.0);
+                if theme::radio(ui, !game.auto_memory, "手动选择内存").clicked() {
+                    if game.auto_memory
+                        && let Some(memory) = aicraft_core::meminfo::cached() {
+                        game.max_memory_mb = aicraft_core::meminfo::recommended_mb(memory.total_mb);
+                    }
+                    game.auto_memory = false;
+                }
+            });
+            ui.add_space(8.0);
+            let manual = !game.auto_memory;
+            let shown_mb = game.memory_mb();
+            ui.horizontal(|ui| {
+                const BOX_W: f32 = 74.0;
+                let slider_w = (ui.available_width() - BOX_W - 46.0).max(80.0);
+                let ceil = aicraft_core::meminfo::cached()
+                    .map(|m| crate::settings::slider_ceiling(m.total_mb))
+                    .unwrap_or(crate::settings::MEMORY_CEIL_MB);
+                let mut ratio = (shown_mb.saturating_sub(crate::settings::MEMORY_FLOOR_MB) as f32
+                    / (ceil - crate::settings::MEMORY_FLOOR_MB) as f32)
+                    .clamp(0.0, 1.0);
+                let drag = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(slider_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| theme::slider(ui, &mut ratio, manual),
+                    )
+                    .inner;
+                if drag.changed() && manual {
+                    game.max_memory_mb = crate::settings::snap_mb(
+                        crate::settings::MEMORY_FLOOR_MB
+                            + (ratio * (ceil - crate::settings::MEMORY_FLOOR_MB) as f32) as u32,
+                    );
+                }
+                ui.add_space(8.0);
+                let mut typed = shown_mb;
+                let box_resp = ui.add_enabled(
+                    manual,
+                    egui::DragValue::new(&mut typed)
+                        .range(
+                            crate::settings::MEMORY_FLOOR_MB..=crate::settings::MEMORY_CEIL_MB,
+                        )
+                        .speed(64.0)
+                        .suffix(""),
+                );
+                if box_resp.changed() {
+                    game.max_memory_mb = crate::settings::snap_mb(typed);
+                }
+                ui.label(egui::RichText::new("MiB").size(11.5).color(theme::TEXT_WEAK));
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(if game.auto_memory {
+                    format!("按本机内存自动分配，当前为 {} MiB。", game.memory_mb())
+                } else {
+                    format!(
+                        "手动指定 {} MiB，将作为 -Xmx 传给此实例。",
+                        game.max_memory_mb
+                    )
+                })
+                .size(10.5)
+                .color(theme::TEXT_WEAK),
+            );
+
+            crate::settings::divider(ui);
+
+            // ---- 游戏窗口大小 ----
+            // 与全局设置页共用 `window_choice`：预设表、反查、数字框都只有一份。
+            ui.label(
+                egui::RichText::new("游戏窗口大小")
+                    .size(12.0)
+                    .color(theme::TEXT_WEAK),
+            );
+            ui.add_space(4.0);
+            // 与下面两个数字框同一条规矩：保存中整组不可点，免得半路改出一套
+            // 没写进磁盘的尺寸。
+            ui.add_enabled_ui(!busy, |ui| {
+                crate::window_choice::combo(
+                    ui,
+                    "manage-window-size",
+                    &mut game.window_mode,
+                    &mut game.window_width,
+                    &mut game.window_height,
+                );
+            });
+            if game.window_mode == aicraft_core::WindowMode::Fixed {
+                ui.add_space(6.0);
+                crate::window_choice::size_inputs(
+                    ui,
+                    &mut game.window_width,
+                    &mut game.window_height,
+                    !busy,
+                );
+            } else if let Some(hint) = crate::window_choice::hint(game.window_mode) {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(hint)
+                        .size(10.5)
+                        .color(theme::TEXT_WEAK),
+                );
+            }
+
+            crate::settings::divider(ui);
+
+            // ---- Java ----
+            ui.label(
+                egui::RichText::new("Java")
+                    .size(12.0)
+                    .color(theme::TEXT_WEAK),
+            );
+            ui.add_space(4.0);
+            let current_text = match &game.java_path {
+                None => auto.text.clone(),
+                Some(path) => crate::settings::describe_java(path, runtimes),
+            };
+            let combo = theme::combo(
+                ui,
+                "manage-java-choice",
+                egui::RichText::new(current_text).size(12.0),
+                ui.available_width(),
+                |ui| {
+                    ui.selectable_value(&mut game.java_path, None, "自动选择");
+                    match runtimes {
+                        None => {
+                            ui.label(
+                                egui::RichText::new("正在扫描本机的 Java…")
+                                    .size(11.0)
+                                    .color(theme::TEXT_WEAK),
+                            );
+                        }
+                        Some([]) => {
+                            ui.label(
+                                egui::RichText::new("未扫描到本机的 Java；请在设置页「添加 Java 路径」中选择")
+                                    .size(11.0)
+                                    .color(theme::TEXT_WEAK),
+                            );
+                        }
+                        Some(list) => {
+                            for rt in list {
+                                let label =
+                                    format!("Java {} · {}", rt.major_version, rt.home().display());
+                                ui.selectable_value(&mut game.java_path, Some(rt.path.clone()), label);
+                            }
+                        }
+                    }
+                },
+            );
+            theme::hand(combo);
+
+            crate::settings::divider(ui);
+
+            // ---- JVM 参数 ----
+            ui.label(
+                egui::RichText::new("JVM 参数")
+                    .size(12.0)
+                    .color(theme::TEXT_WEAK),
+            );
+            ui.add_space(4.0);
+            // 调优开关和手写参数是两件事：前者由启动器按 Java 版本补，
+            // 后者是玩家自己钉死的。开关放在输入框上面，先说清楚要不要。
+            ui.horizontal(|ui| {
+                // `theme::switch` 会占满 `available_width()`，在 horizontal 里不先
+                // 收窄的话，右边那行中文会被挤出可视区。宽度与 mod 列表那颗开关
+                // 取同一个值（`manage.rs` 里 `SWITCH_W`），两处开关一样宽。
+                // 第二个参数是画在轨道左侧的可见标签，不是控件 id —— 这里传空串，
+                // 中文写在开关右边，与同页其它行「先开关、后说明」的顺序一致。
+                const SWITCH_W: f32 = 40.0;
+                let toggle = ui
+                    .allocate_ui(
+                        egui::vec2(SWITCH_W, theme::ROW_CONTROL_H),
+                        |ui| theme::switch(ui, "", game.tune_jvm, !busy),
+                    )
+                    .inner;
+                if toggle.clicked() && !busy {
+                    game.tune_jvm = !game.tune_jvm;
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("自动优化 JVM 参数")
+                        .size(12.0)
+                        .color(theme::TEXT_WEAK),
+                );
+            });
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(if game.tune_jvm {
+                    "按此实例实际选中的 Java 版本补一套 GC 调优参数；手写参数排在后面，可以覆盖其中任意一项。"
+                } else {
+                    "关闭后只传 -Xmx，不再补任何 GC 调优参数。"
+                })
+                .size(10.5)
+                .color(theme::TEXT_WEAK),
+            );
+            ui.add_space(6.0);
+            let mut resp = ui.add(
+                egui::TextEdit::multiline(&mut game.jvm_args)
+                    .hint_text("-XX:+UseG1GC")
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            theme::input_menu(&mut resp, &mut game.jvm_args, false);
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "保存", !busy).clicked() {
+                    action = Some(Action::SaveGameConfig(Box::new(game.clone())));
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("仅影响此实例，下次启动时生效。")
+                        .size(10.5)
+                        .color(theme::TEXT_WEAK),
+                );
+            });
         });
     });
 
@@ -2977,7 +3494,10 @@ fn label_row(ui: &mut egui::Ui, name: &str, value: &str) {
 ///
 /// 不抄的话，玩家会看到内存从「自动 4.0 GiB」变成一个没见过的 4096，
 /// 还得先猜「这是哪儿来的」。
-fn seed_from_global(game: &mut aicraft_core::instancecfg::InstanceConfig, settings: &aicraft_core::settings::Settings) {
+fn seed_from_global(
+    game: &mut aicraft_core::instancecfg::InstanceConfig,
+    settings: &aicraft_core::settings::Settings,
+) {
     game.auto_memory = settings.auto_memory;
     game.max_memory_mb = if settings.auto_memory {
         settings.memory_mb()
@@ -2986,6 +3506,10 @@ fn seed_from_global(game: &mut aicraft_core::instancecfg::InstanceConfig, settin
     };
     game.jvm_args = settings.jvm_args.clone();
     game.java_path = settings.java_path.clone();
+    game.tune_jvm = settings.tune_jvm;
+    game.window_mode = settings.window_mode;
+    game.window_width = settings.window_width;
+    game.window_height = settings.window_height;
 }
 
 /// 导出对话框里的勾选表：这个实例里有什么，哪些要带走。
@@ -2999,7 +3523,7 @@ fn export_picker(ui: &mut egui::Ui, draft: &mut ExportDraft) {
     let (files, bytes) = draft.picked();
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("要带走哪些")
+            egui::RichText::new("选择要导出的内容")
                 .size(11.5)
                 .color(theme::TEXT_WEAK),
         );
@@ -3014,7 +3538,7 @@ fn export_picker(ui: &mut egui::Ui, draft: &mut ExportDraft) {
 
     if draft.rows.is_empty() {
         ui.label(
-            egui::RichText::new("这个实例目录里没有可以带走的东西。")
+            egui::RichText::new("此实例目录中没有可导出的内容。")
                 .size(11.0)
                 .color(theme::WARN),
         );
@@ -3031,7 +3555,7 @@ fn export_picker(ui: &mut egui::Ui, draft: &mut ExportDraft) {
         .show(ui, |ui| {
             egui::Frame::NONE
                 .fill(theme::BG_BOTTOM)
-                .corner_radius(egui::CornerRadius::same(10))
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -3077,7 +3601,7 @@ fn export_picker(ui: &mut egui::Ui, draft: &mut ExportDraft) {
     if draft.ticked.is_empty() {
         ui.add_space(3.0);
         ui.label(
-            egui::RichText::new("至少勾一样：一个空包别人装上去什么都没有。")
+            egui::RichText::new("请至少选择一项：空整合包安装后不含任何内容。")
                 .size(11.0)
                 .color(theme::WARN),
         );
@@ -3102,7 +3626,7 @@ fn export_dialog(ctx: &egui::Context, state: &mut State, busy: bool) -> Option<A
             );
             ui.add_space(2.0);
             ui.label(
-                egui::RichText::new(format!("从实例 {} 打一个包", state.version))
+                egui::RichText::new(format!("从实例 {} 导出整合包", state.version))
                     .size(11.5)
                     .color(theme::TEXT_WEAK),
             );
@@ -3131,13 +3655,13 @@ fn export_dialog(ctx: &egui::Context, state: &mut State, busy: bool) -> Option<A
             ui.add_space(10.0);
 
             ui.label(
-                egui::RichText::new("名字")
+                egui::RichText::new("名称")
                     .size(11.5)
                     .color(theme::TEXT_WEAK),
             );
             let mut resp = ui.add(
                 egui::TextEdit::singleline(&mut draft.name)
-                    .hint_text("比如 我的整合包")
+                    .hint_text("例如：我的整合包")
                     .desired_width(f32::INFINITY),
             );
             theme::input_menu(&mut resp, &mut draft.name, false);
@@ -3150,7 +3674,7 @@ fn export_dialog(ctx: &egui::Context, state: &mut State, busy: bool) -> Option<A
             );
             let mut resp = ui.add(
                 egui::TextEdit::singleline(&mut draft.version)
-                    .hint_text("比如 1.0.0")
+                    .hint_text("例如：1.0.0")
                     .desired_width(f32::INFINITY),
             );
             theme::input_menu(&mut resp, &mut draft.version, false);
@@ -3161,14 +3685,14 @@ fn export_dialog(ctx: &egui::Context, state: &mut State, busy: bool) -> Option<A
 
             if draft.name.trim().is_empty() {
                 ui.label(
-                    egui::RichText::new("名字不能空着：别人装完得知道这是什么。")
+                    egui::RichText::new("名称不能为空，安装者需据此识别整合包。")
                         .size(11.0)
                         .color(theme::WARN),
                 );
             } else {
                 ui.label(
                     egui::RichText::new(format!(
-                        "会存成 .{}，格式是 {}",
+                        "将保存为 .{}，格式为 {}",
                         draft.format.extension(),
                         draft.format.label()
                     ))
@@ -3238,7 +3762,7 @@ fn change_game_dialog(
             ui.add_space(2.0);
             ui.label(
                 egui::RichText::new(format!(
-                    "{} 现在挂在 Minecraft {} 上",
+                    "{} 当前基于 Minecraft {}",
                     state.version, state.mc_version
                 ))
                 .size(11.5)
@@ -3248,14 +3772,14 @@ fn change_game_dialog(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("换成")
+                    egui::RichText::new("更换为")
                         .size(11.5)
                         .color(theme::TEXT_WEAK),
                 );
                 ui.add_space(8.0);
                 let mut resp = ui.add(
                     egui::TextEdit::singleline(&mut draft.query)
-                        .hint_text("找版本，比如 1.20")
+                        .hint_text("搜索版本，例如 1.20")
                         .desired_width(180.0),
                 );
                 theme::input_menu(&mut resp, &mut draft.query, false);
@@ -3289,7 +3813,7 @@ fn change_game_dialog(
                     .collect();
                 if shown.is_empty() {
                     ui.label(
-                        egui::RichText::new("没有对得上的正式版。")
+                        egui::RichText::new("没有匹配的正式版。")
                             .size(11.0)
                             .color(theme::TEXT_FAINT),
                     );
@@ -3320,10 +3844,10 @@ fn change_game_dialog(
             theme::card().show(ui, |ui| {
                 ui.set_width((ui.available_width() - 32.0).max(320.0));
                 for line in [
-                    "换版本会把实例重新挂到新底座上，加载器跟着重装一遍。",
-                    "存档、配置、模组文件都不会被删。",
-                    "但模组是按游戏版本挑的：新版本上它们可能跑不起来，甚至一启动就崩。",
-                    "换完想退回来，重新选回原来那一版就行。",
+                    "更换版本会把实例重新挂到新的游戏版本上，加载器需随之重新安装。",
+                    "存档、配置与模组文件均不会被删除。",
+                    "但模组是按游戏版本选择的：它们在新版本上可能无法运行，甚至启动即崩溃。",
+                    "如需回退，重新选择原来的版本即可。",
                 ] {
                     ui.label(
                         egui::RichText::new(line)
@@ -3336,7 +3860,7 @@ fn change_game_dialog(
 
             if !draft.changed(&state.mc_version) && !official.is_empty() {
                 ui.label(
-                    egui::RichText::new("选一个和现在不同的版本。")
+                    egui::RichText::new("请选择一个与当前不同的版本。")
                         .size(11.0)
                         .color(theme::TEXT_FAINT),
                 );
@@ -3349,7 +3873,7 @@ fn change_game_dialog(
                     dismissed = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::dialog_primary_button(ui, "换过去并重装加载器", can_go, 170.0)
+                    if theme::dialog_primary_button(ui, "更换并重装加载器", can_go, 170.0)
                         .clicked()
                     {
                         confirmed = true;
@@ -3699,6 +4223,9 @@ fn upgrade_step_target(
     }
     // 一页只剩这一张列表了，可以把窗口的高度多给它一点。
     let list_height = (ui.ctx().content_rect().height() * 0.42).clamp(120.0, 260.0);
+    // 外层 `manage-upgrade-body` 的条子已经占着右侧那条 12px 轨道，这里保持
+    // 内展，免得两条滚动条叠在一起。
+    ui.spacing_mut().scroll.bar_outer_margin = 0.0;
     egui::ScrollArea::vertical()
         .id_salt("manage-upgrade-list")
         .max_height(list_height)
@@ -3714,9 +4241,13 @@ fn upgrade_step_target(
                     egui::vec2(ui.available_width(), 26.0),
                     egui::Sense::click(),
                 );
-                if hit.hovered() {
-                    ui.painter()
-                        .rect_filled(rect, egui::CornerRadius::same(7), theme::accent_soft());
+                let hot = theme::hover_t(ui.ctx(), hit.id.with("hover"), hit.hovered());
+                if hot > 0.0 {
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                        theme::hover_fill(egui::Color32::TRANSPARENT, theme::accent_soft(), hot),
+                    );
                 }
                 let mut chosen = hit.clicked();
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -3788,7 +4319,7 @@ fn upgrade_step_loader(ui: &mut egui::Ui, draft: &mut UpgradeDraft) {
         } else if draft.versions.is_empty() {
             if draft.version_error.is_none() {
                 ui.label(
-                    egui::RichText::new("尚未获取到该加载器的版本清单。")
+                    egui::RichText::new("尚未获取此加载器的版本列表。")
                         .size(11.0)
                         .color(theme::TEXT_FAINT),
                 );
@@ -3818,6 +4349,8 @@ fn upgrade_step_loader(ui: &mut egui::Ui, draft: &mut UpgradeDraft) {
                 let list_height =
                     (ui.ctx().content_rect().height() - 290.0).clamp(88.0, 260.0);
                 let mut picked: Option<String> = None;
+                // 同上：外层 `manage-upgrade-body` 已在外侧占着轨道，这里保持内展。
+                ui.spacing_mut().scroll.bar_outer_margin = 0.0;
                 egui::ScrollArea::vertical()
                     .id_salt("manage-upgrade-loader-list")
                     .max_height(list_height)
@@ -3835,11 +4368,17 @@ fn upgrade_step_loader(ui: &mut egui::Ui, draft: &mut UpgradeDraft) {
                                 egui::vec2(ui.available_width(), 26.0),
                                 egui::Sense::click(),
                             );
-                            if hit.hovered() {
+                            let hot =
+                                theme::hover_t(ui.ctx(), hit.id.with("hover"), hit.hovered());
+                            if hot > 0.0 {
                                 ui.painter().rect_filled(
                                     rect,
-                                    egui::CornerRadius::same(7),
-                                    theme::accent_soft(),
+                                    egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                                    theme::hover_fill(
+                                        egui::Color32::TRANSPARENT,
+                                        theme::accent_soft(),
+                                        hot,
+                                    ),
                                 );
                             }
                             let mut chosen = hit.clicked();
@@ -3874,7 +4413,7 @@ fn upgrade_step_loader(ui: &mut egui::Ui, draft: &mut UpgradeDraft) {
     let note = if draft.vanilla {
         "不安装加载器：模组不迁移，新实例为纯原版。"
     } else if draft.kind.is_some() {
-        "默认为最新一版；旧版本各有各的兼容范围，不确定就留在最上面那个。"
+        "默认为最新版本；旧版本的兼容范围各不相同，如不确定请保留默认选项。"
     } else {
         "纯原版不安装加载器，模组无法迁移；如需保留模组，请在上一页选择加载器。"
     };
@@ -3892,7 +4431,7 @@ fn upgrade_step_confirm(ui: &mut egui::Ui, draft: &UpgradeDraft, current: &str) 
             // 版本清单没取到时 `loader_version` 是空的，core 那边会自己挑最新一版。
             let version = draft.loader_version.trim();
             if version.is_empty() {
-                format!("{} 最新一版", kind.label())
+                format!("{} 最新版本", kind.label())
             } else {
                 format!("{} {}", kind.label(), version)
             }
@@ -3902,7 +4441,7 @@ fn upgrade_step_confirm(ui: &mut egui::Ui, draft: &UpgradeDraft, current: &str) 
     };
     let mut rows: Vec<(&str, String)> = vec![
         ("从", format!("Minecraft {}", current)),
-        ("升到", format!("Minecraft {}", draft.target)),
+        ("升级至", format!("Minecraft {}", draft.target)),
         ("加载器", loader),
     ];
     for group in CopyGroup::ALL {
@@ -3933,7 +4472,7 @@ fn upgrade_step_confirm(ui: &mut egui::Ui, draft: &UpgradeDraft, current: &str) 
 
     egui::Frame::NONE
         .fill(theme::BG_BOTTOM)
-        .corner_radius(egui::CornerRadius::same(10))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3987,7 +4526,7 @@ fn upgrade_step_mods(ui: &mut egui::Ui, draft: &mut UpgradeDraft) {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "纯原版无法加载模组，强行迁移会导致启动失败。如需保留这些模组，请返回上一页关闭「不安装加载器」。",
+                "纯原版无法加载模组，迁移后游戏将无法启动。如需保留这些模组，请返回上一页关闭「不安装加载器」。",
             )
             .size(11.0)
             .color(theme::TEXT_WEAK),
@@ -4029,7 +4568,7 @@ fn upgrade_picker(
 
     if draft.rows.is_empty() {
         ui.label(
-            egui::RichText::new("该实例中没有可迁移的内容。")
+            egui::RichText::new("此实例中没有可迁移的内容。")
                 .size(11.0)
                 .color(theme::WARN),
         );
@@ -4039,6 +4578,8 @@ fn upgrade_picker(
     let mut changes: Vec<String> = Vec::new();
     // 同上：跟着窗口缩放，短窗口里也得让底下那颗按钮留在屏幕内。
     let picker_height = (ui.ctx().content_rect().height() * 0.48).clamp(140.0, 320.0);
+    // 同上：外层 `manage-upgrade-body` 已在外侧占着轨道，这里保持内展。
+    ui.spacing_mut().scroll.bar_outer_margin = 0.0;
     egui::ScrollArea::vertical()
         .id_salt("manage-upgrade-picker")
         .max_height(picker_height)
@@ -4046,7 +4587,7 @@ fn upgrade_picker(
         .show(ui, |ui| {
             egui::Frame::NONE
                 .fill(theme::BG_BOTTOM)
-                .corner_radius(egui::CornerRadius::same(10))
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -4128,12 +4669,12 @@ fn update_rows(updates: &[Check]) -> Vec<(PathBuf, String, String, String)> {
         };
         let version = format!(
             "{} → {}",
-            check.current.as_deref().unwrap_or("现在这版"),
+            check.current.as_deref().unwrap_or("当前版本"),
             check
                 .latest
                 .as_ref()
                 .map(|l| l.version_number.as_str())
-                .unwrap_or("新版")
+                .unwrap_or("最新版本")
         );
         rows.push((check.path.clone(), name, version, check.filename.clone()));
     }
@@ -4170,7 +4711,7 @@ fn update_dialog(ctx: &egui::Context, state: &mut State, busy: bool) -> Option<A
             );
             ui.add_space(2.0);
             ui.label(
-                egui::RichText::new("这些模组都有新版本，取消勾选的那几个这次不动。")
+                egui::RichText::new("以下模组均有新版本；取消勾选的模组本次不更新。")
                 .size(11.5)
                 .color(theme::TEXT_WEAK),
             );
@@ -4208,7 +4749,7 @@ fn update_dialog(ctx: &egui::Context, state: &mut State, busy: bool) -> Option<A
                 .show(ui, |ui| {
                     egui::Frame::NONE
                         .fill(theme::BG_BOTTOM)
-                        .corner_radius(egui::CornerRadius::same(10))
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -4261,13 +4802,13 @@ fn update_dialog(ctx: &egui::Context, state: &mut State, busy: bool) -> Option<A
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if picked.is_empty() {
                         ui.label(
-                            egui::RichText::new("一个都没勾")
+                            egui::RichText::new("未选择任何项")
                                 .size(10.5)
                                 .color(theme::TEXT_FAINT),
                         );
                     } else {
                         ui.label(
-                            egui::RichText::new(format!("会换掉 {} 个文件", picked.len()))
+                            egui::RichText::new(format!("将替换 {} 个文件", picked.len()))
                                 .size(10.5)
                                 .color(theme::TEXT_FAINT),
                         );
@@ -4302,7 +4843,7 @@ fn confirm_delete(ctx: &egui::Context, state: &mut State, busy: bool) -> Option<
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("这个")
+        .unwrap_or("此项")
         .to_string();
     let is_dir = path.is_dir();
     let lines: &[&str] = if is_dir {
@@ -4463,6 +5004,35 @@ mod tests {
     }
 
     #[test]
+    fn saving_the_game_settings_is_described_for_the_log() {
+        // 沿用全局那一支只有一句话，不列明细。
+        let following = Action::SaveGameConfig(Box::new(
+            aicraft_core::instancecfg::InstanceConfig {
+                follow_global: true,
+                ..aicraft_core::instancecfg::InstanceConfig::default()
+            },
+        ));
+        assert_eq!(following.describe(), "管理页：游戏设置改为沿用全局");
+
+        // 单独一套要把四项都点出来：排查时对着日志就知道玩家到底存了什么。
+        let own = Action::SaveGameConfig(Box::new(aicraft_core::instancecfg::InstanceConfig {
+            follow_global: false,
+            auto_memory: false,
+            max_memory_mb: 6144,
+            java_path: None,
+            tune_jvm: false,
+            window_mode: aicraft_core::WindowMode::Fixed,
+            window_width: 1600,
+            window_height: 900,
+            ..aicraft_core::instancecfg::InstanceConfig::default()
+        }));
+        assert_eq!(
+            own.describe(),
+            "管理页：游戏设置改为单独一套（内存 6144 MiB，窗口 1600 × 900，Java 自动，JVM 调优关闭）"
+        );
+    }
+
+    #[test]
     fn the_game_section_is_not_a_file_list() {
         // 它没有「共 N 个」「打开文件夹」「刷新」这些概念，导航后面也不该跟计数。
         assert!(!Section::Game.has_files());
@@ -4555,6 +5125,183 @@ mod tests {
         assert!(!state.from_home);
     }
 
+    /// 进管理页时左栏宽度要从主界面的 146 起跑、到本页的 178 收住，
+    /// 栏里的文字从完全透明淡入到完全可见；关掉动画则一步到位。
+    #[test]
+    fn the_manage_sidebar_starts_at_the_main_width_and_settles_at_its_own() {
+        let tmp = aicraft_core::testutil::fresh_dir("manage-nav-width-entrance");
+        std::fs::create_dir_all(tmp.join("versions").join("26.3")).unwrap();
+        let ctx = egui::Context::default();
+        let mut state = State::new(&tmp, "26.3");
+        assert!(
+            state.nav_enter.running(),
+            "进管理页时左栏宽度过渡应当已经起跑"
+        );
+        let first = nav_entering_now(&mut state, true, &ctx);
+        assert_eq!(first, NAV_ENTER_FROM, "第一帧应当和主界面导航一样宽（146）、文字完全透明");
+        // 半途：宽与文字都在走，读到用来接手的当前宽度就是这一帧的宽度。
+        state.nav_enter =
+            theme::NavTween::at(NAV_ENTER_FROM, NAV_SETTLED, theme::NAV_WIDTH_SECS / 2.0);
+        let mid = nav_entering_now(&mut state, true, &ctx);
+        assert!(
+            mid.width > crate::NAV_WIDTH && mid.width < NAV_WIDTH,
+            "半程宽度该在 146 与 178 之间：{}",
+            mid.width
+        );
+        assert!(
+            mid.content_alpha > 0.0 && mid.content_alpha < 1.0,
+            "半程文字该是半可见：{}",
+            mid.content_alpha
+        );
+        assert_eq!(nav_width_now(&state), mid.width, "中途被叫回时该读到这一帧的宽度");
+        // 演完之后槽被清掉，直接是终态宽度。
+        state.nav_enter =
+            theme::NavTween::at(NAV_ENTER_FROM, NAV_SETTLED, theme::NAV_WIDTH_SECS + 0.05);
+        let settled = nav_entering_now(&mut state, true, &ctx);
+        assert_eq!(settled, NAV_SETTLED, "落位后该是 178、文字完全可见");
+        assert!(!state.nav_enter.running(), "演完要把时钟清掉");
+        assert_eq!(nav_width_now(&state), NAV_WIDTH, "站定后的宽度就是本页的 178");
+
+        // 关掉动画：第一帧就是 178、文字完全可见，不留半宽或半透明的中间态。
+        let mut instant = State::new(&tmp, "26.3");
+        assert!(instant.nav_enter.running());
+        let off = nav_entering_now(&mut instant, false, &ctx);
+        assert_eq!(off, NAV_SETTLED, "关掉动画时该直接是 178、文字完全可见");
+        assert!(!instant.nav_enter.running(), "关掉动画要把时钟清掉");
+    }
+
+    /// 把管理页真画一遍：左栏第一帧只有底板、看不见任何字；半途文字露出一部分；
+    /// 落位与关掉动画时文字完全可见。底板本身始终实心，不跟着变透明。
+    #[test]
+    fn the_manage_sidebar_text_fades_in_instead_of_swapping_in_one_frame() {
+        let tmp = aicraft_core::testutil::fresh_dir("manage-nav-text-fade");
+        std::fs::create_dir_all(tmp.join("versions").join("26.3")).unwrap();
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 760.0));
+
+        // 画一帧管理页，返回左栏里看得见的顶点颜色（只数栏内，不算底板四角）
+        // 以及左栏有没有画出底板。
+        let painted_in_nav =
+            |animate: bool, nav_enter: Option<theme::NavTween>| -> (Vec<egui::Color32>, bool) {
+                let mut state = State::new(&tmp, "26.3");
+                state.nav_enter =
+                    nav_enter.unwrap_or_else(|| theme::NavTween::settled(NAV_SETTLED));
+                let settings = aicraft_core::settings::Settings {
+                    animate_ui: animate,
+                    ..aicraft_core::settings::Settings::default()
+                };
+                let mut java = crate::settings::JavaScan::default();
+                let mut icons = crate::icons::Cache::default();
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        page(
+                            ui,
+                            &mut state,
+                            &tmp,
+                            &settings,
+                            &mut java,
+                            &mut icons,
+                            &[],
+                            false,
+                            false,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                // 左栏的图形裁剪框不会越过栏的右沿；正文从栏右边开始，分开收。
+                let mut any_panel = false;
+                let nav_shapes: Vec<_> = out
+                    .shapes
+                    .into_iter()
+                    .filter(|s| s.clip_rect.max.x <= NAV_WIDTH + 1.0)
+                    .inspect(|s| {
+                        if let egui::epaint::Shape::Rect(r) = &s.shape
+                            && r.fill == theme::panel()
+                        {
+                            any_panel = true;
+                        }
+                    })
+                    .collect();
+                let mut visible = Vec::new();
+                for clipped in ctx.tessellate(nav_shapes, 1.0) {
+                    // 用这一帧左栏实际的裁剪框定位边沿：起步帧栏宽是 146，
+                    // 并不是终态的 178。
+                    let left = clipped.clip_rect.min.x;
+                    let right = clipped.clip_rect.max.x;
+                    if let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive {
+                        for v in mesh.vertices {
+                            // 底板是个大矩形，顶点只在四角与边沿；落在栏内的是字与控件。
+                            // 让开边沿的 3px，免得把底板抗锯齿的边缘顶点数进去。
+                            if v.pos.x > left + 3.0 && v.pos.x < right - 3.0 && v.color.a() > 0 {
+                                visible.push(v.color);
+                            }
+                        }
+                    }
+                }
+                (visible, any_panel)
+            };
+
+        // 起步帧：底板在，字一个都看不见。
+        let (first, panel_at_start) =
+            painted_in_nav(true, Some(theme::NavTween::starting(NAV_ENTER_FROM, NAV_SETTLED)));
+        assert!(panel_at_start, "第一帧左栏底板该照常画出来");
+        assert!(
+            first.is_empty(),
+            "第一帧左栏不该看得见任何字，实际 {} 个顶点",
+            first.len()
+        );
+
+        // 中途：字露出来了，但还没到完全不透明。
+        let (mid, _) = painted_in_nav(
+            true,
+            Some(theme::NavTween::at(
+                NAV_ENTER_FROM,
+                NAV_SETTLED,
+                theme::NAV_WIDTH_SECS / 2.0,
+            )),
+        );
+        assert!(!mid.is_empty(), "中途左栏文字该已经露出来");
+        assert!(
+            mid.iter().any(|c| c.a() > 0 && c.a() < 255),
+            "中途文字该是半透明"
+        );
+        assert!(
+            mid.iter().all(|c| c.a() < 255),
+            "中途不该有已经完全不透明的字"
+        );
+
+        // 落位：字全出来、完全不透明。
+        let (settled, _) = painted_in_nav(true, None);
+        assert!(
+            settled.len() >= mid.len(),
+            "落位后不该比中途画得更少：中途 {}，落位 {}",
+            mid.len(),
+            settled.len()
+        );
+        assert_eq!(
+            settled.iter().map(|c| c.a()).max(),
+            Some(255),
+            "落位后左栏文字该完全不透明"
+        );
+
+        // 关掉动画：第一帧就直接和落位一样，字全可见。
+        let (instant, _) = painted_in_nav(
+            false,
+            Some(theme::NavTween::starting(NAV_ENTER_FROM, NAV_SETTLED)),
+        );
+        assert_eq!(instant.len(), settled.len(), "关掉动画该直接显示全部内容");
+        assert_eq!(
+            instant.iter().map(|c| c.a()).max(),
+            Some(255),
+            "关掉动画时左栏文字该完全不透明"
+        );
+    }
+
     #[test]
     fn the_more_group_starts_folded() {
         // 「浏览更多」默认收着：它底下是日志目录这类偶尔才去一次的东西，
@@ -4563,6 +5310,92 @@ mod tests {
         std::fs::create_dir_all(tmp.join("versions").join("26.3")).unwrap();
         let state = State::new(&tmp, "26.3");
         assert!(!state.more_open);
+    }
+
+    #[test]
+    fn the_more_group_lists_the_five_folders_in_order() {
+        // 展开之后五行依次是：游戏日志、崩溃日志、游戏目录、配置文件、游戏截图。
+        // 前两项是早就有的，位置不能动（玩家已经按那个位置在点）；后三项按
+        // 「先查问题、再找东西」接在后面。
+        let tmp = aicraft_core::testutil::fresh_dir("manage-more-rows");
+        let vdir = tmp.join("versions").join("26.3");
+        for sub in ["logs", "config", "screenshots"] {
+            std::fs::create_dir_all(vdir.join(sub)).unwrap();
+        }
+        let state = State::new(&tmp, "26.3");
+        assert_eq!(state.root, vdir);
+        let rows = more_rows(&state.root);
+        let labels: Vec<&str> = rows.iter().map(|row| row.label).collect();
+        assert_eq!(
+            labels,
+            vec!["游戏日志", "崩溃日志", "游戏目录", "配置文件", "游戏截图"]
+        );
+        // 落点：日志认 `logs/`，其余三项就是游戏目录自己与它底下那两个。
+        assert_eq!(rows[0].dir, Some(vdir.join("logs")));
+        assert_eq!(rows[1].dir, None, "没有崩溃报告时这一项该灰着");
+        assert_eq!(rows[2].dir, Some(vdir.clone()));
+        assert_eq!(rows[3].dir, Some(vdir.join("config")));
+        assert_eq!(rows[4].dir, Some(vdir.join("screenshots")));
+        // 审计文案沿用原来的口吻：前两项一个字都没改，后三项照同一个句式写。
+        let audits: Vec<&str> = rows.iter().map(|row| row.audit).collect();
+        assert_eq!(
+            audits,
+            vec![
+                "管理页：打开日志目录",
+                "管理页：打开崩溃日志目录",
+                "管理页：打开游戏目录",
+                "管理页：打开配置文件目录",
+                "管理页：打开游戏截图目录",
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_instances_browse_the_game_root() {
+        // 共享模式下游戏把东西写在 `.minecraft` 根里，`State::root` 也该指那儿：
+        // 新加的三项不能绕过它自己去拼版本目录。
+        let tmp = aicraft_core::testutil::fresh_dir("manage-more-shared");
+        std::fs::create_dir_all(tmp.join("versions").join("1.20.1")).unwrap();
+        for sub in ["logs", "config", "screenshots"] {
+            std::fs::create_dir_all(tmp.join(sub)).unwrap();
+        }
+        let state = State::new(&tmp, "1.20.1");
+        assert!(state.shared);
+        assert_eq!(state.root, tmp.to_path_buf());
+        let rows = more_rows(&state.root);
+        assert_eq!(rows[2].dir, Some(tmp.to_path_buf()));
+        assert_eq!(rows[3].dir, Some(tmp.join("config")));
+        assert_eq!(rows[4].dir, Some(tmp.join("screenshots")));
+    }
+
+    #[test]
+    fn a_missing_browse_folder_is_greyed_out_and_not_created() {
+        // 目录还没生成时（实例刚建、游戏没跑过），那一行仍在但点不动；判断
+        // 过程本身也不能把 `config/`、`screenshots/` 建出来 —— 「浏览更多」是
+        // 入口，不是安装步骤。
+        let tmp = aicraft_core::testutil::fresh_dir("manage-more-missing");
+        let vdir = tmp.join("versions").join("26.3");
+        std::fs::create_dir_all(&vdir).unwrap();
+        // 有这个标记才算隔离实例，`State::root` 才会落在版本目录上。
+        std::fs::write(vdir.join("options.txt"), "fov:70").unwrap();
+        let state = State::new(&tmp, "26.3");
+        let rows = more_rows(&state.root);
+        assert_eq!(
+            rows[2].dir,
+            Some(vdir.clone()),
+            "实例目录本身在，游戏目录可点"
+        );
+        assert_eq!(rows[3].dir, None);
+        assert_eq!(rows[4].dir, None);
+        assert!(!vdir.join("config").exists(), "判定不该把目录建出来");
+        assert!(!vdir.join("screenshots").exists(), "判定不该把目录建出来");
+
+        // 目录出现之后同一份状态立刻就能点：每帧现算，不缓存旧结论。
+        std::fs::create_dir_all(vdir.join("config")).unwrap();
+        std::fs::create_dir_all(vdir.join("screenshots")).unwrap();
+        let rows = more_rows(&state.root);
+        assert_eq!(rows[3].dir, Some(vdir.join("config")));
+        assert_eq!(rows[4].dir, Some(vdir.join("screenshots")));
     }
 
     #[test]
@@ -4581,6 +5414,10 @@ mod tests {
             max_memory_mb: 6144,
             jvm_args: "-XX:+UseG1GC".to_string(),
             java_path: None,
+            tune_jvm: false,
+            window_mode: aicraft_core::WindowMode::Fixed,
+            window_width: 1920,
+            window_height: 1080,
             from_pack: false,
         };
         aicraft_core::instancecfg::save(&tmp, "26.3", &config).unwrap();
@@ -4588,6 +5425,13 @@ mod tests {
         let state = State::new(&tmp, "26.3");
         assert!(!state.game.follow_global);
         assert_eq!(state.game.memory_mb(), 6144);
+        // 窗口与 JVM 调优也要一起读回来，不能只认内存和 Java。
+        assert_eq!(state.game.window_mode, aicraft_core::WindowMode::Fixed);
+        assert_eq!(
+            (state.game.window_width, state.game.window_height),
+            (1920, 1080)
+        );
+        assert!(!state.game.tune_jvm);
     }
 
     #[test]
@@ -4649,6 +5493,145 @@ mod tests {
     }
 
     #[test]
+    fn the_header_leaves_update_progress_to_the_floating_task_window() {
+        // 实机反馈：有了悬浮任务窗口 / 左下角徽标后，页头不再画「正在检查更新…」的内联转圈与文字；
+        // `update_busy` 字段仍保留（禁用按钮与收尾），`update_notice`（完成 / 取消 / 失败提示）照常显示。
+        let tmp = aicraft_core::testutil::fresh_dir("manage-header-update-busy");
+        let vdir = tmp.join("versions").join("26.3");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("26.3.json"), r#"{"id":"26.3"}"#).unwrap();
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let mut state = State::new(&tmp, "26.3");
+        state.section = Section::Mods;
+        let draw = |state: &mut State| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(720.0);
+                    header_row(ui, state, false);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        // 一个 spinner 会画成一条 ≥ 8 个折点、线宽 3px 的弧线；页头里不该再出现它。
+        let has_spinner = |out: &egui::FullOutput| -> bool {
+            let mut spinner = false;
+            for cs in &out.shapes {
+                walk_shapes(&cs.shape, &mut |s| {
+                    if let egui::epaint::Shape::Path(p) = s
+                        && p.points.len() >= 8
+                        && p.stroke.width >= 2.9
+                    {
+                        spinner = true;
+                    }
+                });
+            }
+            spinner
+        };
+        let text_color = |out: &egui::FullOutput, needle: &str| -> Option<egui::Color32> {
+            let mut found = None;
+            for cs in &out.shapes {
+                walk_shapes(&cs.shape, &mut |s| {
+                    if let egui::epaint::Shape::Text(t) = s
+                        && t.galley.text().contains(needle)
+                    {
+                        found = t.galley.job.sections.first().map(|sec| sec.format.color);
+                    }
+                });
+            }
+            found
+        };
+
+        // 1) 进行中（检查 / 更新两个阶段）：页头没有内联转圈，也没有「正在检查更新…」「正在更新…」文案。
+        state.update_busy = Some("正在检查更新…".to_string());
+        state.update_notice = None;
+        let out = draw(&mut state);
+        assert!(
+            find_text(&out.shapes, "正在检查更新").is_empty(),
+            "检查进行中页头不该再画「正在检查更新…」：{:?}",
+            find_text(&out.shapes, "正在检查更新")
+        );
+        assert!(!has_spinner(&out), "检查进行中页头不该再画内联转圈");
+        let buttons: Vec<(String, egui::Rect)> = ["打开文件夹", "检查更新", "下载模组"]
+            .iter()
+            .map(|name| {
+                let found = find_text(&out.shapes, name);
+                assert_eq!(found.len(), 1, "页头按钮「{name}」应照常画出：{found:?}");
+                (name.to_string(), found[0])
+            })
+            .collect();
+        let rightmost = buttons.iter().map(|(_, r)| r.right()).fold(0.0_f32, f32::max);
+        assert!(
+            rightmost > 690.0 && rightmost <= 720.0,
+            "右侧按钮应仍靠右对齐（最右文字右沿 {rightmost}，内容宽 720）"
+        );
+
+        state.update_busy = Some("正在更新 2 个模组…".to_string());
+        let out = draw(&mut state);
+        assert!(find_text(&out.shapes, "正在更新").is_empty(), "更新进行中页头不该再画内联文字");
+        assert!(find_text(&out.shapes, "正在检查更新").is_empty());
+        assert!(!has_spinner(&out), "更新进行中页头不该再画内联转圈");
+        for (name, before) in &buttons {
+            let again = find_text(&out.shapes, name);
+            assert_eq!(again.len(), 1, "按钮「{name}」应照常画出");
+            assert!(
+                (again[0].min - before.min).length() < 0.01,
+                "去掉内联提示后按钮「{name}」位置不该变：{:?} vs {:?}",
+                again[0],
+                before
+            );
+        }
+        // `update_busy` 字段本身保留：进行中时「检查更新 / 全部更新」的可用性仍由它把关。
+        assert!(state.update_busy.is_some());
+
+        // 2) 空闲：没有进度文案、没有转圈，也没有结果提示。
+        state.update_busy = None;
+        state.update_notice = None;
+        let out = draw(&mut state);
+        assert!(find_text(&out.shapes, "正在检查更新").is_empty());
+        assert!(find_text(&out.shapes, "检查完成").is_empty());
+        assert!(!has_spinner(&out));
+
+        // 3) 结果 / 取消 / 失败提示照常显示（成功用 accent_strong，失败用 DANGER），且不画转圈。
+        state.update_notice = Some(("检查完成：模组均为最新版本".to_string(), true));
+        let out = draw(&mut state);
+        assert_eq!(
+            find_text(&out.shapes, "检查完成：模组均为最新版本").len(),
+            1,
+            "成功提示应照常显示"
+        );
+        assert_eq!(
+            text_color(&out, "检查完成：模组均为最新版本"),
+            Some(theme::accent_strong()),
+            "成功提示应仍用 accent_strong"
+        );
+        assert!(!has_spinner(&out));
+        state.update_notice = Some(("已取消检查更新".to_string(), true));
+        let out = draw(&mut state);
+        assert_eq!(find_text(&out.shapes, "已取消检查更新").len(), 1, "取消提示应照常显示");
+        assert_eq!(
+            text_color(&out, "已取消检查更新"),
+            Some(theme::accent_strong()),
+            "取消提示应为中性强调色，不是失败红"
+        );
+        state.update_notice = Some(("已更新 1 个模组，1 个失败（详见日志）".to_string(), false));
+        let out = draw(&mut state);
+        assert_eq!(find_text(&out.shapes, "已更新 1 个模组").len(), 1, "失败提示应照常显示");
+        assert_eq!(
+            text_color(&out, "已更新 1 个模组"),
+            Some(theme::DANGER),
+            "失败提示应仍用 DANGER"
+        );
+        assert!(!has_spinner(&out));
+    }
+
+    #[test]
     fn the_pick_table_names_a_mod_the_same_way_the_list_does() {
         // 有译名就写「中文名（英文名）」，没有就只写英文名 —— 跟列表第一行
         // 一个写法，玩家在两处看到的得是同一个东西。
@@ -4664,7 +5647,7 @@ mod tests {
         let rows = update_rows(&[known]);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].1.contains("Sodium"), "{}", rows[0].1);
-        assert_eq!(rows[0].2, "0.6.9 → 新版");
+        assert_eq!(rows[0].2, "0.6.9 → 最新版本");
         assert_eq!(rows[0].3, "sodium-fabric-0.6.13.jar");
     }
 
@@ -4714,6 +5697,7 @@ mod tests {
             updates: Vec::new(),
             update_busy: None,
             update_notice: None,
+            verify_toast: None,
             update_pick: None,
             game: aicraft_core::instancecfg::InstanceConfig::default(),
             export: None,
@@ -4728,6 +5712,7 @@ mod tests {
             info_scrolled: false,
             head_at: None,
             reveal_at: None,
+            nav_enter: theme::NavTween::settled(NAV_SETTLED),
             from_home: false,
             more_open: false,
         };
@@ -5230,6 +6215,23 @@ mod tests {
     }
 
     #[test]
+    fn the_mod_list_is_sorted_by_name() {
+        // 模组那一页按名字排，不按修改时间：玩家找的是「那个模组」，不是
+        // 「最近动过的那个」。用的就是画在第一行的那串，大小写不计。
+        let tmp = aicraft_core::testutil::fresh_dir("manage-mods-by-name");
+        let vdir = tmp.join("versions").join("26.3");
+        std::fs::create_dir_all(vdir.join("mods")).unwrap();
+        std::fs::write(vdir.join("26.3.json"), r#"{"id":"26.3"}"#).unwrap();
+        a_jar_declaring(&vdir, "zeta.jar", r#"{"id":"zeta-example","name":"Zeta Example"}"#);
+        a_jar_declaring(&vdir, "alpha.jar", r#"{"id":"alpha-example","name":"alpha example"}"#);
+        let state = State::new(&tmp, "26.3");
+        let names: Vec<String> = state.mods.iter().map(|i| state.mod_name_of(i)).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names[0].contains("alpha example"), "{:?}", names);
+        assert!(names[1].contains("Zeta Example"), "{:?}", names);
+    }
+
+    #[test]
     fn a_page_with_mods_hands_them_to_the_background_once() {
         // 排队这一趟只发生一次：`main` 取走之后同一批不会再来一遍，
         // 否则每帧都在给后台塞同样的几百个 jar。
@@ -5363,5 +6365,612 @@ mod tests {
         let open = egui::Context::default();
         frames(&open, false, &hits, target, screen);
         assert_eq!(hits.get(), 1, "拦截层不在时点击应当照常生效");
+    }
+
+    /// 一帧里真正看得见的顶点数：把图形走一遍真实的网格化，只数 alpha 不为零的顶点。
+    ///
+    /// 不能只数 shape 的个数：透明度归零的卡片底、投影和字仍然会留在列表里，
+    /// 只是每个顶点都是全透明、屏幕上看不见。
+    fn painted_nodes(ctx: &egui::Context, shapes: Vec<egui::epaint::ClippedShape>) -> usize {
+        ctx.tessellate(shapes, 1.0)
+            .into_iter()
+            .map(|clipped| match clipped.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => {
+                    mesh.vertices.iter().filter(|v| v.color.a() > 0).count()
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// 概览页：页头落完以后，卡片也按队列浮上来，不再原地直接砸在眼前。
+    #[test]
+    fn the_overview_cards_reveal_in_turn() {
+        let tmp = aicraft_core::testutil::fresh_dir("manage-reveal-overview");
+        let vdir = tmp.join("versions").join("26.3");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("26.3.json"), r#"{"id":"26.3"}"#).unwrap();
+        let mut state = State::new(&tmp, "26.3");
+        assert_eq!(state.section, Section::Loader);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let draw = |state: &mut State, reveal: Option<f32>| -> usize {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(720.0);
+                    loader_section(ui, state, &tmp, false, reveal);
+                },
+            );
+            out.textures_delta.clear();
+            painted_nodes(&ctx, out.shapes)
+        };
+        assert!(draw(&mut state, None) > 0, "动画关着时该照常画出整页");
+        // 起步那一刻整页卡片（包括纯原版底部那句说明）都还是透明的：
+        // 漏掉任何一张，这一帧就会多出它。
+        assert_eq!(
+            draw(&mut state, Some(0.0)),
+            0,
+            "概览页还有内容没走逐行进场，起步帧就露出来了"
+        );
+        // 过了第一张的排队时间，前面的卡片已经升上来一些。
+        assert!(
+            draw(&mut state, Some(0.15)) > 0,
+            "进场途中应当已经有卡片浮出来"
+        );
+    }
+    /// 调优开关那颗控件会占满 `available_width()`，在 horizontal 里若不先收窄，
+    /// 右边那行中文会被挤出内容宽度 —— 曾经就是这样，玩家只看到一颗孤零零的开关，
+    /// 而轨道左边还写着英文 id。这条测试盯住两件事：画出来的文字里没有那串 id，
+    /// 中文标签的右沿落在内容宽度以内（不是落在整个屏幕里 —— 被挤出去的标签
+    /// 仍在屏幕内，只是越过了这一页的右边界，看起来像凭空消失）。
+    #[test]
+    fn the_tuning_switch_shows_its_chinese_label_inside_the_row() {
+        const CONTENT_W: f32 = 720.0;
+        let tmp = aicraft_core::testutil::fresh_dir("manage-tune-switch-layout");
+        let vdir = tmp.join("versions").join("26.3");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("26.3.json"), r#"{"id":"26.3"}"#).unwrap();
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+        let settings = aicraft_core::settings::Settings::default();
+        let mut java = crate::settings::JavaScan::default();
+        let mut state = State::new(&tmp, "26.3");
+        state.section = Section::Game;
+        state.game.follow_global = false;
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(CONTENT_W);
+                egui::ScrollArea::vertical()
+                    .id_salt("manage-tune-switch-test")
+                    .show(ui, |ui| {
+                        game_section(ui, &mut state, &tmp, &settings, &mut java, false, None);
+                    });
+            },
+        );
+
+        let mut label_right: Option<f32> = None;
+        let mut stray_id = false;
+        for clipped in &out.shapes {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                continue;
+            };
+            let content = text.galley.text();
+            if content.contains("manage-") {
+                stray_id = true;
+            }
+            if content == "自动优化 JVM 参数" {
+                let painted = egui::Rect::from_min_size(
+                    text.pos,
+                    egui::vec2(text.galley.size().x, text.galley.size().y),
+                );
+                label_right = Some(painted.right());
+            }
+        }
+        out.textures_delta.clear();
+
+        assert!(!stray_id, "开关轨道左边不该出现英文 id");
+        let right = label_right.expect("「自动优化 JVM 参数」没有画出来");
+        assert!(
+            right <= CONTENT_W,
+            "标签右沿 {right} 越过了内容宽度 {CONTENT_W}，会被裁掉"
+        );
+    }
+
+    /// 游戏设置：勾选框和下面的设置卡也走同一条进场时间轴。
+    #[test]
+    fn the_game_settings_reveal_in_turn() {
+        let tmp = aicraft_core::testutil::fresh_dir("manage-reveal-game");
+        let vdir = tmp.join("versions").join("26.3");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("26.3.json"), r#"{"id":"26.3"}"#).unwrap();
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let settings = aicraft_core::settings::Settings::default();
+        let mut java = crate::settings::JavaScan::default();
+        let mut state = State::new(&tmp, "26.3");
+        state.section = Section::Game;
+        let mut draw = |follow_global: bool, reveal: Option<f32>| -> usize {
+            state.game.follow_global = follow_global;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(720.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("manage-game-test")
+                        .show(ui, |ui| {
+                            game_section(ui, &mut state, &tmp, &settings, &mut java, false, reveal);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            painted_nodes(&ctx, out.shapes)
+        };
+        for follow_global in [true, false] {
+            assert!(
+                draw(follow_global, None) > 0,
+                "沿用全局 = {follow_global} 时该照常画出设置页"
+            );
+            assert_eq!(
+                draw(follow_global, Some(0.0)),
+                0,
+                "沿用全局 = {follow_global} 时还有内容没走进场，起步帧就露出来了"
+            );
+            assert!(
+                draw(follow_global, Some(0.15)) > 0,
+                "沿用全局 = {follow_global} 时进场途中应当已有内容浮出来"
+            );
+        }
+    }
+
+    fn fresh_toast_dir(tag: &str) -> aicraft_core::testutil::TempDir {
+        let tmp = aicraft_core::testutil::fresh_dir(tag);
+        let vdir = tmp.join("versions").join("26.4");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("26.4.json"), r#"{"id":"26.4"}"#).unwrap();
+        tmp
+    }
+
+    fn walk_shapes(shape: &egui::epaint::Shape, visit: &mut impl FnMut(&egui::epaint::Shape)) {
+        match shape {
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    walk_shapes(s, visit);
+                }
+            }
+            other => visit(other),
+        }
+    }
+
+    fn find_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Vec<egui::Rect> {
+        let mut found = Vec::new();
+        for cs in shapes {
+            walk_shapes(&cs.shape, &mut |s| {
+                if let egui::epaint::Shape::Text(t) = s
+                    && t.galley.text().contains(needle)
+                {
+                    found.push(egui::Rect::from_min_size(t.pos, t.galley.size()));
+                }
+            });
+        }
+        found
+    }
+
+    /// 包住 `at` 的那一圈提示底框（主题卡片底 + 主题描边）。
+    fn toast_frames(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2) -> Vec<egui::Rect> {
+        let mut found = Vec::new();
+        for cs in shapes {
+            walk_shapes(&cs.shape, &mut |s| {
+                if let egui::epaint::Shape::Rect(r) = s
+                    && r.fill == theme::card_fill()
+                    && r.stroke.color == theme::BORDER
+                    && r.rect.contains(at)
+                {
+                    found.push(r.rect);
+                }
+            });
+        }
+        found
+    }
+
+    #[test]
+    fn verify_toast_frame_walks_through_enter_hold_and_fade() {
+        assert!(
+            (2.5..=4.0).contains(&VERIFY_TOAST_SECS),
+            "提示总寿命应在 2.5–4 秒，实际 {}",
+            VERIFY_TOAST_SECS
+        );
+        for gone in [-0.01, VERIFY_TOAST_SECS, VERIFY_TOAST_SECS + 1.0] {
+            let frame = verify_toast_frame(gone, true);
+            assert!(!frame.visible, "{gone} 秒时提示应当已经消失");
+            assert_eq!(frame.alpha, 0.0);
+        }
+        // 入场：三次缓出，从下方 6px 外浮到位，同时由透明变实。
+        let start = verify_toast_frame(0.0, true);
+        assert!(start.visible);
+        assert_eq!(start.alpha, 0.0);
+        assert_eq!(start.rise, VERIFY_TOAST_RISE_PX);
+        let early = verify_toast_frame(0.05, true);
+        assert!(early.visible && early.alpha > 0.0 && early.alpha < 1.0);
+        assert!(early.rise > 0.0 && early.rise < VERIFY_TOAST_RISE_PX);
+        let mid_in = verify_toast_frame(VERIFY_TOAST_IN_SECS * 0.5, true);
+        assert!((mid_in.alpha - 0.875).abs() < 1e-4, "入场到一半应已到 0.875，实际 {}", mid_in.alpha);
+        assert!((mid_in.rise - VERIFY_TOAST_RISE_PX * 0.125).abs() < 1e-4);
+        // 停留：全不透明、不再偏移。
+        for at in [VERIFY_TOAST_IN_SECS, 1.0, VERIFY_TOAST_IN_SECS + VERIFY_TOAST_HOLD_SECS - 0.001] {
+            let frame = verify_toast_frame(at, true);
+            assert!(frame.visible, "{at} 秒时应在停留期");
+            assert_eq!(frame.alpha, 1.0);
+            assert_eq!(frame.rise, 0.0);
+        }
+        // 淡出：线性由实到虚，仍然留在最终位置。
+        let mid_out = verify_toast_frame(VERIFY_TOAST_SECS - VERIFY_TOAST_OUT_SECS * 0.5, true);
+        assert!(mid_out.visible);
+        assert!((mid_out.alpha - 0.5).abs() < 1e-4, "淡出到一半应剩 0.5，实际 {}", mid_out.alpha);
+        assert_eq!(mid_out.rise, 0.0);
+        let almost = verify_toast_frame(VERIFY_TOAST_SECS - 0.001, true);
+        assert!(almost.visible && almost.alpha > 0.0 && almost.alpha < 0.01);
+    }
+
+    #[test]
+    fn verify_toast_without_animation_shows_at_once_and_still_expires() {
+        for at in [0.0, 0.05, VERIFY_TOAST_IN_SECS * 0.5, 1.0, VERIFY_TOAST_SECS - 0.001] {
+            let frame = verify_toast_frame(at, false);
+            assert!(frame.visible, "{at} 秒时应直接显示");
+            assert_eq!(frame.alpha, 1.0, "关动画时不该有淡入，{at} 秒即全可见");
+            assert_eq!(frame.rise, 0.0, "关动画时不该有上浮");
+        }
+        for at in [-0.01, VERIFY_TOAST_SECS, VERIFY_TOAST_SECS + 1.0] {
+            let frame = verify_toast_frame(at, false);
+            assert!(!frame.visible, "{at} 秒时应照常到期消失");
+            assert_eq!(frame.alpha, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_clean_verify_raises_the_toast_and_a_new_one_restarts_its_clock() {
+        let tmp = fresh_toast_dir("manage-toast-state");
+        let mut state = State::new(&tmp, "26.4");
+        assert!(!state.notice_verified("26.5", 0), "别份实例的结果不该在眼前这份实例上弹提示");
+        assert!(state.verify_toast.is_none());
+        assert!(state.notice_verified("26.4", 0));
+        let mut first = state.verify_toast.expect("成功校验后应有提示");
+        assert_eq!(first.started, None, "起点应在第一次绘制时才钉住");
+        assert_eq!(first.elapsed(10.0), 0.0);
+        assert!((first.elapsed(12.5) - 2.5).abs() < 1e-4);
+        assert!(verify_toast_frame(first.elapsed(12.99), true).visible);
+        // 12.5 秒时又校验成功：整块换新，旧计时（10.0 + 3.0 = 13.0 截止）作废。
+        assert!(state.notice_verified("26.4", 0));
+        let mut second = state.verify_toast.expect("再次成功应换上新提示");
+        assert_eq!(second.started, None);
+        assert_eq!(second.elapsed(13.05), 0.0, "新提示该从它第一次绘制的时刻重新计时");
+        let frame = verify_toast_frame(second.elapsed(14.0), true);
+        assert!(frame.visible && frame.alpha == 1.0, "旧的截止时间不该关掉新提示");
+        assert!(!verify_toast_frame(first.elapsed(13.5), true).visible);
+        // 发现问题的结果让同一实例上还没消失的成功提示立刻收掉；别份实例的失败不动它。
+        assert!(!state.notice_verified("26.5", 1));
+        assert!(state.verify_toast.is_some());
+        assert!(!state.notice_verified("26.4", 2));
+        assert!(state.verify_toast.is_none(), "失败时不该还挂着「资源完整」的提示");
+    }
+
+    #[test]
+    fn the_verify_toast_sits_above_the_overview_cards_and_clears_when_it_expires() {
+        let tmp = fresh_toast_dir("manage-toast-render");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1125.0, 775.0));
+        let settings = aicraft_core::settings::Settings::default();
+        assert!(settings.animate_ui, "默认应开着界面动画");
+        let mut state = State::new(&tmp, "26.4");
+        state.head_at = None;
+        state.reveal_at = None;
+        state.nav_enter = theme::NavTween::settled(NAV_SETTLED);
+        state.verify_toast = Some(VerifyToast::new());
+        let mut java = crate::settings::JavaScan::default();
+        let mut icons = crate::icons::Cache::default();
+
+        let mut render = |state: &mut State, now: f64| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    // 真实窗口顶上那条 38px 标题栏；管理页从它下面开始。
+                    egui::Panel::top("verify-toast-titlebar").exact_size(38.0).show(ui, |_ui| {});
+                    page(ui, state, &tmp, &settings, &mut java, &mut icons, &[], false, false);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // 第一帧是 Area 的 sizing pass，不出图形；第二帧（elapsed = 1.0，停留期）才画。
+        let _warmup = render(&mut state, 10.0);
+        let out = render(&mut state, 11.0);
+        let texts = find_text(&out.shapes, VERIFY_TOAST_TEXT);
+        assert_eq!(texts.len(), 1, "停留期应画出且只画一次「{VERIFY_TOAST_TEXT}」");
+        let frames = toast_frames(&out.shapes, texts[0].center());
+        assert_eq!(frames.len(), 1, "提示文字应包在一圈主题底框里");
+        let frame = frames[0];
+        let center = frame.center();
+        // 1125×775 逻辑画布 + 38px 标题栏：内容区中线 651.5、让 50 → 601.5；
+        // 顶沿 38 + 15 = 53，框高 38，几何中心在 72。
+        assert!((center.x - 601.5).abs() <= 1.0, "提示横向没落到内容区标题右侧：{center:?}");
+        assert!((center.y - 72.0).abs() <= 1.0, "提示纵向没落在页头那一行：{center:?}");
+        let asked = egui::pos2(601.0, 94.0);
+        let distance = ((center.x - asked.x).powi(2) + (center.y - asked.y).powi(2)).sqrt();
+        assert!(distance <= 30.0, "提示中心距玩家红框中心 {distance:.1}px，超出 ±30px");
+        assert!(
+            frame.min.x >= screen.min.x
+                && frame.max.x <= screen.max.x
+                && frame.min.y >= screen.min.y
+                && frame.max.y <= screen.max.y,
+            "提示框 {frame:?} 超出窗口 {screen:?}"
+        );
+        let title = find_text(&out.shapes, "概览")
+            .into_iter()
+            .find(|r| r.left() >= 190.0)
+            .expect("右侧内容区的「概览」标题应当画出来");
+        assert!(!frame.intersects(title), "提示框 {frame:?} 压到了「概览」标题 {title:?}");
+        assert!(
+            (center.y - title.center().y).abs() <= 15.0,
+            "提示应与「概览」标题在同一水平行：提示中心 {}，标题中线 {}",
+            center.y,
+            title.center().y
+        );
+        // 第一张概览卡片（宽卡片）的顶沿应当在提示框底沿之下。
+        let mut first_card_top = f32::INFINITY;
+        for cs in &out.shapes {
+            walk_shapes(&cs.shape, &mut |s| {
+                if let egui::epaint::Shape::Rect(r) = s
+                    && r.fill == theme::card_fill()
+                    && r.rect.width() > 400.0
+                    && r.rect.top() > title.bottom()
+                {
+                    first_card_top = first_card_top.min(r.rect.top());
+                }
+            });
+        }
+        assert!(first_card_top.is_finite(), "概览页第一张卡片应当画出来");
+        assert!(
+            frame.bottom() <= first_card_top,
+            "提示框底沿 {} 压到了第一张卡片顶沿 {first_card_top}",
+            frame.bottom()
+        );
+        assert_eq!(state.verify_toast.and_then(|t| t.started), Some(10.0));
+
+        // 换到别的分栏：提示不挪位置，计时也不重来。
+        state.section = Section::Mods;
+        let out = render(&mut state, 11.5);
+        let texts = find_text(&out.shapes, VERIFY_TOAST_TEXT);
+        assert_eq!(texts.len(), 1, "切到模组列表后提示仍应在");
+        let moved = toast_frames(&out.shapes, texts[0].center())[0];
+        assert!(
+            (moved.center() - center).length() <= 0.01,
+            "换分栏把提示从 {frame:?} 挪到了 {moved:?}"
+        );
+        assert_eq!(state.verify_toast.and_then(|t| t.started), Some(10.0), "切分栏不该重置计时");
+
+        // 过了 3 秒：状态清空，不再绘制文字或底框。
+        let out = render(&mut state, 13.05);
+        assert!(state.verify_toast.is_none(), "到期后应把提示状态清掉，不再建 Area");
+        assert!(find_text(&out.shapes, VERIFY_TOAST_TEXT).is_empty(), "到期后不该再画提示文字");
+        for cs in &out.shapes {
+            walk_shapes(&cs.shape, &mut |s| {
+                if let egui::epaint::Shape::Rect(r) = s {
+                    assert!(
+                        !(r.fill == theme::card_fill()
+                            && r.stroke.color == theme::BORDER
+                            && r.rect.width() > 100.0
+                            && r.rect.width() < 400.0
+                            && r.rect.contains(center)),
+                        "到期后还残留着提示底框 {:?}",
+                        r.rect
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_verify_toast_skips_motion_when_animation_is_off_but_still_expires() {
+        let tmp = fresh_toast_dir("manage-toast-no-anim");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1125.0, 775.0));
+        let settings = aicraft_core::settings::Settings { animate_ui: false, ..Default::default() };
+        let mut state = State::new(&tmp, "26.4");
+        state.head_at = None;
+        state.reveal_at = None;
+        state.nav_enter = theme::NavTween::settled(NAV_SETTLED);
+        state.verify_toast = Some(VerifyToast::new());
+        let mut java = crate::settings::JavaScan::default();
+        let mut icons = crate::icons::Cache::default();
+
+        let mut render = |state: &mut State, now: f64| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::top("verify-toast-no-anim-titlebar").exact_size(38.0).show(ui, |_ui| {});
+                    page(ui, state, &tmp, &settings, &mut java, &mut icons, &[], false, false);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let _warmup = render(&mut state, 10.0);
+        // elapsed = 0.05：开着动画时此刻还在淡入、上浮；关着动画应当第一帧就完全到位。
+        let out = render(&mut state, 10.05);
+        let texts = find_text(&out.shapes, VERIFY_TOAST_TEXT);
+        assert_eq!(texts.len(), 1, "关动画时提示应直接显示");
+        let frames = toast_frames(&out.shapes, texts[0].center());
+        assert_eq!(frames.len(), 1);
+        let frame = frames[0];
+        assert!(
+            (frame.center().x - 601.5).abs() <= 1.0 && (frame.center().y - 71.0).abs() <= 1.0,
+            "关动画时不该上浮，中心应直接在 (601.5, 72)，实际 {:?}",
+            frame.center()
+        );
+        // 把这一帧真实网格化：提示区域里应当已经有全不透明（alpha = 255）的顶点。
+        let meshes = ctx.tessellate(out.shapes.clone(), 1.0);
+        let brightest = meshes
+            .iter()
+            .filter_map(|clipped| match &clipped.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => Some(
+                    mesh.vertices
+                        .iter()
+                        .filter(|v| {
+                            v.pos.x > frame.min.x && v.pos.x < frame.max.x && v.pos.y > frame.min.y && v.pos.y < frame.max.y
+                        })
+                        .map(|v| v.color.a())
+                        .max()
+                        .unwrap_or(0),
+                ),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(brightest, 255, "关动画时第一帧就应完全不透明，实际最高 alpha {brightest}");
+        assert_eq!(state.verify_toast.and_then(|t| t.started), Some(10.0));
+
+        // 停留到接近 3 秒仍在（只是不播淡出），一到 3 秒就消失。
+        let out = render(&mut state, 12.9);
+        assert_eq!(find_text(&out.shapes, VERIFY_TOAST_TEXT).len(), 1, "关动画时也应到 3 秒才消失");
+        let out = render(&mut state, 13.1);
+        assert!(state.verify_toast.is_none(), "关动画时计时仍应到期清空");
+        assert!(find_text(&out.shapes, VERIFY_TOAST_TEXT).is_empty(), "到期后不该还画着提示");
+        assert!(toast_frames(&out.shapes, frame.center()).is_empty(), "到期后不该还残留提示底框");
+    }
+
+    #[test]
+    fn the_verify_toast_lets_clicks_pass_through_to_the_widgets_below() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1125.0, 775.0));
+        let anchor = egui::Rect::from_min_max(egui::pos2(178.0, 38.0), egui::pos2(1125.0, 775.0));
+        let mut toast = Some(VerifyToast::new());
+        let mut hits = 0usize;
+        let mut drawn = 0usize;
+        let step = |toast: &mut Option<VerifyToast>, now: f64, events: Vec<egui::Event>, hits: &mut usize, drawn: &mut usize| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let behind = ui.interact(screen, ui.make_persistent_id("verify-toast-behind"), egui::Sense::click());
+                    if behind.clicked() {
+                        *hits += 1;
+                    }
+                    if verify_toast(ui.ctx(), toast, anchor, true) {
+                        *drawn += 1;
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let _warmup = step(&mut toast, 10.0, Vec::new(), &mut hits, &mut drawn);
+        // 到停留期（全不透明）再取提示框中心；第一帧仍是 sizing pass，不出图形。
+        let out = step(&mut toast, 11.0, Vec::new(), &mut hits, &mut drawn);
+        let texts = find_text(&out.shapes, VERIFY_TOAST_TEXT);
+        assert_eq!(texts.len(), 1, "点击测试前提示应已画出来");
+        let target = toast_frames(&out.shapes, texts[0].center())[0].center();
+        let button = |pressed: bool| egui::Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        step(&mut toast, 11.1, vec![egui::Event::PointerMoved(target)], &mut hits, &mut drawn);
+        step(&mut toast, 11.2, vec![button(true)], &mut hits, &mut drawn);
+        step(&mut toast, 11.3, vec![button(false)], &mut hits, &mut drawn);
+        assert!(toast.is_some(), "这几次点击都发生在提示还没到期的时候");
+        assert!(drawn >= 4, "点击期间提示应一直画着");
+        assert!(hits >= 1, "点在提示框正中却打不着底下的控件：提示层拦住了输入");
+    }
+
+    #[test]
+    fn the_verify_button_can_be_pressed_again_while_the_toast_is_showing() {
+        let tmp = fresh_toast_dir("manage-toast-reclick");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1125.0, 775.0));
+        let settings = aicraft_core::settings::Settings::default();
+        let mut state = State::new(&tmp, "26.4");
+        state.head_at = None;
+        state.reveal_at = None;
+        state.nav_enter = theme::NavTween::settled(NAV_SETTLED);
+        state.verify_toast = Some(VerifyToast::new());
+        let mut java = crate::settings::JavaScan::default();
+        let mut icons = crate::icons::Cache::default();
+        let mut render = |state: &mut State, now: f64, events: Vec<egui::Event>| -> (egui::FullOutput, Option<Action>) {
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::top("verify-toast-reclick-titlebar").exact_size(38.0).show(ui, |_ui| {});
+                    action = page(ui, state, &tmp, &settings, &mut java, &mut icons, &[], false, false);
+                },
+            );
+            out.textures_delta.clear();
+            (out, action)
+        };
+        let _ = render(&mut state, 10.0, Vec::new());
+        let (out, _) = render(&mut state, 10.1, Vec::new());
+        assert_eq!(find_text(&out.shapes, VERIFY_TOAST_TEXT).len(), 1, "提示应当正在显示");
+        let button = find_text(&out.shapes, "校验资源")
+            .into_iter()
+            .next()
+            .expect("「校验资源」按钮应当画出来")
+            .center();
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut clicked = false;
+        for (now, events) in [
+            (10.2, vec![egui::Event::PointerMoved(button)]),
+            (10.3, vec![press(true)]),
+            (10.4, vec![press(false)]),
+        ] {
+            let (_, action) = render(&mut state, now, events);
+            if matches!(action, Some(Action::VerifyResources)) {
+                clicked = true;
+            }
+        }
+        assert!(clicked, "提示显示期间再点「校验资源」应当照常触发校验");
+        assert!(state.verify_toast.is_some(), "再点一下按钮不该把提示本身弄没");
     }
 }

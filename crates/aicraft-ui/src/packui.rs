@@ -106,6 +106,14 @@ impl State {
         self.reading = None;
         self.stage = None;
     }
+
+    /// 有整合包正等着处理（读清单中，或者停在「确认实例名」那一步）。
+    ///
+    /// 下载队列下完一个包时要先问它一句：手上已经压着一个包了，
+    /// 再塞第二个进来只会把前一个顶掉。
+    pub fn busy(&self) -> bool {
+        self.stage.is_some()
+    }
 }
 
 /// 文件名是不是像整合包。
@@ -177,7 +185,7 @@ pub fn drop_overlay(ctx: &egui::Context) {
     painter.text(
         center - egui::vec2(0.0, 16.0),
         egui::Align2::CENTER_CENTER,
-        "松手就导入",
+        "松开鼠标即开始导入",
         egui::FontId::proportional(22.0),
         theme::TEXT,
     );
@@ -227,7 +235,7 @@ pub fn modal(
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new("正在读整合包…")
+                            RichText::new("正在读取整合包…")
                                 .size(14.0)
                                 .strong()
                                 .color(theme::TEXT),
@@ -259,7 +267,7 @@ pub fn modal(
                 .show(ctx, |ui| {
                     ui.set_width(380.0);
                     ui.label(
-                        RichText::new("这个整合包装不了")
+                        RichText::new("该整合包无法导入")
                             .size(15.0)
                             .strong()
                             .color(theme::TEXT),
@@ -317,19 +325,19 @@ pub fn modal(
                             meta_chip(ui, loader);
                         }
                         if files > 0 {
-                            meta_chip(ui, &format!("{} 个文件要下载", files));
+                            meta_chip(ui, &format!("需下载 {} 个文件", files));
                         }
                     });
                     ui.add_space(12.0);
 
                     ui.label(
-                        RichText::new("装成哪个实例")
+                        RichText::new("实例名称")
                             .size(11.5)
                             .color(theme::TEXT_WEAK),
                     );
                     let mut edit = ui.add(
                         egui::TextEdit::singleline(&mut instance)
-                            .hint_text("比如 26.3-FO")
+                            .hint_text("例如 26.3-FO")
                             .desired_width(f32::INFINITY),
                     );
                     theme::input_menu(&mut edit, &mut instance, false);
@@ -342,7 +350,7 @@ pub fn modal(
                         }
                         None => {
                             ui.label(
-                                RichText::new(format!("会装到 versions/{}", instance.trim()))
+                                RichText::new(format!("将安装到 versions/{}", instance.trim()))
                                     .size(11.0)
                                     .color(theme::TEXT_WEAK),
                             );
@@ -408,14 +416,14 @@ fn format_extension(format: &str) -> &'static str {
 pub fn name_hint(instance: &str, game_dir: &Path) -> Option<String> {
     let name = instance.trim();
     if name.is_empty() {
-        return Some("名字不能是空的".to_string());
+        return Some("实例名不能为空".to_string());
     }
     if !aicraft_core::install::is_valid_instance_name(name) {
-        return Some("不能含 \\ / : * ? \" < > |，也不能是 . 或 ..".to_string());
+        return Some("不能包含 \\ / : * ? \" < > | 这些字符，也不能是 . 或 ..".to_string());
     }
     if aicraft_core::install::is_installed(game_dir, name) {
         return Some(format!(
-            "当前目录里已经有 versions/{} 了，换一个名字吧",
+            "当前目录中已存在 versions/{}，请更换名称",
             name
         ));
     }

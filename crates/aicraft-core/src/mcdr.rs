@@ -92,14 +92,14 @@ impl Env {
         let floor = format!("{}.{}", MIN_PYTHON.0, MIN_PYTHON.1);
         match (&self.python, &self.mcdr_version) {
             (None, _) => Some(format!(
-                "没找到 Python {floor} 以上。先去装一个 Python，装的时候记得勾上「Add Python to PATH」。"
+                "未找到 Python {floor} 或更高版本。请先安装 Python，安装时需勾选「Add Python to PATH」。"
             )),
             (Some(p), None) if !p.usable() => Some(format!(
-                "本机只有 {}，MCDR 要 {floor} 以上。",
+                "本机仅有 {}，MCDR 需要 {floor} 以上版本。",
                 p.label()
             )),
             (Some(p), None) => Some(format!(
-                "{} 有了，但没装 MCDR。在命令行里跑一句：\n{} -m pip install {}",
+                "已检测到 {}，但未安装 MCDR。请在命令行中执行：\n{} -m pip install {}",
                 p.label(),
                 p.path.display(),
                 PACKAGE
@@ -143,7 +143,7 @@ pub fn detect() -> Env {
 
     if env.python.is_none() {
         if let Some(old) = too_old {
-            env.note = Some(format!("只有 {}，太旧了。", old.label()));
+            env.note = Some(format!("本机仅有 {}，版本过低。", old.label()));
         }
         return env;
     }
@@ -236,17 +236,17 @@ pub fn latest_version() -> Result<String, String> {
     let text = crate::transport::fetch_text(
         "https://pypi.tuna.tsinghua.edu.cn/pypi/mcdreforged/json",
     )
-    .map_err(|e| format!("问 PyPI 失败: {e}"))?;
+    .map_err(|e| format!("查询 PyPI 失败：{e}"))?;
     parse_latest(&text)
 }
 
 fn parse_latest(text: &str) -> Result<String, String> {
-    let root = crate::json::parse(text).map_err(|e| format!("PyPI 的响应读不了: {}", e))?;
+    let root = crate::json::parse(text).map_err(|e| format!("无法解析 PyPI 的响应：{}", e))?;
     root.get("info")
         .and_then(|info| info.get("version"))
         .and_then(crate::json::Json::as_str)
         .map(str::to_string)
-        .ok_or_else(|| "PyPI 的响应里没有版本号".to_string())
+        .ok_or_else(|| "PyPI 的响应中缺少版本号".to_string())
 }
 
 // ---------------------------------------------------------------- 目录识别
@@ -280,23 +280,23 @@ pub fn create_skeleton(
     handler: &str,
     language: &str,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("建 {} 失败: {}", dir.display(), e))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{}", dir.display(), e))?;
     for sub in [PLUGINS_DIR, LOGS_DIR, SERVER_SUBDIR] {
         let path = dir.join(sub);
-        std::fs::create_dir_all(&path).map_err(|e| format!("建 {} 失败: {}", path.display(), e))?;
+        std::fs::create_dir_all(&path).map_err(|e| format!("无法创建 {}：{}", path.display(), e))?;
     }
 
     let config = dir.join(CONFIG_FILE);
     // 已经有一份就别覆盖——里面可能被玩家调过（比如改了端口、加了插件参数）。
     if !config.exists() {
         std::fs::write(&config, config_body(start_command, handler, language))
-            .map_err(|e| format!("写 {} 失败: {}", config.display(), e))?;
+            .map_err(|e| format!("无法写入 {}：{}", config.display(), e))?;
     }
 
     let permission = dir.join(PERMISSION_FILE);
     if !permission.exists() {
         std::fs::write(&permission, permission_body())
-            .map_err(|e| format!("写 {} 失败: {}", permission.display(), e))?;
+            .map_err(|e| format!("无法写入 {}：{}", permission.display(), e))?;
     }
     Ok(())
 }
@@ -352,7 +352,7 @@ pub fn write_start_bat(dir: &Path, python: &Path) -> Result<PathBuf, String> {
          pause\r\n",
         python.display()
     );
-    std::fs::write(&bat, body).map_err(|e| format!("写 {} 失败: {}", bat.display(), e))?;
+    std::fs::write(&bat, body).map_err(|e| format!("无法写入 {}：{}", bat.display(), e))?;
     Ok(bat)
 }
 

@@ -66,7 +66,8 @@ pub struct Wipe {
     tex: Option<egui::TextureHandle>,
     asked_at: Option<Instant>,
     /// 什么时候开始擦的。截图回来之前一直是 None，那段时间顶栏已经是新样子了。
-    started_at: Option<Instant>,
+    /// 按帧累加，切后台再回来不会一步擦完。
+    started_at: Option<theme::Clock>,
 }
 
 impl Default for Wipe {
@@ -138,8 +139,10 @@ impl Wipe {
         // 旧画面已经拿到手，现在才把新样子灌进主题 —— 从这一帧起顶栏按新样子画，
         // 旧的那一截由 `paint` 盖回去。
         self.apply();
-        let started = *self.started_at.get_or_insert_with(Instant::now);
-        if started.elapsed() < DURATION {
+        // 钟在 `poll` 里推进：它每帧都会被叫一次，`paint` 可能因为别处提前
+        // 返回而漏掉一帧，靠它推就会卡住不结束。
+        let clock = self.started_at.get_or_insert_with(theme::Clock::new);
+        if clock.tick(ctx) < DURATION.as_secs_f32() {
             return true;
         }
         self.clear();
@@ -169,10 +172,10 @@ impl Wipe {
 
     /// 把还没擦到的旧顶栏贴回去。
     pub fn paint(&self, ctx: &egui::Context) {
-        let (Some(dir), Some(tex), Some(started)) = (self.dir, &self.tex, self.started_at) else {
+        let (Some(dir), Some(tex), Some(clock)) = (self.dir, &self.tex, self.started_at) else {
             return;
         };
-        let t = started.elapsed().as_secs_f32() / DURATION.as_secs_f32();
+        let t = clock.elapsed() / DURATION.as_secs_f32();
         if t >= 1.0 {
             return;
         }

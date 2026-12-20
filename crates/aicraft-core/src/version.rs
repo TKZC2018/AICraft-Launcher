@@ -245,7 +245,7 @@ where
     while let Some(current) = next {
         if seen.iter().any(|s| s == &current) {
             return Err(VersionError::new(format!(
-                "版本继承链成环：{} -> {}",
+                "版本继承链成环：{} → {}",
                 seen.join(" -> "),
                 current
             )));
@@ -284,7 +284,7 @@ pub fn load_chain_from_dir(game_dir: &std::path::Path, id: &str) -> Result<Vec<R
             .join(format!("{}.json", version_id));
         std::fs::read_to_string(&path).map_err(|e| {
             VersionError::new(format!(
-                "读取 {} 失败: {}（版本「{}」声明了 inheritsFrom，父版本必须先装上）",
+                "无法读取 {}：{}（版本「{}」声明了 inheritsFrom，需先安装父版本）",
                 path.display(),
                 e,
                 id
@@ -324,12 +324,12 @@ pub fn missing_parent(game_dir: &std::path::Path, id: &str) -> Option<String> {
 
 fn raw_from_json(root: &Json) -> Result<RawVersion> {
     if root.as_object().is_none() {
-        return Err(VersionError::new("版本清单顶层不是对象"));
+        return Err(VersionError::new("版本清单的顶层不是对象"));
     }
     let id = root
         .get("id")
         .and_then(Json::as_str)
-        .ok_or_else(|| VersionError::new("版本清单缺少 id"))?
+        .ok_or_else(|| VersionError::new("版本清单中缺少 id"))?
         .to_string();
 
     let mut raw = RawVersion {

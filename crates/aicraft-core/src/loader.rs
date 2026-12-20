@@ -144,7 +144,7 @@ pub fn fetch_text_any(bases: &[&str], rest: &str) -> Result<String, String> {
             Err(e) => errors.push(format!("{}: {}", url, e)),
         }
     }
-    Err(format!("都拿不到，试过：{}", errors.join("；")))
+    Err(format!("均无法获取，已尝试：{}", errors.join("；")))
 }
 
 /// 从一组候选地址里挑第一个能用的下载到 `dest`。
@@ -157,7 +157,7 @@ pub fn download_any(bases: &[&str], rest: &str, dest: &Path) -> Result<PathBuf, 
             Err(e) => errors.push(format!("{}: {}", url, e)),
         }
     }
-    Err(format!("都下不下来，试过：{}", errors.join("；")))
+    Err(format!("均下载失败，已尝试：{}", errors.join("；")))
 }
 
 // ---------------------------------------------------------------- 下载源
@@ -213,7 +213,7 @@ pub fn download_urls(urls: &[String], dest: &Path) -> Result<PathBuf, String> {
             Err(e) => errors.push(format!("{}: {}", url, e)),
         }
     }
-    Err(format!("都下不下来，试过：{}", errors.join("；")))
+    Err(format!("均下载失败，已尝试：{}", errors.join("；")))
 }
 
 /// 列出某个游戏版本可用的 Fabric 加载器。
@@ -230,9 +230,9 @@ pub fn list_fabric_loaders(
 ///
 /// 形状是数组，每项 `{"loader":{"version":"0.16.10","stable":true},...}`。
 pub fn parse_fabric_loaders(text: &str, mc_version: &str) -> Result<Vec<LoaderVersion>, String> {
-    let root = json::parse(text).map_err(|e| format!("解析 Fabric 列表失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析 Fabric 列表失败：{}", e))?;
     let Some(items) = root.as_array() else {
-        return Err("Fabric 列表不是数组".to_string());
+        return Err("Fabric 列表格式不正确（应为数组）".to_string());
     };
     let mut out = Vec::new();
     for item in items {
@@ -249,7 +249,7 @@ pub fn parse_fabric_loaders(text: &str, mc_version: &str) -> Result<Vec<LoaderVe
         });
     }
     if out.is_empty() {
-        return Err(format!("Fabric 没有适用于 {} 的加载器", mc_version));
+        return Err(format!("没有适用于 {} 的 Fabric 加载器", mc_version));
     }
     Ok(out)
 }
@@ -287,14 +287,18 @@ pub fn install_fabric<F>(
 where
     F: FnMut(&str),
 {
+    // 先拦这一条再去联网：界面遇到同名会先换个名字（`26.4` → `26.4-Fabric`），
+    // 这里是最后一道闸，没必要让玩家白等一趟下载才被告知装不了。
+    refuse_official_name(instance.map(str::trim).unwrap_or(""), mc_version)?;
+
     on_log(&format!(
-        "获取 Fabric {} 的清单（游戏 {}）…",
+        "正在获取 Fabric {} 的清单（游戏 {}）…",
         loader_version, mc_version
     ));
     let profile_json = fabric_profile(mc_version, loader_version, *mirror)?;
 
     let parsed =
-        parse_version(&profile_json).map_err(|e| format!("解析 Fabric 清单失败: {}", e))?;
+        parse_version(&profile_json).map_err(|e| format!("解析 Fabric 清单失败：{}", e))?;
     let default_name = if parsed.id.is_empty() {
         format!("fabric-loader-{}-{}", loader_version, mc_version)
     } else {
@@ -318,7 +322,7 @@ where
     )?;
 
     on_log(&format!(
-        "Fabric 需要 {} 个文件，约 {:.1} MB",
+        "Fabric 需要下载 {} 个文件，约 {:.1} MB",
         plan.items.len(),
         plan.total_bytes as f64 / 1_048_576.0
     ));
@@ -346,7 +350,7 @@ where
     )?;
 
     if report.cancelled {
-        on_log("Fabric 安装被取消");
+        on_log("Fabric 安装已取消");
         return Ok(InstallOutcome {
             instance: String::new(),
             cancelled: true,
@@ -360,19 +364,34 @@ where
             .map(|(p, m)| format!("{}（{}）", p.display(), m))
             .unwrap_or_default();
         return Err(format!(
-            "{} 个库下载失败，第一个是 {}",
+            "{} 个库下载失败，首个失败项为 {}",
             report.failed, first
         ));
     }
 
     on_log(&format!(
-        "Fabric 装好了：versions/{}（下载 {} 个文件）",
+        "Fabric 安装完成：versions/{}（共下载 {} 个文件）",
         plan.version_id, report.downloaded
     ));
     Ok(InstallOutcome {
         instance: plan.version_id,
         cancelled: false,
     })
+}
+
+/// 加载器不许装进官方版本号自己那个目录。
+///
+/// 实例名撞上官方版本号时，加载器清单会写进 `versions/<官方版本号>/`，
+/// 把原版那一百多个库换成加载器自己的几条；装完还会被压平一次，
+/// 原版清单就再也回不来了。宁可让这一趟失败，也不能动那份数据。
+fn refuse_official_name(instance: &str, mc_version: &str) -> Result<(), String> {
+    if instance != mc_version {
+        return Ok(());
+    }
+    Err(format!(
+        "实例名「{}」与官方版本号相同，加载器无法装入该目录：会覆盖原版清单。请改用「{}-Fabric」之类的名字。",
+        instance, mc_version
+    ))
 }
 
 /// 玩家给的实例名合不合用；不合用就退回默认名。
@@ -437,7 +456,7 @@ pub fn parse_forge_metadata(text: &str, mc_version: &str) -> Result<Vec<LoaderVe
         });
     }
     if out.is_empty() {
-        return Err(format!("Forge 没有适用于 {} 的版本", mc_version));
+        return Err(format!("没有适用于 {} 的 Forge 版本", mc_version));
     }
     out.sort_by(|a, b| compare_versions(&b.version, &a.version));
     Ok(out)
@@ -447,9 +466,9 @@ pub fn parse_forge_metadata(text: &str, mc_version: &str) -> Result<Vec<LoaderVe
 ///
 /// 形状是数组，每项 `{"version":"47.0.1","mcversion":"1.20.1","build":47000001,...}`。
 pub fn parse_forge_versions(text: &str, mc_version: &str) -> Result<Vec<LoaderVersion>, String> {
-    let root = json::parse(text).map_err(|e| format!("解析 Forge 列表失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析 Forge 列表失败：{}", e))?;
     let Some(items) = root.as_array() else {
-        return Err("Forge 列表不是数组".to_string());
+        return Err("Forge 列表格式不正确（应为数组）".to_string());
     };
     let mut out: Vec<(i64, LoaderVersion)> = Vec::new();
     for item in items {
@@ -469,7 +488,7 @@ pub fn parse_forge_versions(text: &str, mc_version: &str) -> Result<Vec<LoaderVe
     out.sort_by_key(|a| std::cmp::Reverse(a.0));
     let out: Vec<LoaderVersion> = out.into_iter().map(|(_, v)| v).collect();
     if out.is_empty() {
-        return Err(format!("Forge 没有适用于 {} 的版本", mc_version));
+        return Err(format!("没有适用于 {} 的 Forge 版本", mc_version));
     }
     Ok(out)
 }
@@ -525,18 +544,18 @@ where
     }
 
     let dest_dir = game_dir.join("cache");
-    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("建缓存目录失败: {}", e))?;
+    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("无法创建缓存目录：{}", e))?;
     let installer = dest_dir.join(format!("forge-{}-{}-installer.jar", mc_version, forge_version));
 
     if !installer.is_file() {
-        on_log(&format!("下载 Forge {} 安装器…", forge_version));
+        on_log(&format!("正在下载 Forge {} 安装器…", forge_version));
         let rest = format!(
             "/net/minecraftforge/forge/{mc}-{fv}/forge-{mc}-{fv}-installer.jar",
             mc = mc_version,
             fv = forge_version
         );
         download_any(&forge_bases(mirror), &rest, &installer)
-            .map_err(|e| format!("下载 Forge 安装器失败: {}", e))?;
+            .map_err(|e| format!("下载 Forge 安装器失败：{}", e))?;
     }
 
     // 先把安装器要用的库自己下好。
@@ -564,7 +583,7 @@ where
     ensure_launcher_profiles(game_dir, &mut on_log)?;
 
     let java = installer_java(game_dir, mc_version)?;
-    on_log(&format!("用 {} 运行 Forge 安装器…", java.display()));
+    on_log(&format!("正在使用 {} 运行 Forge 安装器…", java.display()));
 
     if !run_installer(
         &java,
@@ -575,7 +594,7 @@ where
         on_progress,
         &mut on_log,
     )? {
-        on_log("安装被取消，Forge 没有装好");
+        on_log("安装已取消，Forge 未能安装完成");
         return Ok(InstallOutcome {
             instance: String::new(),
             cancelled: true,
@@ -585,7 +604,7 @@ where
     let instance = format!("{}-forge-{}", mc_version, forge_version);
     if !crate::install::is_installed(game_dir, &instance) {
         return Err(format!(
-            "安装器跑完了，但没找到 versions/{} —— 安装器可能换了命名",
+            "安装器已执行完毕，但未找到 versions/{}；安装器可能更改了命名规则",
             instance
         ));
     }
@@ -593,11 +612,11 @@ where
     // 安装器只会叫 `1.20.1-forge-47.0.1`，玩家想叫什么得装完再搬。
     let wanted = clean_instance_name(asked, &instance);
     if wanted != instance {
-        on_log(&format!("把实例改名成 {}…", wanted));
+        on_log(&format!("正在将实例重命名为 {}…", wanted));
         crate::install::rename_instance(game_dir, &instance, &wanted)?;
     }
 
-    on_log(&format!("Forge 装好了：versions/{}", wanted));
+    on_log(&format!("Forge 安装完成：versions/{}", wanted));
     Ok(InstallOutcome {
         instance: wanted,
         cancelled: false,
@@ -662,9 +681,9 @@ pub fn parse_neoforge_bmclapi_list(
     text: &str,
     mc_version: &str,
 ) -> Result<Vec<LoaderVersion>, String> {
-    let root = json::parse(text).map_err(|e| format!("解析 NeoForge 镜像列表失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析 NeoForge 镜像列表失败：{}", e))?;
     let Some(items) = Json::as_array(&root) else {
-        return Err("NeoForge 镜像列表顶层不是数组".to_string());
+        return Err("NeoForge 镜像列表格式不正确（顶层应为数组）".to_string());
     };
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -689,7 +708,7 @@ pub fn parse_neoforge_bmclapi_list(
         });
     }
     if out.is_empty() {
-        return Err(format!("NeoForge 没有适用于 {} 的版本", mc_version));
+        return Err(format!("没有适用于 {} 的 NeoForge 版本", mc_version));
     }
     // 列表是文本序的，按版本号从新到旧更稳妥
     out.sort_by(|a, b| compare_versions(&b.version, &a.version));
@@ -729,9 +748,9 @@ pub fn parse_neoforge_versions(
     text: &str,
     mc_version: &str,
 ) -> Result<Vec<LoaderVersion>, String> {
-    let root = json::parse(text).map_err(|e| format!("解析 NeoForge 列表失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析 NeoForge 列表失败：{}", e))?;
     let Some(items) = root.get("versions").and_then(Json::as_array) else {
-        return Err("NeoForge 列表缺少 versions".to_string());
+        return Err("NeoForge 列表中缺少 versions 字段".to_string());
     };
     let mut out = Vec::new();
     for item in items {
@@ -750,7 +769,7 @@ pub fn parse_neoforge_versions(
     // 官方给的是从旧到新，界面上想先看到新的
     out.reverse();
     if out.is_empty() {
-        return Err(format!("NeoForge 没有适用于 {} 的版本", mc_version));
+        return Err(format!("没有适用于 {} 的 NeoForge 版本", mc_version));
     }
     Ok(out)
 }
@@ -835,30 +854,30 @@ where
     }
 
     let cache = game_dir.join("cache");
-    std::fs::create_dir_all(&cache).map_err(|e| format!("建缓存目录失败: {}", e))?;
+    std::fs::create_dir_all(&cache).map_err(|e| format!("无法创建缓存目录：{}", e))?;
     let installer = cache.join(format!("neoforge-{}-installer.jar", neoforge_version));
 
     if !installer.is_file() {
-        on_log(&format!("下载 NeoForge {} 安装器…", neoforge_version));
+        on_log(&format!("正在下载 NeoForge {} 安装器…", neoforge_version));
         download_urls(
             &neoforge_installer_candidates(neoforge_version, mirror),
             &installer,
         )
-        .map_err(|e| format!("下载 NeoForge 安装器失败: {}", e))?;
+        .map_err(|e| format!("下载 NeoForge 安装器失败：{}", e))?;
     }
 
     // 安装器得能读出来才算下载完整。下到一半会报 `Invalid or corrupt jarfile`，
     // 所以这里先自检一遍，坏了就删掉重下。
     if crate::natives::read_zip_entries(&installer).is_err() {
-        on_log("安装器不完整，重新下载…");
+        on_log("安装器不完整，正在重新下载…");
         let _ = std::fs::remove_file(&installer);
         download_urls(
             &neoforge_installer_candidates(neoforge_version, mirror),
             &installer,
         )
-        .map_err(|e| format!("重新下载 NeoForge 安装器失败: {}", e))?;
+        .map_err(|e| format!("重新下载 NeoForge 安装器失败：{}", e))?;
         if crate::natives::read_zip_entries(&installer).is_err() {
-            return Err("NeoForge 安装器反复下载都不完整，请稍后重试".to_string());
+            return Err("NeoForge 安装器多次下载均不完整，请稍后重试".to_string());
         }
     }
 
@@ -881,7 +900,7 @@ where
 
     let mc_version = neoforge_game_version(neoforge_version).unwrap_or_default();
     let java = installer_java(game_dir, &mc_version)?;
-    on_log(&format!("用 {} 运行 NeoForge 安装器…", java.display()));
+    on_log(&format!("正在使用 {} 运行 NeoForge 安装器…", java.display()));
 
     if !run_installer(
         &java,
@@ -892,7 +911,7 @@ where
         on_progress,
         &mut on_log,
     )? {
-        on_log("安装被取消，NeoForge 没有装好");
+        on_log("安装已取消，NeoForge 未能安装完成");
         return Ok(InstallOutcome {
             instance: String::new(),
             cancelled: true,
@@ -902,18 +921,18 @@ where
     let instance = format!("neoforge-{}", neoforge_version);
     if !crate::install::is_installed(game_dir, &instance) {
         return Err(format!(
-            "安装器跑完了，但没找到 versions/{} —— 安装器可能换了命名",
+            "安装器已执行完毕，但未找到 versions/{}；安装器可能更改了命名规则",
             instance
         ));
     }
 
     let wanted = clean_instance_name(asked, &instance);
     if wanted != instance {
-        on_log(&format!("把实例改名成 {}…", wanted));
+        on_log(&format!("正在将实例重命名为 {}…", wanted));
         crate::install::rename_instance(game_dir, &instance, &wanted)?;
     }
 
-    on_log(&format!("NeoForge 装好了：versions/{}", wanted));
+    on_log(&format!("NeoForge 安装完成：versions/{}", wanted));
     Ok(InstallOutcome {
         instance: wanted,
         cancelled: false,
@@ -940,19 +959,19 @@ where
 {
     // 安装器在解包、打补丁，这一步没有任何可靠的进度可报。
     on_progress(LoaderProgress::Working(format!(
-        "正在运行 {} 安装器（解包与打补丁，可能几分钟）…",
+        "正在运行 {} 安装器（解包与打补丁，可能需要数分钟）…",
         label
     )));
     use std::process::Stdio;
 
     let cache = game_dir.join("cache");
-    std::fs::create_dir_all(&cache).map_err(|e| format!("建缓存目录失败: {}", e))?;
+    std::fs::create_dir_all(&cache).map_err(|e| format!("无法创建缓存目录：{}", e))?;
     let out_path = cache.join("installer-out.log");
     let err_path = cache.join("installer-err.log");
     let out = std::fs::File::create(&out_path)
-        .map_err(|e| format!("创建安装器输出文件失败: {}", e))?;
+        .map_err(|e| format!("无法创建安装器输出文件：{}", e))?;
     let err = std::fs::File::create(&err_path)
-        .map_err(|e| format!("创建安装器输出文件失败: {}", e))?;
+        .map_err(|e| format!("无法创建安装器输出文件：{}", e))?;
 
     // 安装器会解包、打补丁，中间产物全扔在 `java.io.tmpdir` 里。
     // 默认是 `%TEMP%`，本进程被限制得紧的时候（沙箱、低完整性标记、
@@ -960,7 +979,7 @@ where
     // `java.nio.file.AccessDeniedException: …\Temp\forge_installer…` 就退出。
     // 游戏目录是我们自己写过的，一定能写，把临时目录指过去最稳。
     let temp_dir = cache.join("installer-tmp");
-    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("建安装器临时目录失败: {}", e))?;
+    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("无法创建安装器临时目录：{}", e))?;
 
     let mut child = crate::spawn::silent(java)
         .arg(format!("-Djava.io.tmpdir={}", temp_dir.display()))
@@ -975,7 +994,7 @@ where
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
         .spawn()
-        .map_err(|e| format!("启动安装器失败: {}", e))?;
+        .map_err(|e| format!("无法启动安装器：{}", e))?;
 
     let status = loop {
         if cancel.is_cancelled() {
@@ -988,7 +1007,7 @@ where
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
             Err(e) => {
                 let _ = child.kill();
-                return Err(format!("等待安装器失败: {}", e));
+                return Err(format!("等待安装器结束时出错：{}", e));
             }
         }
     };
@@ -1008,7 +1027,7 @@ where
         None => Ok(false),
         Some(status) if status.success() => Ok(true),
         Some(status) => Err(format!(
-            "{} 安装器退出码 {:?}",
+            "{} 安装器退出码为 {:?}",
             label,
             status.code().unwrap_or(-1)
         )),
@@ -1037,7 +1056,7 @@ where
     F: FnMut(&str),
 {
     let entries = crate::natives::read_zip_entries(installer)
-        .map_err(|e| format!("读安装器失败: {}", e))?;
+        .map_err(|e| format!("无法读取安装器：{}", e))?;
 
     let mut wanted: Vec<(String, String)> = Vec::new(); // (相对路径, 下载地址)
     for name in ["install_profile.json", "version.json"] {
@@ -1046,7 +1065,7 @@ where
         };
         let data = entry
             .read_data_within(installer, MAX_INSTALLER_JSON)
-            .map_err(|e| format!("读安装器里的 {} 失败: {}", name, e))?;
+            .map_err(|e| format!("无法读取安装器中的 {}：{}", name, e))?;
         let text = String::from_utf8_lossy(&data).to_string();
         collect_artifacts(&text, &mut wanted);
     }
@@ -1056,7 +1075,7 @@ where
     }
 
     on_log(&format!(
-        "预置 {} 个库（走{}）…",
+        "正在预置 {} 个库（使用{}）…",
         wanted.len(),
         source_label
     ));
@@ -1104,12 +1123,12 @@ where
     }
 
     if !failed.is_empty() {
-        on_log(&format!("有 {} 个库没预置成功，先让安装器自己试", failed.len()));
+        on_log(&format!("有 {} 个库未能预置成功，将先由安装器自行尝试", failed.len()));
         for item in failed.iter().take(5) {
             on_log(&format!("  {}", item));
         }
     }
-    on_log(&format!("预置完成：新下 {} 个", done));
+    on_log(&format!("预置完成：新下载 {} 个", done));
     Ok(())
 }
 
@@ -1177,15 +1196,15 @@ pub fn fabric_api_download(mc_version: &str) -> Result<(String, String, String),
         "{}/project/fabric-api/version?game_versions=%5B%22{}%22%5D&loaders=%5B%22fabric%22%5D",
         MODRINTH_API, mc_version
     );
-    let text = crate::transport::fetch_text(&url).map_err(|e| format!("查 Fabric API 失败: {}", e))?;
+    let text = crate::transport::fetch_text(&url).map_err(|e| format!("查询 Fabric API 失败：{}", e))?;
     parse_modrinth_files(&text)
 }
 
 /// 从 Modrinth 的版本列表里挑第一个主文件。
 pub fn parse_modrinth_files(text: &str) -> Result<(String, String, String), String> {
-    let root = json::parse(text).map_err(|e| format!("解析 Modrinth 结果失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析 Modrinth 结果失败：{}", e))?;
     let Some(items) = root.as_array() else {
-        return Err("Modrinth 结果不是数组".to_string());
+        return Err("Modrinth 结果格式不正确（应为数组）".to_string());
     };
     for item in items {
         let number = item
@@ -1211,7 +1230,7 @@ pub fn parse_modrinth_files(text: &str) -> Result<(String, String, String), Stri
             .unwrap_or("fabric-api.jar");
         return Ok((number, url.to_string(), filename.to_string()));
     }
-    Err("Modrinth 上没有找到可下载的文件".to_string())
+    Err("Modrinth 上未找到可下载的文件".to_string())
 }
 
 /// 把 Fabric API 装进某个实例的 `mods/`。
@@ -1235,7 +1254,7 @@ where
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    on_log(&format!("查 Fabric API（游戏 {}）…", mc_version));
+    on_log(&format!("正在查询 Fabric API（游戏 {}）…", mc_version));
     let (number, url, filename) = fabric_api_download(mc_version)?;
 
     let mods_dir = match crate::instance::detect_mode(game_dir, instance) {
@@ -1245,23 +1264,23 @@ where
         crate::instance::InstanceMode::Shared => game_dir.join("mods"),
     };
     std::fs::create_dir_all(&mods_dir)
-        .map_err(|e| format!("建 mods 目录失败（{}）: {}", mods_dir.display(), e))?;
+        .map_err(|e| format!("无法创建 mods 目录（{}）：{}", mods_dir.display(), e))?;
 
     let dest = mods_dir.join(&filename);
-    on_log(&format!("下载 Fabric API {}…", number));
+    on_log(&format!("正在下载 Fabric API {}…", number));
     match crate::transport::download_with_cancel(&url, &dest, None, None, cancel) {
         Ok(_) => {}
         Err(e) if e.is_cancelled() => {
-            on_log("Fabric API 的下载被取消，没放进去");
+            on_log("Fabric API 的下载已取消，未放入 mods 目录");
             return Ok(None);
         }
-        Err(e) => return Err(format!("下载 Fabric API 失败: {}", e)),
+        Err(e) => return Err(format!("下载 Fabric API 失败：{}", e)),
     }
     if cancel.is_cancelled() {
         return Ok(None);
     }
 
-    on_log(&format!("Fabric API 放好了：{}", dest.display()));
+    on_log(&format!("Fabric API 已放入：{}", dest.display()));
     Ok(Some(dest))
 }
 
@@ -1278,10 +1297,10 @@ where
     if path.is_file() {
         return Ok(());
     }
-    std::fs::create_dir_all(game_dir).map_err(|e| format!("建游戏目录失败: {}", e))?;
+    std::fs::create_dir_all(game_dir).map_err(|e| format!("无法创建游戏目录：{}", e))?;
     std::fs::write(&path, LAUNCHER_PROFILES_MINIMAL)
-        .map_err(|e| format!("写 launcher_profiles.json 失败: {}", e))?;
-    on_log("补了一份 launcher_profiles.json（安装器要求）");
+        .map_err(|e| format!("无法写入 launcher_profiles.json：{}", e))?;
+    on_log("已补充 launcher_profiles.json（安装器要求）");
     Ok(())
 }
 
@@ -1296,10 +1315,10 @@ pub fn installer_java(game_dir: &Path, mc_version: &str) -> Result<PathBuf, Stri
     let required = base_java_major(game_dir, mc_version).unwrap_or(8);
     let runtimes = crate::java::detect_all();
     if runtimes.is_empty() {
-        return Err("找不到 Java，安装器需要它来打补丁".to_string());
+        return Err("未找到 Java，安装器需要 Java 才能打补丁".to_string());
     }
     let (runtime, _) = crate::java::pick_java_choice(&runtimes, required)
-        .ok_or_else(|| format!("本机 Java 都低于 {}，安装器跑不起来", required))?;
+        .ok_or_else(|| format!("本机 Java 版本均低于 {}，安装器无法运行", required))?;
     Ok(crate::java::console_java(&runtime.path))
 }
 
@@ -1690,12 +1709,12 @@ where
     let ctx = crate::rules::RuleContext::current();
     match crate::prune::prune_libraries(game_dir, &ctx) {
         Ok(report) if report.removed > 0 => on_log(&format!(
-            "顺手清掉 {} 个没人再用的旧库（{:.1} MB）",
+            "已清理 {} 个不再被引用的旧库（{:.1} MB）",
             report.removed,
             report.bytes as f64 / 1_048_576.0
         )),
         Ok(_) => {}
-        Err(e) => on_log(&format!("旧库没清理（{}），下次再说", e)),
+        Err(e) => on_log(&format!("旧库未清理（{}），将在下次安装时重试", e)),
     }
     Ok(())
 }
@@ -1724,22 +1743,22 @@ where
 {
     let loader = detect_installed(game_dir, instance);
     on_log(&format!(
-        "把 {} 从 {} 换到 {}{}",
+        "正在将 {} 从 {} 更换到 {}{}",
         instance,
         crate::install::instance_game_version(game_dir, instance).unwrap_or_else(|| "?".to_string()),
         new_game_version,
         match &loader {
-            Some((kind, version)) => format!("（{} {} 会跟着重装）", kind.label(), version),
-            None => "（纯原版，不用装加载器）".to_string(),
+            Some((kind, version)) => format!("（{} {} 将随之重新安装）", kind.label(), version),
+            None => "（纯原版，无需安装加载器）".to_string(),
         }
     ));
 
     rebase_instance(game_dir, instance, new_game_version)?;
-    on_log(&format!("底座换好了：{} 现在挂在 {} 上", instance, new_game_version));
+    on_log(&format!("底座更换完成：{} 现已挂载到 {}", instance, new_game_version));
 
     match loader {
         Some((kind, version)) => {
-            on_log(&format!("重装 {} {}…", kind.label(), version));
+            on_log(&format!("正在重新安装 {} {}…", kind.label(), version));
             switch_loader(
                 game_dir,
                 instance,
@@ -1758,7 +1777,7 @@ where
             if let Ok(report) = crate::prune::prune_libraries(game_dir, &ctx) {
                 if report.removed > 0 {
                     on_log(&format!(
-                        "顺手清掉 {} 个没人再用的旧库（{:.1} MB）",
+                        "已清理 {} 个不再被引用的旧库（{:.1} MB）",
                         report.removed,
                         report.bytes as f64 / 1_048_576.0
                     ));
@@ -1777,7 +1796,7 @@ where
 fn rebase_instance(game_dir: &Path, instance: &str, new_game_version: &str) -> Result<(), String> {
     if !crate::install::is_installed(game_dir, new_game_version) {
         return Err(format!(
-            "{} 还没装好：先把这一版原版装上，再换底座",
+            "{} 尚未安装：请先安装该版本原版，再更换底座",
             new_game_version
         ));
     }
@@ -1794,7 +1813,7 @@ fn rebase_instance(game_dir: &Path, instance: &str, new_game_version: &str) -> R
     ]);
     let path = crate::instance::version_dir(game_dir, instance).join(format!("{}.json", instance));
     std::fs::write(&path, crate::json::write(&thin))
-        .map_err(|e| format!("写实例清单失败: {}", e))?;
+        .map_err(|e| format!("无法写入实例清单：{}", e))?;
     // 旧底座那份客户端 jar 还躺在实例目录里，压平时它会被当成「已经有了」
     // 直接跳过，于是清单说 26.3、jar 却是 1.20.1。先挪开，让压平重新链接。
     let stale = crate::instance::version_dir(game_dir, instance).join(format!("{}.jar", instance));
@@ -1829,7 +1848,7 @@ where
     F: FnMut(&str),
 {
     on_log(&format!(
-        "给 {} 装 {} {}（安装器会先写到自己的目录，再搬过来）…",
+        "正在为 {} 安装 {} {}（安装器会先写入自身目录，再迁移过来）…",
         instance,
         kind.label(),
         loader_version
@@ -1873,7 +1892,7 @@ where
         loader_version,
     )?;
     on_log(&format!(
-        "装好了：{} 现在用 {} {}（存档与模组没动）",
+        "安装完成：{} 现在使用 {} {}（存档与模组未改动）",
         instance,
         kind.label(),
         loader_version
@@ -1896,14 +1915,14 @@ fn adopt_loader_dir(
     let created_dir = crate::instance::version_dir(game_dir, created);
     let created_json = created_dir.join(format!("{}.json", created));
     let text = std::fs::read_to_string(&created_json)
-        .map_err(|e| format!("读安装器写出的清单失败: {}", e))?;
+        .map_err(|e| format!("无法读取安装器写出的清单：{}", e))?;
     let marked = retag_for_instance(&text, instance, official, kind, loader_version)?;
 
     let instance_dir = crate::instance::version_dir(game_dir, instance);
     std::fs::create_dir_all(&instance_dir)
-        .map_err(|e| format!("建实例目录失败: {}", e))?;
+        .map_err(|e| format!("无法创建实例目录：{}", e))?;
     std::fs::write(instance_dir.join(format!("{}.json", instance)), marked)
-        .map_err(|e| format!("写实例清单失败: {}", e))?;
+        .map_err(|e| format!("无法写入实例清单：{}", e))?;
 
     // 只删「空壳」：里面除了 json 还有别的东西就留着，不赌。
     let only_json = std::fs::read_dir(&created_dir)
@@ -1943,9 +1962,9 @@ fn retag_for_instance(
 
 /// 往清单里写 `_aicraftLoader`，以后再认加载器就不用猜 id 了。
 fn mark_loader(json_text: &str, kind: LoaderKind, loader_version: &str) -> Result<String, String> {
-    let mut value = crate::json::parse(json_text).map_err(|e| format!("解析清单失败: {}", e))?;
+    let mut value = crate::json::parse(json_text).map_err(|e| format!("解析清单失败：{}", e))?;
     let crate::json::Json::Object(entries) = &mut value else {
-        return Err("清单不是 JSON 对象".to_string());
+        return Err("清单格式不正确（不是 JSON 对象）".to_string());
     };
     entries.retain(|(key, _)| key != LOADER_KEY);
     entries.push((
@@ -1980,13 +1999,13 @@ where
     F: FnMut(&str),
 {
     on_log(&format!(
-        "把 {} 的 Fabric 换成 {}…",
+        "正在将 {} 的 Fabric 更换为 {}…",
         instance, loader_version
     ));
     let profile_json = fabric_profile(mc_version, loader_version, *mirror)?;
 
     let parsed =
-        parse_version(&profile_json).map_err(|e| format!("解析 Fabric 清单失败: {}", e))?;
+        parse_version(&profile_json).map_err(|e| format!("解析 Fabric 清单失败：{}", e))?;
     let default_name = if parsed.id.is_empty() {
         format!("fabric-loader-{}-{}", loader_version, mc_version)
     } else {
@@ -2005,7 +2024,7 @@ where
     let plan = crate::install::plan_install_as(game_dir, &profile_json, None, &ctx, Some(instance))?;
 
     on_log(&format!(
-        "需要 {} 个文件，约 {:.1} MB",
+        "需要下载 {} 个文件，约 {:.1} MB",
         plan.items.len(),
         plan.total_bytes as f64 / 1_048_576.0
     ));
@@ -2043,13 +2062,13 @@ where
             .map(|(p, m)| format!("{}（{}）", p.display(), m))
             .unwrap_or_default();
         return Err(format!(
-            "{} 个库下载失败，第一个是 {}",
+            "{} 个库下载失败，首个失败项为 {}",
             report.failed, first
         ));
     }
     // 压平这一步由 `execute_install_live` 在下载全部成功后统一做，
     // 这里不用重复调用。
-    on_log(&format!("换好了：{} 现在用 Fabric {}", instance, loader_version));
+    on_log(&format!("更换完成：{} 现在使用 Fabric {}", instance, loader_version));
     Ok(())
 }
 
@@ -2087,6 +2106,16 @@ mod tests {
         .expect("取消不是错误");
         assert!(got.is_none(), "取消时不该说出装到哪儿了");
         assert!(said.is_empty(), "取消之后一句话都不该再说：{:?}", said);
+    }
+
+    #[test]
+    fn a_loader_is_never_installed_over_the_vanilla_name() {
+        // 曾经踩过：实例名留成默认的「26.4」，Fabric 清单就写进了原版目录，
+        // 压平之后 `versions/26.4/26.4.json` 从 137 KB 缩成 954 字节。
+        let said = refuse_official_name("26.4", "26.4").expect_err("同名必须拒绝");
+        assert!(said.contains("26.4-Fabric"), "得告诉玩家该叫什么：{}", said);
+        assert!(refuse_official_name("26.4-Fabric", "26.4").is_ok());
+        assert!(refuse_official_name("我的世界", "26.4").is_ok());
     }
 
     #[test]

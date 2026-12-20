@@ -40,8 +40,8 @@ pub struct Ripple {
     tex: Option<egui::TextureHandle>,
     /// 什么时候叫的截图，用来兜底超时。
     asked_at: Option<Instant>,
-    /// 新色什么时候装上的，也就是涟漪从哪一刻开始算。
-    started_at: Option<Instant>,
+    /// 涟漪从哪一刻开始算。按帧累加，切后台再回来不会一步跳完。
+    started_at: Option<theme::Clock>,
     /// 新色已经装上了没。装上之前画面还是旧色，什么都不用画。
     installed: bool,
 }
@@ -106,13 +106,17 @@ impl Ripple {
                 return true;
             }
         }
-        match self.started_at {
-            Some(at) if at.elapsed() < DURATION => true,
-            _ => {
-                self.clear();
-                false
-            }
+        // 钟在 `poll` 里推进：它每帧都会被叫一次，`paint` 可能因为别处提前
+        // 返回而漏掉一帧，靠它推就会卡住不结束。
+        let Some(clock) = self.started_at.as_mut() else {
+            self.clear();
+            return false;
+        };
+        if clock.tick(ctx) < DURATION.as_secs_f32() {
+            return true;
         }
+        self.clear();
+        false
     }
 
     /// 把新色装上，开始计时。手里没有旧画面就不放动画，装完即止。
@@ -120,7 +124,7 @@ impl Ripple {
         theme::install(ctx, to);
         self.installed = true;
         self.started_at = if self.tex.is_some() {
-            Some(Instant::now())
+            Some(theme::Clock::new())
         } else {
             None
         };
@@ -145,10 +149,10 @@ impl Ripple {
         if !self.installed {
             return;
         }
-        let (Some(tex), Some(started)) = (&self.tex, self.started_at) else {
+        let (Some(tex), Some(clock)) = (&self.tex, self.started_at) else {
             return;
         };
-        let t = started.elapsed().as_secs_f32() / DURATION.as_secs_f32();
+        let t = clock.elapsed() / DURATION.as_secs_f32();
         if t >= 1.0 {
             return;
         }

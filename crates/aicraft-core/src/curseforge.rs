@@ -136,7 +136,7 @@ pub fn parse_manifest(text: &str) -> Result<Option<Manifest>, String> {
         .and_then(Json::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "CurseForge 清单里没写 Minecraft 版本".to_string())?
+        .ok_or_else(|| "CurseForge 清单中未指明 Minecraft 版本".to_string())?
         .to_string();
 
     let loaders = minecraft
@@ -250,7 +250,7 @@ pub fn resolve_files(files: &[ManifestFile]) -> Result<Vec<ResolvedFile>, String
         let body = format!(r#"{{"fileIds":[{}]}}"#, ids.join(","));
         let budget = mirror_budget(chunk.len(), MIRROR_FILE_MS, MIRROR_FILE_CAP_SECS);
         let resp = post_api("/mods/files", &body, budget)
-            .map_err(|e| format!("连不上 CurseForge：{}", e))?;
+            .map_err(|e| format!("无法连接 CurseForge：{}", e))?;
 
         // 批量接口对「有一个 id 不存在」的反应是整批 404，而不是少回一条。
         // 一个早就被删掉的老文件就能把整包堵死，所以这里退化成逐个查：
@@ -260,7 +260,7 @@ pub fn resolve_files(files: &[ManifestFile]) -> Result<Vec<ResolvedFile>, String
         // 一百遍。直接报上去。
         if !resp.is_success() {
             if resp.status != 404 {
-                return Err(format!("CurseForge 返回 {}（查文件列表）", resp.status));
+                return Err(format!("CurseForge 返回 {}（查询文件列表时）", resp.status));
             }
             for file in chunk {
                 if let Some(found) = resolve_one(file)? {
@@ -271,11 +271,11 @@ pub fn resolve_files(files: &[ManifestFile]) -> Result<Vec<ResolvedFile>, String
         }
 
         let root = json::parse(&resp.body)
-            .map_err(|e| format!("解析 CurseForge 文件列表失败: {}", e))?;
+            .map_err(|e| format!("解析 CurseForge 文件列表失败：{}", e))?;
         let data = root
             .get("data")
             .and_then(Json::as_array)
-            .ok_or_else(|| "CurseForge 响应里没有 data".to_string())?;
+            .ok_or_else(|| "CurseForge 响应中缺少 data 字段".to_string())?;
         for item in data {
             let Some(found) = resolved_from(item) else {
                 continue;
@@ -300,7 +300,7 @@ pub fn resolve_files(files: &[ManifestFile]) -> Result<Vec<ResolvedFile>, String
             .map(|f| format!("{}/{}", f.project_id, f.file_id))
             .collect();
         return Err(format!(
-            "整合包里有 {} 个文件在 CurseForge 上找不到了：{}",
+            "整合包中有 {} 个文件在 CurseForge 上已无法找到：{}",
             missing.len(),
             ids.join("、")
         ));
@@ -332,15 +332,15 @@ pub fn target_dir(class_id: u64) -> &'static str {
 fn resolve_one(file: &ManifestFile) -> Result<Option<ResolvedFile>, String> {
     let path = format!("/mods/{}/files/{}", file.project_id, file.file_id);
     let resp =
-        get_api(&path, MIRROR_TIMEOUT_SECS).map_err(|e| format!("连不上 CurseForge：{}", e))?;
+        get_api(&path, MIRROR_TIMEOUT_SECS).map_err(|e| format!("无法连接 CurseForge：{}", e))?;
     if resp.status == 404 {
         return Ok(None);
     }
     if !resp.is_success() {
-        return Err(format!("CurseForge 返回 {}（查文件）", resp.status));
+        return Err(format!("CurseForge 返回 {}（查询文件时）", resp.status));
     }
     let root = json::parse(&resp.body)
-        .map_err(|e| format!("解析 CurseForge 文件失败: {}", e))?;
+        .map_err(|e| format!("解析 CurseForge 文件失败：{}", e))?;
     Ok(root.get("data").and_then(resolved_from))
 }
 

@@ -773,7 +773,7 @@ pub fn set_eula(dir: &Path, accepted: bool) -> Result<(), String> {
     } else {
         "# 未同意\neula=false\n"
     };
-    std::fs::write(&path, text).map_err(|e| format!("写 {} 失败: {}", path.display(), e))
+    std::fs::write(&path, text).map_err(|e| format!("无法写入 {}：{}", path.display(), e))
 }
 
 // ---------------------------------------------------------------- 服务器属性
@@ -857,7 +857,7 @@ impl Properties {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         std::fs::write(path, self.render())
-            .map_err(|e| format!("写 {} 失败: {}", path.display(), e))
+            .map_err(|e| format!("无法写入 {}：{}", path.display(), e))
     }
 }
 
@@ -892,112 +892,112 @@ pub const FIELDS: [Field; 16] = [
     Field {
         key: "motd",
         label: "服务器描述",
-        hint: "多人列表里显示的那一行字。",
+        hint: "多人游戏列表中显示的那一行文字。",
         kind: FieldKind::Text,
         default: "A Minecraft Server",
     },
     Field {
         key: "server-port",
         label: "端口",
-        hint: "默认 25565。同一台机器开两个服要改成不同的号。",
+        hint: "默认为 25565。同一台机器运行多个服务端时需改为不同端口。",
         kind: FieldKind::Number,
         default: "25565",
     },
     Field {
         key: "max-players",
         label: "最大人数",
-        hint: "同时在线的玩家上限。",
+        hint: "允许同时在线的玩家数量上限。",
         kind: FieldKind::Number,
         default: "20",
     },
     Field {
         key: "gamemode",
         label: "默认模式",
-        hint: "新玩家第一次进来时的模式。",
+        hint: "新玩家首次进入时的游戏模式。",
         kind: FieldKind::Choice(&["survival", "creative", "adventure", "spectator"]),
         default: "survival",
     },
     Field {
         key: "difficulty",
         label: "难度",
-        hint: "和平模式下怪物不会生成。",
+        hint: "设为和平难度时不会生成怪物。",
         kind: FieldKind::Choice(&["peaceful", "easy", "normal", "hard"]),
         default: "easy",
     },
     Field {
         key: "online-mode",
         label: "正版验证",
-        hint: "关掉之后离线账号也能进；不玩正版服的自己人局通常关掉。",
+        hint: "关闭后离线账号也可进入；仅限熟人游玩的服务器通常关闭此项。",
         kind: FieldKind::Switch,
         default: "true",
     },
     Field {
         key: "pvp",
         label: "允许 PVP",
-        hint: "玩家之间能不能互相伤害。",
+        hint: "是否允许玩家之间互相伤害。",
         kind: FieldKind::Switch,
         default: "true",
     },
     Field {
         key: "level-name",
         label: "存档名",
-        hint: "服务器存档所在目录的名字。",
+        hint: "服务器存档所在目录的名称。",
         kind: FieldKind::Text,
         default: "world",
     },
     Field {
         key: "level-seed",
         label: "地图种子",
-        hint: "留空就是随机；只有存档还没生成时才有意义。",
+        hint: "留空表示随机生成；仅在存档尚未生成时有效。",
         kind: FieldKind::Text,
         default: "",
     },
     Field {
         key: "view-distance",
         label: "视距",
-        hint: "每个玩家能看多远（区块）。开大很吃内存。",
+        hint: "每个玩家的可视距离（单位为区块）。设置过大将显著占用内存。",
         kind: FieldKind::Number,
         default: "10",
     },
     Field {
         key: "simulation-distance",
         label: "模拟距离",
-        hint: "多远的生物和方块还会动（区块）。",
+        hint: "生物与方块保持活动的距离（单位为区块）。",
         kind: FieldKind::Number,
         default: "10",
     },
     Field {
         key: "white-list",
         label: "白名单",
-        hint: "只允许名单里的玩家进来。名单本身在 white-list.txt。",
+        hint: "仅允许名单中的玩家进入。名单文件为 white-list.txt。",
         kind: FieldKind::Switch,
         default: "false",
     },
     Field {
         key: "enable-command-block",
         label: "命令方块",
-        hint: "允许使用命令方块。",
+        hint: "是否允许使用命令方块。",
         kind: FieldKind::Switch,
         default: "false",
     },
     Field {
         key: "allow-flight",
         label: "允许飞行",
-        hint: "关着时，飞起来的玩家会被判定为作弊踢掉。",
+        hint: "关闭时，处于飞行状态的玩家会被判定为作弊并踢出。",
         kind: FieldKind::Switch,
         default: "false",
     },
     Field {
         key: "spawn-protection",
         label: "出生点保护",
-        hint: "出生点周围多少格内只有管理员能改方块，0 表示关掉。",
+        hint: "出生点周围该格数范围内仅管理员可修改方块，0 表示关闭。",
         kind: FieldKind::Number,
         default: "16",
     },
     Field {
         key: "player-idle-timeout",
         label: "挂机踢出",
-        hint: "多少分钟不动就踢下线，0 表示不踢。",
+        hint: "玩家无操作超过该分钟数后被踢下线，0 表示不踢出。",
         kind: FieldKind::Number,
         default: "0",
     },
@@ -1094,7 +1094,7 @@ fn pick_java(plan: &Plan) -> Result<PathBuf, String> {
     let required = required_java(&plan.mc_version);
     let runtimes = crate::java::detect_all();
     if runtimes.is_empty() {
-        return Err("本机没找到 Java，装服务端需要它来跑安装器".to_string());
+        return Err("本机未找到 Java，安装服务端需要 Java 运行安装器".to_string());
     }
     if let Some(runtime) = crate::java::pick_java(&runtimes, required) {
         // `javaw.exe` 收不到输出，安装器的错误就看不见了，换成同目录的 java.exe。
@@ -1105,7 +1105,7 @@ fn pick_java(plan: &Plan) -> Result<PathBuf, String> {
         .iter()
         .max_by_key(|runtime| runtime.major_version)
         .map(|runtime| runtime.path.clone())
-        .ok_or_else(|| "本机没找到 Java".to_string())?;
+        .ok_or_else(|| "本机未找到 Java".to_string())?;
     Ok(crate::java::console_java(&newest))
 }
 
@@ -1122,11 +1122,11 @@ where
     F: FnMut(&str),
 {
     if !is_valid_name(&plan.name) {
-        return Err("这个名字不能当文件夹名".to_string());
+        return Err("该名称不能用作文件夹名".to_string());
     }
     let dir = root().join(&plan.name);
     if dir.exists() {
-        return Err(format!("servers/{} 已经存在了", plan.name));
+        return Err(format!("servers/{} 已存在", plan.name));
     }
     create_at(plan, &dir, cancel, on_progress, &mut on_log)
 }
@@ -1150,22 +1150,22 @@ where
     let existed = dir.exists();
     if existed {
         let mut entries = std::fs::read_dir(dir)
-            .map_err(|e| format!("读 {} 失败: {}", dir.display(), e))?;
+            .map_err(|e| format!("无法读取 {}：{}", dir.display(), e))?;
         if entries.next().is_some() {
             return Err(format!(
-                "{} 里已经有文件了，换一个空文件夹吧",
+                "{} 中已存在文件，请改用空文件夹",
                 dir.display()
             ));
         }
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败: {}", e))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建目录：{}", e))?;
 
     let result = install_into(plan, dir, cancel, on_progress, &mut on_log);
     if result.is_err() {
         // 只删我们自己造出来的那个目录；原本就存在的空文件夹留着
         if !existed {
             let _ = std::fs::remove_dir_all(dir);
-            on_log("安装失败，已经把这个半成品目录删掉了");
+            on_log("安装失败，已删除本次创建的不完整目录");
         }
     }
     result
@@ -1191,10 +1191,10 @@ where
     F: FnMut(&str),
 {
     if !dir.is_dir() {
-        return Err(format!("{} 不存在了，换个目录吧", dir.display()));
+        return Err(format!("{} 已不存在，请改用其他目录", dir.display()));
     }
     on_log(&format!(
-        "在 {} 里安装核心：{} {}",
+        "正在 {} 中安装服务端核心：{} {}",
         dir.display(),
         plan.core.label(),
         plan.mc_version
@@ -1225,37 +1225,37 @@ where
     F: FnMut(&str),
 {
     if !dir.is_dir() {
-        return Err(format!("{} 不存在了，换个目录吧", dir.display()));
+        return Err(format!("{} 已不存在，请改用其他目录", dir.display()));
     }
     if crate::mcdr::is_mcdr(dir) {
-        return Err("这一份已经套过 MCDReforged 了".to_string());
+        return Err("该服务端已套用 MCDReforged".to_string());
     }
-    let found = probe_any(dir).ok_or_else(|| "这个目录里没认出服务端核心".to_string())?;
+    let found = probe_any(dir).ok_or_else(|| "该目录中未识别到服务端核心".to_string())?;
     if !found.recognized {
-        return Err("这个目录里还没有核心，先装一个再套 MCDR".to_string());
+        return Err("该目录中尚未安装服务端核心，请先安装核心再套用 MCDR".to_string());
     }
     if found.core == CoreKind::Velocity {
-        return Err("代理端不套 MCDReforged".to_string());
+        return Err("代理端不支持套用 MCDReforged".to_string());
     }
 
     let inner = crate::mcdr::inner_dir(dir);
     if inner.exists() {
         let mut leftovers = std::fs::read_dir(&inner)
-            .map_err(|e| format!("读 {} 失败: {}", inner.display(), e))?;
+            .map_err(|e| format!("无法读取 {}：{}", inner.display(), e))?;
         if leftovers.next().is_some() {
             // 已经有一个不像 MCDR 骨架的 server/：可能是玩家自己的东西，
             // 往上叠会把两层混成一锅。
             return Err(format!(
-                "{} 里已经有东西了，先清理掉再套 MCDR",
+                "{} 中已存在其他内容，请先清理后再套用 MCDR",
                 inner.display()
             ));
         }
     }
-    std::fs::create_dir_all(&inner).map_err(|e| format!("建 {} 失败: {}", inner.display(), e))?;
+    std::fs::create_dir_all(&inner).map_err(|e| format!("无法创建 {}：{}", inner.display(), e))?;
 
-    on_progress(Progress::Stage("把服务端搬进 server/".to_string()));
+    on_progress(Progress::Stage("正在将服务端迁移至 server/".to_string()));
     let moved = move_into(dir, &inner, cancel, &mut on_log)?;
-    on_log(&format!("搬了 {} 项进 server/", moved));
+    on_log(&format!("已将 {} 项迁移至 server/", moved));
 
     let plan = Plan {
         name: found.name.clone(),
@@ -1270,7 +1270,7 @@ where
         python: Some(python.to_path_buf()),
     };
 
-    on_progress(Progress::Stage("生成 MCDR 骨架".to_string()));
+    on_progress(Progress::Stage("正在生成 MCDR 骨架".to_string()));
     // 内层那份 start.bat 现在在 server/ 里，重写一遍保证 -Xmx 与 java 路径是新的。
     write_start_script(&plan, &inner, &mut on_log)?;
     let handler = crate::mcdr::handler_for(plan.core);
@@ -1278,8 +1278,8 @@ where
     crate::mcdr::write_start_bat(dir, python)?;
     write_marker(&plan, dir, true)?;
 
-    let server = read(dir).ok_or_else(|| "写完元数据读不回来".to_string())?;
-    on_log("MCDReforged 已就位，双击 start.bat 开服（那个窗口别关）");
+    let server = read(dir).ok_or_else(|| "元数据写入后无法读回".to_string())?;
+    on_log("MCDReforged 已就位，双击 start.bat 即可开服（请勿关闭该窗口）");
     Ok(server)
 }
 
@@ -1297,10 +1297,10 @@ fn move_into<F>(
 where
     F: FnMut(&str),
 {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("读 {} 失败: {}", dir.display(), e))?;
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("无法读取 {}：{}", dir.display(), e))?;
     let mut moved = 0;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("读 {} 失败: {}", dir.display(), e))?;
+        let entry = entry.map_err(|e| format!("无法读取 {}：{}", dir.display(), e))?;
         if cancel.is_cancelled() {
             return Err("已取消".to_string());
         }
@@ -1317,19 +1317,19 @@ where
         let dest = inner.join(&name);
         if dest.exists() {
             return Err(format!(
-                "{} 里已经有一个同名的 {} 了",
+                "{} 中已存在同名的 {}",
                 inner.display(),
                 name.to_string_lossy()
             ));
         }
         std::fs::rename(&source, &dest).map_err(|e| {
             format!(
-                "把 {} 搬进 server/ 失败: {}（服务端是不是还开着？先把窗口关掉）",
+                "无法将 {} 迁移至 server/：{}（服务端可能仍在运行，请先关闭其窗口）",
                 name.to_string_lossy(),
                 e
             )
         })?;
-        on_log(&format!("搬了 {}", name.to_string_lossy()));
+        on_log(&format!("已迁移 {}", name.to_string_lossy()));
         moved += 1;
     }
     Ok(moved)
@@ -1349,7 +1349,7 @@ where
     // 摆在外层，把服务端关进 `server/`，这个分层是它的约定。
     let inner = if plan.mcdr {
         let path = crate::mcdr::inner_dir(dir);
-        std::fs::create_dir_all(&path).map_err(|e| format!("建 {} 失败: {}", path.display(), e))?;
+        std::fs::create_dir_all(&path).map_err(|e| format!("无法创建 {}：{}", path.display(), e))?;
         path
     } else {
         dir.to_path_buf()
@@ -1363,7 +1363,7 @@ where
             install_installer_core(plan, target, cancel, on_progress, on_log)?
         }
         CoreKind::Velocity => {
-            return Err("Velocity 是代理端，启动器目前只识别它，不替你安装。".to_string())
+            return Err("Velocity 属于代理端，启动器目前仅能识别，不提供安装。".to_string())
         }
     }
 
@@ -1383,19 +1383,19 @@ where
         let python = plan
             .python
             .as_deref()
-            .ok_or_else(|| "套 MCDR 要一个 Python，没探测到".to_string())?;
+            .ok_or_else(|| "套用 MCDR 需要 Python，未检测到可用环境".to_string())?;
         let handler = crate::mcdr::handler_for(plan.core);
         crate::mcdr::create_skeleton(dir, &mcdr_start_command(plan), handler, "zh_cn")?;
         crate::mcdr::write_start_bat(dir, python)?;
-        on_log("MCDR 骨架已就位，双击 start.bat 开服（那个窗口别关）");
+        on_log("MCDR 骨架已就位，双击 start.bat 即可开服（请勿关闭该窗口）");
     } else {
         write_start_script(plan, dir, on_log)?;
     }
 
     write_marker(plan, dir, plan.mcdr)?;
 
-    let server = read(dir).ok_or_else(|| "写完元数据读不回来".to_string())?;
-    on_log(&format!("服务端就绪：servers/{}", plan.name));
+    let server = read(dir).ok_or_else(|| "元数据写入后无法读回".to_string())?;
+    on_log(&format!("服务端已就绪：servers/{}", plan.name));
     Ok(server)
 }
 
@@ -1469,30 +1469,30 @@ where
     if dest.is_file() {
         return Ok(());
     }
-    on_progress(Progress::Stage("查版本清单".to_string()));
+    on_progress(Progress::Stage("正在查询版本清单".to_string()));
     let manifest = fetch_manifest_mirrored(plan.mirror)?;
     let summary = manifest
         .versions
         .iter()
         .find(|version| version.id == plan.mc_version)
-        .ok_or_else(|| format!("官方清单里没有 {} 这个版本", plan.mc_version))?;
-    on_log(&format!("找到 {}（{}）", summary.id, summary.version_type));
+        .ok_or_else(|| format!("官方清单中没有 {} 这一版本", plan.mc_version))?;
+    on_log(&format!("已找到 {}（{}）", summary.id, summary.version_type));
 
-    on_progress(Progress::Stage("读版本描述".to_string()));
+    on_progress(Progress::Stage("正在读取版本描述".to_string()));
     let text = crate::install::fetch_control_document(
         &summary.url,
         summary.sha1.as_deref(),
         plan.mirror,
     )
-    .map_err(|e| format!("取版本描述失败: {}", e))?;
-    let raw = crate::version::parse_version(&text).map_err(|e| format!("版本描述解析失败: {}", e))?;
+    .map_err(|e| format!("无法获取版本描述：{}", e))?;
+    let raw = crate::version::parse_version(&text).map_err(|e| format!("版本描述解析失败：{}", e))?;
     let server = raw
         .downloads_server
-        .ok_or_else(|| format!("{} 没有服务端下载（快照和远古版本经常没有）", plan.mc_version))?;
+        .ok_or_else(|| format!("{} 未提供服务端下载（快照版本与远古版本通常不提供）", plan.mc_version))?;
 
-    on_progress(Progress::Stage("下载 server.jar".to_string()));
+    on_progress(Progress::Stage("正在下载 server.jar".to_string()));
     on_log(&format!(
-        "下载 server.jar（{} MB）…",
+        "正在下载 server.jar（{} MB）…",
         server.size.unwrap_or(0) / 1_048_576
     ));
     download_with_fallback(
@@ -1552,12 +1552,12 @@ where
             Err(e) => {
                 last = e;
                 if index + 1 < total {
-                    on_log(&format!("镜像上没下下来（{}），换官方地址再试一次", last));
+                    on_log(&format!("镜像源下载失败（{}），改用官方地址重试", last));
                 }
             }
         }
     }
-    Err(format!("下载 {} 失败: {}", dest.display(), last))
+    Err(format!("下载 {} 失败：{}", dest.display(), last))
 }
 
 /// 取消时返回的固定文案，调用方靠它区分「失败」和「玩家自己停的」。
@@ -1628,9 +1628,9 @@ fn install_fabric<F>(
 where
     F: FnMut(&str),
 {
-    on_progress(Progress::Stage("下载 Fabric 安装器".to_string()));
+    on_progress(Progress::Stage("正在下载 Fabric 安装器".to_string()));
     let cache = dir.join(".aicraft");
-    std::fs::create_dir_all(&cache).map_err(|e| format!("建缓存目录失败: {}", e))?;
+    std::fs::create_dir_all(&cache).map_err(|e| format!("无法创建缓存目录：{}", e))?;
     let installer = cache.join("fabric-installer.jar");
     let url = fabric_installer_url(plan.mirror)?;
     // 安装器本体在 `maven.fabricmc.net` 上，BMCLAPI 的 `/maven` 也有同一份。
@@ -1643,7 +1643,7 @@ where
     };
     let mut last_error = String::new();
     for candidate in candidates {
-        on_log(&format!("下载 Fabric 安装器：{}", candidate));
+        on_log(&format!("正在下载 Fabric 安装器：{}", candidate));
         match download_watched(
             &candidate,
             &installer,
@@ -1674,8 +1674,8 @@ where
     // 只能走官方；先自己按设置里的源下一份，安装器看到它就不再下了。
     download_vanilla_jar(plan, dir, cancel, on_progress, on_log)?;
 
-    on_progress(Progress::Stage("运行 Fabric 安装器".to_string()));
-    on_log(&format!("用 {} 跑安装器…", java.display()));
+    on_progress(Progress::Stage("正在运行 Fabric 安装器".to_string()));
+    on_log(&format!("正在使用 {} 运行安装器…", java.display()));
     let mirrored =
         plan.mirror.resolved(crate::settings::ProbeKind::Fabric) == crate::settings::Mirror::Bmclapi;
     let install = |maven: Option<&str>| -> Result<(), String> {
@@ -1707,7 +1707,7 @@ where
         if mirrored {
             // 镜像的 maven 偶尔会给 Connection reset（本项目实测过），
             // 库文件也不全；这条路失败就退回官方再跑一遍。
-            on_log(&format!("走镜像装 Fabric 失败（{}），退回官方 maven 再试", e));
+            on_log(&format!("通过镜像安装 Fabric 失败（{}），改用官方 maven 重试", e));
             install(None)?;
         } else {
             return Err(e);
@@ -1715,7 +1715,7 @@ where
     }
 
     if !dir.join("fabric-server-launch.jar").is_file() {
-        return Err("安装器跑完了，但没看到 fabric-server-launch.jar".to_string());
+        return Err("安装器已执行完毕，但未找到 fabric-server-launch.jar".to_string());
     }
     Ok(())
 }
@@ -1732,13 +1732,13 @@ where
     F: FnMut(&str),
 {
     let cache = dir.join(".aicraft");
-    std::fs::create_dir_all(&cache).map_err(|e| format!("建缓存目录失败: {}", e))?;
+    std::fs::create_dir_all(&cache).map_err(|e| format!("无法创建缓存目录：{}", e))?;
     let installer = cache.join(format!("{}-installer.jar", plan.core.id()));
 
-    on_progress(Progress::Stage(format!("下载 {} 安装器", plan.core.label())));
+    on_progress(Progress::Stage(format!("正在下载 {} 安装器", plan.core.label())));
     let mut last_error = String::new();
     for url in installer_urls(plan) {
-        on_log(&format!("下载 {} 安装器：{}", plan.core.label(), url));
+        on_log(&format!("正在下载 {} 安装器：{}", plan.core.label(), url));
         match download_watched(&url, &installer, 0, None, plan.limit_kbps, cancel, on_progress) {
             Ok(()) => {
                 last_error.clear();
@@ -1758,7 +1758,7 @@ where
     // 安装器是普通 jar；下到半截的那种，`java -jar` 只会甩一句
     // `Invalid or corrupt jarfile`，不如在这里先看出来。
     if std::fs::metadata(&installer).map(|m| m.len()).unwrap_or(0) < 100_000 {
-        return Err("安装器下载不完整（文件太小），换个下载源再试一次".to_string());
+        return Err("安装器下载不完整（文件过小），请更换下载源后重试".to_string());
     }
 
     // Forge / NeoForge 安装器只会照着自己 jar 里写死的地址去拿库，
@@ -1796,10 +1796,10 @@ where
 
     let java = pick_java(plan)?;
     on_progress(Progress::Stage(format!(
-        "运行 {} 安装器（要下几十个库，可能好几分钟）",
+        "正在运行 {} 安装器（需下载数十个库，可能需要数分钟）",
         plan.core.label()
     )));
-    on_log(&format!("用 {} 跑安装器…", java.display()));
+    on_log(&format!("正在使用 {} 运行安装器…", java.display()));
 
     let mut command = crate::spawn::silent(&java);
     command
@@ -1816,7 +1816,7 @@ where
 
     if !dir.join("run.bat").is_file() && !dir.join("run.sh").is_file() {
         return Err(format!(
-            "{} 安装器跑完了，但没看到 run.bat —— 安装器可能换了产出",
+            "{} 安装器已执行完毕，但未找到 run.bat；安装器可能更改了产出文件",
             plan.core.label()
         ));
     }
@@ -1900,20 +1900,20 @@ fn fabric_installer_url(mirror: crate::settings::Mirror) -> Result<String, Strin
         [crate::loader::FABRIC_META, "https://bmclapi2.bangbang93.com/fabric-meta"]
     };
     let text = crate::loader::fetch_text_any(&bases, "/v2/versions/installer")
-        .map_err(|e| format!("取安装器版本失败: {}", e))?;
+        .map_err(|e| format!("无法获取安装器版本：{}", e))?;
     let root = json::parse(&text).map_err(|e| e.to_string())?;
-    let list = root.as_array().ok_or_else(|| "安装器列表不是数组".to_string())?;
+    let list = root.as_array().ok_or_else(|| "安装器列表格式不正确（应为数组）".to_string())?;
     // 第一个就是最新的；没标 stable 的也认，Install 这个项目很少发预览版。
     let first = list
         .iter()
         .find(|item| item.get("stable").and_then(Json::as_bool).unwrap_or(true))
         .or_else(|| list.first())
-        .ok_or_else(|| "安装器列表是空的".to_string())?;
+        .ok_or_else(|| "安装器列表为空".to_string())?;
     first
         .get("url")
         .and_then(Json::as_str)
         .map(str::to_string)
-        .ok_or_else(|| "安装器条目里没有 url".to_string())
+        .ok_or_else(|| "安装器条目中缺少 url".to_string())
 }
 
 /// 跑一个子进程、收它的输出、支持取消。
@@ -1931,16 +1931,16 @@ fn run_quietly(
     let log_path = dir.join(".aicraft").join("installer.log");
     let _ = std::fs::create_dir_all(dir.join(".aicraft"));
     let out = std::fs::File::create(&log_path)
-        .map_err(|e| format!("建安装器日志失败: {}", e))?;
+        .map_err(|e| format!("无法创建安装器日志：{}", e))?;
     let err = out
         .try_clone()
-        .map_err(|e| format!("复制日志句柄失败: {}", e))?;
+        .map_err(|e| format!("无法复制日志句柄：{}", e))?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
         .spawn()
-        .map_err(|e| format!("启动{}失败: {}", label, e))?;
+        .map_err(|e| format!("无法启动{}：{}", label, e))?;
 
     loop {
         if cancel.is_cancelled() {
@@ -1953,7 +1953,7 @@ fn run_quietly(
                 if !status.success() {
                     let tail = tail_of(&log_path, 12);
                     return Err(if tail.is_empty() {
-                        format!("{}退出码 {}", label, status.code().unwrap_or(-1))
+                        format!("{} 退出码为 {}", label, status.code().unwrap_or(-1))
                     } else {
                         format!(
                             "{}失败（退出码 {}）：\n{}",
@@ -1966,7 +1966,7 @@ fn run_quietly(
                 return Ok(());
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
-            Err(e) => return Err(format!("等{}结束失败: {}", label, e)),
+            Err(e) => return Err(format!("等待{}结束时出错：{}", label, e)),
         }
     }
 }
@@ -1990,7 +1990,7 @@ fn write_marker(plan: &Plan, dir: &Path, mcdr: bool) -> Result<(), String> {
         crate::auth::json_escape(&plan.core_version),
         mcdr,
     );
-    std::fs::write(dir.join(MARKER), text).map_err(|e| format!("写元数据失败: {}", e))
+    std::fs::write(dir.join(MARKER), text).map_err(|e| format!("无法写入元数据：{}", e))
 }
 
 /// 写 `start.bat`。
@@ -2022,7 +2022,7 @@ where
         // 我们不装代理端，这一支到不了。
         CoreKind::Velocity => String::new(),
     };
-    std::fs::write(&bat, body).map_err(|e| format!("写 start.bat 失败: {}", e))?;
+    std::fs::write(&bat, body).map_err(|e| format!("无法写入 start.bat：{}", e))?;
     on_log(&format!("已生成 {}", bat.display()));
     Ok(())
 }
@@ -2030,7 +2030,7 @@ where
 /// 删掉一个服务端。删之前界面上必须二次确认。
 pub fn remove(server: &Server) -> Result<(), String> {
     std::fs::remove_dir_all(&server.dir)
-        .map_err(|e| format!("删 {} 失败: {}", server.dir.display(), e))
+        .map_err(|e| format!("无法删除 {}：{}", server.dir.display(), e))
 }
 
 #[cfg(test)]
@@ -2655,7 +2655,7 @@ mod tests {
 
         let cancel = crate::cancel::CancelToken::new();
         let error = move_into(root, &inner, &cancel, &mut |_| {}).unwrap_err();
-        assert!(error.contains("已经有一个同名的"), "实际：{error}");
+        assert!(error.contains("已存在同名的"), "实际：{error}");
         // 失败时源目录必须原样保留，一个字节都不能丢。
         assert!(root.join("server.jar").is_file());
     }
@@ -2672,7 +2672,7 @@ mod tests {
             |_| {},
         )
         .unwrap_err();
-        assert!(error.contains("还没有核心"), "实际：{error}");
+        assert!(error.contains("尚未安装服务端核心"), "实际：{error}");
     }
 
     #[test]

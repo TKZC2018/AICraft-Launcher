@@ -137,14 +137,14 @@ impl Wizard {
     fn name_hint(&self, game_dir: &Path) -> Option<String> {
         let name = self.instance.trim();
         if name.is_empty() {
-            return Some("名字不能是空的".to_string());
+            return Some("实例名不能为空".to_string());
         }
         if !is_valid_instance_name(name) {
-            return Some("不能含 \\ / : * ? \" < > |，也不能是 . 或 ..".to_string());
+            return Some("不能包含 \\ / : * ? \" < > | 这些字符，也不能是 . 或 ..".to_string());
         }
         if is_installed(game_dir, name) {
             return Some(format!(
-                "当前目录里已经有 versions/{} 了，换一个名字吧",
+                "当前目录中已存在 versions/{}，请更换名称",
                 name
             ));
         }
@@ -186,7 +186,7 @@ fn name_modal(ctx: &egui::Context, wizard: &mut Wizard, game_dir: &Path) -> Outc
         .show(ctx, |ui| {
             ui.set_width(360.0);
             ui.label(
-                egui::RichText::new("给这一份起个名字")
+                egui::RichText::new("为这个实例命名")
                     .size(16.0)
                     .strong()
                     .color(theme::TEXT),
@@ -206,7 +206,7 @@ fn name_modal(ctx: &egui::Context, wizard: &mut Wizard, game_dir: &Path) -> Outc
             );
             let mut edit = ui.add(
                 egui::TextEdit::singleline(&mut wizard.instance)
-                    .hint_text("比如 26.3-生存")
+                    .hint_text("例如 26.3-生存")
                     .desired_width(f32::INFINITY),
             );
             theme::input_menu(&mut edit, &mut wizard.instance, false);
@@ -219,7 +219,7 @@ fn name_modal(ctx: &egui::Context, wizard: &mut Wizard, game_dir: &Path) -> Outc
                 None => {
                     ui.label(
                         egui::RichText::new(
-                            "它会成为 versions/<名字>/ 的目录名，存档与模组都跟着它走。",
+                            "该名称将作为 versions/<名称>/ 的目录名，存档与模组均存放于其中。",
                         )
                         .size(11.0)
                         .color(theme::TEXT_WEAK),
@@ -334,7 +334,7 @@ fn loader_body(ui: &mut egui::Ui, wizard: &mut Wizard, busy: bool) -> Outcome {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        egui::RichText::new(format!("正在问官方要 {} 的版本…", kind.label()))
+                        egui::RichText::new(format!("正在获取 {} 的版本列表…", kind.label()))
                             .size(11.0)
                             .color(theme::TEXT_WEAK),
                     );
@@ -347,7 +347,7 @@ fn loader_body(ui: &mut egui::Ui, wizard: &mut Wizard, busy: bool) -> Outcome {
                 );
             } else {
                 if kind == LoaderKind::Fabric {
-                    ui.checkbox(&mut wizard.with_fabric_api, "同时安装Fabric API");
+                    ui.checkbox(&mut wizard.with_fabric_api, "同时安装 Fabric API");
                     ui.add_space(4.0);
                 }
                 // 卡片顶掉的是整个版本清单，玩家要在这几十个版本号里挑一个，
@@ -460,7 +460,7 @@ mod tests {
         let mut w = Wizard::new("26.3");
         assert_eq!(w.instance, "26.3");
         let hint = w.name_hint(&tmp).unwrap();
-        assert!(hint.contains("已经有"), "{}", hint);
+        assert!(hint.contains("已存在"), "{}", hint);
 
         // 自己改一个没被占的就能继续
         w.instance = "26.3-生存".to_string();

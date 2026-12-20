@@ -30,3 +30,6 @@
 Thumbs.db
 /.client-id
 nohup.out
+
+# ── 交接文档（临时交接包，不入库） ────────────────────────
+/HANDOFF.md

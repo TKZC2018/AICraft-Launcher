@@ -80,7 +80,7 @@ impl<'a> Layout<'a> {
     ) -> Self {
         let official_text = official
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "没有找到官方目录".to_string());
+            .unwrap_or_else(|| "未找到官方目录".to_string());
         let official_is_current = official.map(|p| same_path(p, current)).unwrap_or(false);
         // 官方那一行正在显示时，与它重复的项不另画——同一个路径占两行只会让人怀疑
         // 哪个是真的。官方那一行被移掉时不滤，用户自己加的就该照常出现。
@@ -120,7 +120,10 @@ pub fn page(
     extra: &[String],
     show_official: bool,
     busy: bool,
-    // 标题行从右侧滑进来的进度（0 = 最右，1 = 到位）；None = 不播。
+    // 页头卡片落位的进度（0 = 还在上面，1 = 到位）；None = 不播。
+    //
+    // 收的是进度而不是时间：卡片和卡上的字共用这一个数，才看得出
+    // 「字写在卡上」而不是字自己在动、卡不动。
     slide: Option<f32>,
     // 各行进场已经播了多久；None = 不播（动画关着或已经播完）。
     elapsed: Option<f32>,
@@ -142,12 +145,17 @@ pub fn page(
     let others = &layout.others;
     let row_count = layout.row_count;
 
-    theme::title_slide(ui, slide, |ui| {
+    // 标题行和下面那列目录行一样，是「这一页的开头」，包进同一套卡片里，
+    // 才不会像两行字浮在页面底色上。卡片自带一圈 16px 内边距，行尾那颗
+    // 「添加目录…」于是和下面各行卡片的正文落在同一条右边界上。
+    //
+    // 落位动画包在卡片这一层：`card_drop` 先占好底板的位置再画内容，
+    // 整张卡于是和卡上的字同一步从上往下落到位。
+    theme::card_drop(ui, slide, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("目录列表").size(17.0).strong());
             ui.add_space(4.0);
             if theme::refresh_button(ui, !busy)
-                .on_hover_text("点击刷新列表")
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
@@ -254,13 +262,13 @@ fn empty_card(ui: &mut egui::Ui, show_official: bool) {
         ui.set_width(ui.available_width());
         let (title, hint) = if show_official {
             (
-                "还没有添加过别的目录",
-                "点右上角「添加目录…」把另一个 .minecraft 加进来；这里只记路径，不动里面的文件。",
+                "尚未添加其他目录",
+                "请点击右上角「添加目录…」添加另一个 .minecraft 目录；此处仅记录路径，不会改动其中文件。",
             )
         } else {
             (
-                "列表是空的",
-                "点右上角「添加目录…」加一个，或者用「恢复官方目录」把默认的那个找回来。",
+                "列表为空",
+                "请点击右上角「添加目录…」添加一个目录，或使用「恢复官方目录」找回默认目录。",
             )
         };
         ui.label(RichText::new(title).size(12.5).color(theme::TEXT_WEAK));
@@ -463,7 +471,7 @@ mod tests {
         let extra = vec![r"E:\Minecraft\.minecraft".to_string()];
         let layout = Layout::compute(r"E:\Minecraft\.minecraft", &extra, None, true);
         assert!(!layout.official_exists);
-        assert_eq!(layout.official_text, "没有找到官方目录");
+        assert_eq!(layout.official_text, "未找到官方目录");
         assert!(!layout.orphan_current);
         assert_eq!(layout.row_count, 2);
     }

@@ -226,18 +226,18 @@ pub(crate) fn print_auth_error(error: &aicraft_core::auth::AuthError) {
             );
         }
         AuthErrorKind::GamePassNotActive => {
-            eprintln!("Game Pass 已经在账号上了，但 Java 版的授权还没落下来。");
-            eprintln!("确认订阅里勾了 Java 版；领完之后可能要等几分钟。");
-            eprintln!("想看官方怎么判定：https://www.minecraft.net/havejava");
+            eprintln!("该账号已有 Game Pass，但 Java 版授权尚未下发。");
+            eprintln!("请确认订阅中包含 Java 版；领取后可能需要等待数分钟。");
+            eprintln!("官方判定说明：https://www.minecraft.net/havejava");
         }
         AuthErrorKind::ProfileMissing => {
-            eprintln!("这个账号有 Java 版，只是还没建过游戏档案。");
-            eprintln!("去 minecraft.net 或官方启动器登录一次，设个名字就好。");
+            eprintln!("该账号已拥有 Java 版，但尚未创建游戏档案。");
+            eprintln!("请在 minecraft.net 或官方启动器中登录一次并设置用户名。");
         }
         AuthErrorKind::AppNotApproved => {
             eprintln!("微软账号、Xbox Live、XSTS 都已经通过了，卡在 Minecraft 服务这一跳。");
             eprintln!("这是 Mojang 对第三方启动器的白名单：新注册的 Azure 应用会被拒绝，");
-            eprintln!("只能等审批（https://aka.ms/AppRegInfo）。审批通过前请用离线模式。");
+            eprintln!("需等待审批（https://aka.ms/AppRegInfo）。审批通过前请使用离线模式。");
         }
         AuthErrorKind::MissingClientId => {
             eprintln!("这一份构建没有带 Azure 应用 ID，正版登录用不了。");

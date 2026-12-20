@@ -125,7 +125,7 @@ pub fn parse_asset_index(text: &str) -> Result<AssetIndexFile, String> {
     let root = json::parse(text).map_err(|e| e.to_string())?;
     let objects_node = root
         .get("objects")
-        .ok_or_else(|| "资源索引缺少 objects 字段".to_string())?;
+        .ok_or_else(|| "资源索引中缺少 objects 字段".to_string())?;
 
     let mut objects = Vec::new();
     // objects 是 { "minecraft/sounds/x.ogg": { "hash": "...", "size": 123 } }

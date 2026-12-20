@@ -430,11 +430,11 @@ impl SearchQuery {
 ///
 /// 返回 `(命中的模组, 总命中数)` —— 总数用来画「共 N 个结果」和翻页。
 pub fn parse_search(text: &str) -> Result<(Vec<ModHit>, u64), String> {
-    let root = json::parse(text).map_err(|e| format!("解析搜索结果失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析搜索结果失败：{}", e))?;
     let hits = root
         .get("hits")
         .and_then(Json::as_array)
-        .ok_or_else(|| "搜索结果里没有 hits".to_string())?;
+        .ok_or_else(|| "搜索结果中缺少 hits 字段".to_string())?;
     let total = root
         .get("total_hits")
         .and_then(Json::as_i64)
@@ -527,6 +527,12 @@ pub struct Watcher<'a> {
     pub on_bytes: Option<&'a (dyn Fn(u64) + Send + Sync)>,
     /// 被置位就停下来。不传就等于这一趟没法中途叫停。
     pub cancel: Option<&'a crate::cancel::CancelToken>,
+    /// 目标文件已经在盘上了，也要重新下一遍盖掉它。
+    ///
+    /// 默认的 false 是「省一次网络往返」：同一份内容再点一次下载，跳过就好。
+    /// 但玩家明确点了「替换」时，盘上那份正是要换掉的东西 —— 再跳过，
+    /// 界面上会显示「装好了」，实际一个字都没动。
+    pub replace: bool,
 }
 
 /// 一个可下载的具体文件。
@@ -608,13 +614,13 @@ pub fn install_file(
 ) -> Result<PathBuf, String> {
     let Some(sub) = kind.dir() else {
         return Err(format!(
-            "{}不是放进实例的东西，它要装成一个新的",
+            "{}不能直接放入实例，需作为新实例安装",
             kind.unit()
         ));
     };
     let dir = content_dir(game_dir, instance, sub);
     std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("建 {} 目录失败（{}）: {}", sub, dir.display(), e))?;
+        .map_err(|e| format!("无法创建 {} 目录（{}）：{}", sub, dir.display(), e))?;
     let dest = dir.join(titled_filename(&file.filename, chinese));
     download_one(file, &dest, watcher)?;
     Ok(dest)
@@ -635,7 +641,7 @@ pub fn download_pack(
 ) -> Result<PathBuf, String> {
     let dir = staging.join("整合包");
     std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("建暂存目录失败（{}）: {}", dir.display(), e))?;
+        .map_err(|e| format!("无法创建暂存目录（{}）：{}", dir.display(), e))?;
     let dest = dir.join(&file.filename);
     download_one(file, &dest, watcher)?;
     Ok(dest)
@@ -778,12 +784,12 @@ pub fn versions_url(project: &str) -> String {
 }
 
 pub fn fetch_detail(project: &str) -> Result<String, String> {
-    crate::transport::fetch_text(&detail_url(project)).map_err(|e| format!("取模组详情失败: {}", e))
+    crate::transport::fetch_text(&detail_url(project)).map_err(|e| format!("无法获取模组详情：{}", e))
 }
 
 pub fn fetch_versions(project: &str) -> Result<String, String> {
     crate::transport::fetch_text(&versions_url(project))
-        .map_err(|e| format!("取模组版本列表失败: {}", e))
+        .map_err(|e| format!("无法获取模组版本列表：{}", e))
 }
 
 /// 批量取项目信息的地址。
@@ -804,7 +810,7 @@ pub fn fetch_projects(ids: &[&str]) -> Result<String, String> {
         return Ok("[]".to_string());
     }
     crate::transport::fetch_text(&projects_url(ids))
-        .map_err(|e| format!("取前置模组信息失败: {}", e))
+        .map_err(|e| format!("无法获取前置模组信息：{}", e))
 }
 
 /// 解析批量项目接口的响应。
@@ -812,10 +818,10 @@ pub fn fetch_projects(ids: &[&str]) -> Result<String, String> {
 /// 服务端会安静地丢掉它不认识的 id，所以回来的条数可能比要的少 —— 调用方
 /// 按 id 去配，别按下标对。
 pub fn parse_projects(text: &str) -> Result<Vec<ModHit>, String> {
-    let root = json::parse(text).map_err(|e| format!("解析前置模组信息失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析前置模组信息失败：{}", e))?;
     let items = root
         .as_array()
-        .ok_or_else(|| "前置模组信息不是数组".to_string())?;
+        .ok_or_else(|| "前置模组信息格式不正确（应为数组）".to_string())?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let Some(id) = item
@@ -911,14 +917,14 @@ fn strings(item: &Json, key: &str) -> Vec<String> {
 
 /// 解析一个项目的详情。
 pub fn parse_detail(text: &str) -> Result<ModDetail, String> {
-    let root = json::parse(text).map_err(|e| format!("解析模组详情失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析模组详情失败：{}", e))?;
     let id = root
         .get("id")
         .and_then(Json::as_str)
         .unwrap_or_default()
         .to_string();
     if id.is_empty() {
-        return Err("模组详情里没有 id".to_string());
+        return Err("模组详情中缺少 id".to_string());
     }
     let categories = strings(&root, "categories");
     let loaders = root
@@ -1001,10 +1007,10 @@ fn text_of(root: &Json, key: &str) -> String {
 /// 只留下能装的：没有 `.jar` 主文件的版本（整合包、数据包）在列表里点不动，
 /// 还不如不显示。
 pub fn parse_versions(text: &str, kind: ProjectKind) -> Result<Vec<ModVersion>, String> {
-    let root = json::parse(text).map_err(|e| format!("解析模组版本失败: {}", e))?;
+    let root = json::parse(text).map_err(|e| format!("解析模组版本失败：{}", e))?;
     let items = root
         .as_array()
-        .ok_or_else(|| "模组版本列表不是数组".to_string())?;
+        .ok_or_else(|| "模组版本列表格式不正确（应为数组）".to_string())?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let file = primary_file(item, kind);
@@ -1090,12 +1096,12 @@ pub fn install_datapack(
     watcher: Watcher<'_>,
 ) -> Result<PathBuf, String> {
     if world.trim().is_empty() {
-        return Err("还没有挑存档，数据包不知道往哪儿放".to_string());
+        return Err("尚未选择存档，无法确定数据包的放置位置".to_string());
     }
     let dir = datapack_dir(game_dir, instance, world);
     if !dir.is_dir() {
         return Err(format!(
-            "{} 里没有这个存档（{}），先把游戏开一次让它生成",
+            "{} 中不存在该存档（{}），请先启动一次游戏以生成存档",
             instance, world
         ));
     }
@@ -1117,9 +1123,10 @@ fn download_one(file: &ModFile, dest: &Path, watcher: Watcher<'_>) -> Result<(),
         None,
         cancel,
         watcher.on_bytes,
+        watcher.replace,
     )
     .map(|_| ())
-    .map_err(|e| format!("下载 {} 失败: {}", file.filename, e))
+    .map_err(|e| format!("下载 {} 失败：{}", file.filename, e))
 }
 
 #[cfg(test)]
@@ -1510,7 +1517,7 @@ mod tests {
         // 存档目录不在时必须明说，而不是自己新建一个空存档
         let err = install_datapack(&temp, "1.20.1", "world", &sample_file(), Watcher::default())
             .expect_err("存档不存在就该拒绝");
-        assert!(err.contains("没有这个存档"), "{}", err);
+        assert!(err.contains("不存在该存档"), "{}", err);
         assert!(
             !datapack_dir(&temp, "1.20.1", "world").exists(),
             "不该顺手把存档目录造出来"

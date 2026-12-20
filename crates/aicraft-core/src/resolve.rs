@@ -44,7 +44,7 @@ pub struct ResolvedVersion {
 pub fn resolve(chain: &[RawVersion]) -> Result<ResolvedVersion> {
     if chain.is_empty() {
         return Err(VersionError {
-            message: "版本链为空".into(),
+            message: "版本链为空，无法合并".into(),
         });
     }
 
@@ -146,7 +146,7 @@ pub fn resolve(chain: &[RawVersion]) -> Result<ResolvedVersion> {
     }
 
     let main_class = main_class.ok_or_else(|| VersionError {
-        message: "合并后仍缺少 mainClass".into(),
+        message: "合并后仍缺少 mainClass 字段".into(),
     })?;
 
     let asset_index = asset_index.unwrap_or_default();

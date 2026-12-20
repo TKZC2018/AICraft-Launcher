@@ -12,13 +12,14 @@
 //!   账号身上那几件，点一下就换。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 
 use egui::{Sense, Vec2};
 
 use aicraft_core::auth::store::StoredAccount;
 use aicraft_core::skinlib::Library;
-use aicraft_core::skinservice::{self, Variant, Wardrobe};
+use aicraft_core::skinservice::{self, Cape, Variant, Wardrobe};
 
 use crate::theme;
 
@@ -37,8 +38,11 @@ pub enum Action {
     Pick,
     /// 把皮肤恢复成原版默认那张
     ResetSkin,
-    /// 上一次读档案失败了，再试一次
+    /// 上一次读档案失败了，再读一遍（只重读，不碰令牌）。
     Retry,
+    /// 令牌过期了：先续一次期，再拿新令牌把档案重读一遍。
+    /// 光把同一份旧令牌再送一遍，只会撞同一堵墙。
+    RenewAndLoad,
     /// 换披风；空串表示摘掉
     Cape(String),
     /// 把身上这张皮肤连同当前模型存进本地皮肤库
@@ -49,6 +53,8 @@ pub enum Action {
     RemoveTemplate(String),
     /// 给编辑中的那条换一张贴图（挑完由外面接着调 set_edit_png）
     PickEditImage,
+    /// 离线账户卡片的展开区里，内嵌皮肤面板这一帧的结果（选图 / 保存成功）
+    OfflineSkin(crate::offline_skin_ui::Outcome),
 }
 
 /// 这个账号为什么不能在这里改材质；能改就是 None。
@@ -57,10 +63,10 @@ pub enum Action {
 /// 界面上把按钮收掉，比按下去再弹一句「服务器拒绝了」体面得多。
 pub fn not_editable(account: &StoredAccount) -> Option<&'static str> {
     if account.offline {
-        return Some("离线名字用的是原版默认皮肤，不能换成别的图。");
+        return Some("离线账户的皮肤请在「离线账户」页的离线皮肤面板设置。");
     }
     if !skinservice::supports(account.api_root.as_deref()) {
-        return Some("皮肤站账号的材质要在皮肤站自己的网站上改，这里不代办。");
+        return Some("皮肤站账号的材质需在皮肤站网站修改，这里无法代办。");
     }
     None
 }
@@ -118,6 +124,9 @@ pub struct Room {
     pub wardrobe: Option<Wardrobe>,
     /// 上一次读取失败的原因
     pub error: Option<String>,
+    /// 这次失败是不是「令牌过期」。是的话，能修它的那颗按钮是续期，
+    /// 不是把同一份旧令牌再送一遍。
+    pub expired: bool,
     /// 一句提示：(话, 是不是坏消息)
     pub note: Option<(String, bool)>,
     /// 这张卡片是不是展开着
@@ -147,6 +156,7 @@ impl Default for Room {
             loading: false,
             wardrobe: None,
             error: None,
+            expired: false,
             note: None,
             expanded: false,
             variant: Variant::Classic,
@@ -163,6 +173,7 @@ impl Room {
     fn put(&mut self, snapshot: Snapshot) {
         self.loading = false;
         self.error = None;
+        self.expired = false;
         self.skin = snapshot.skin;
         self.raw = snapshot.raw;
         // 单选框跟着身上这张皮肤走：换完手一抖点了别的模型，
@@ -179,6 +190,9 @@ impl Room {
 
     fn fail(&mut self, message: String) {
         self.loading = false;
+        // 「登录已过期」这句是 core 写死的文案（`skinservice.rs` 的 `401 => Err(...)`）。
+        // 在出错的地方就记下这是哪一类，比在界面层再比一遍字符串可靠。
+        self.expired = message.contains("过期");
         self.error = Some(message);
         self.raw = None;
         self.tex = None;
@@ -398,10 +412,10 @@ impl State {
     /// 再双击改。
     pub fn save_template(&mut self, account: &StoredAccount) -> Result<String, String> {
         let Some(room) = self.rooms.get(&account.uuid) else {
-            return Err("还没读到这个账号的皮肤".to_string());
+            return Err("尚未读取到这个账号的皮肤".to_string());
         };
         let Some(bytes) = room.raw.clone() else {
-            return Err("身上这张皮肤的贴图还没下载下来，等一下再存".to_string());
+            return Err("当前皮肤的贴图尚未下载完成，请稍后再保存".to_string());
         };
         let variant = room.variant;
         let id = self.library(&account.uuid).save(&bytes, variant, None)?;
@@ -419,11 +433,11 @@ impl State {
             return;
         }
         let Some(template) = self.library(&account.uuid).get(id).cloned() else {
-            self.room(&account.uuid).note = Some(("这条模板已经不在库里了".to_string(), true));
+            self.room(&account.uuid).note = Some(("这条模板已不在皮肤库中".to_string(), true));
             return;
         };
         let Some(bytes) = self.library(&account.uuid).read_png(id) else {
-            self.room(&account.uuid).note = Some(("这条模板的贴图文件读不到了".to_string(), true));
+            self.room(&account.uuid).note = Some(("这条模板的贴图文件无法读取".to_string(), true));
             return;
         };
         let token = account.access_token.clone();
@@ -541,7 +555,7 @@ impl State {
                     .library_ref(&editor.uuid)
                     .and_then(|lib| lib.get(&editor.id))
                     .cloned()
-                    .ok_or_else(|| "这条模板已经不在库里了".to_string())?;
+                    .ok_or_else(|| "这条模板已不在皮肤库中".to_string())?;
                 if old.variant == editor.variant {
                     if let Some(name) = name {
                         self.library(&editor.uuid).rename(&editor.id, &name)?;
@@ -551,7 +565,7 @@ impl State {
                 let png = self
                     .library_ref(&editor.uuid)
                     .and_then(|lib| lib.read_png(&editor.id))
-                    .ok_or_else(|| "这条模板的贴图文件读不到了".to_string())?;
+                    .ok_or_else(|| "这条模板的贴图文件无法读取".to_string())?;
                 let id = self.library(&editor.uuid).replace(
                     &editor.id,
                     &png,
@@ -577,7 +591,7 @@ impl State {
                         Reply::Loaded(Err(message)) => room.fail(message),
                         Reply::Changed(Ok(snapshot)) => {
                             room.put(snapshot);
-                            room.note = Some(("已经换好了，进游戏就能看到。".to_string(), false));
+                            room.note = Some(("更换完成，进入游戏即可看到。".to_string(), false));
                             changed = Some(uuid.clone());
                         }
                         Reply::Changed(Err(message)) => {
@@ -603,11 +617,13 @@ impl State {
     {
         if self.rx.is_some() {
             // 上一件事还没回来：这一件先不受理，卡片上仍然只转一个圈。
-            self.room(uuid).note = Some(("上一件事还没做完，等它一下。".to_string(), true));
+            self.room(uuid).note = Some(("上一个操作尚未完成，请稍候。".to_string(), true));
             return;
         }
         self.room(uuid).loading = true;
         self.room(uuid).error = None;
+        // 新一轮开始了，上一轮那个「过期」的结论也跟着作废。
+        self.room(uuid).expired = false;
         let key = uuid.to_string();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -724,32 +740,187 @@ impl State {
     }
 }
 
-/// 档案 + 皮肤原图，一次凑齐。
-fn snapshot(wardrobe: Wardrobe) -> Snapshot {
-    let bytes = wardrobe
-        .active_skin()
-        .and_then(|skin| skinservice::fetch_skin_png(&skin.url).ok());
-    let skin = bytes.as_ref().and_then(|bytes| {
-        aicraft_core::png::decode(bytes)
-            .ok()
-            .filter(|image| image.width == 64 && image.height >= 32)
-            .map(|image| (image.width, image.height, image.rgba))
-    });
-    let capes = wardrobe
-        .capes
+/// 官方档案接口会在披风的 `alias` 里回一个英文名。这里把常见的披风对到
+/// 玩家看得懂的中文名：左边是 Wiki 给出的接口别名，右边是预览格子里显示的名字。
+/// 查表前两边都会先过一遍 `normalize_cape_alias`，所以大小写、空格、连字符、
+/// 撇号上的写法差异不用在表里重复列。
+///
+/// **译名口径**：中文名取用户指定的中文 Minecraft Wiki（zh.minecraft.wiki）
+/// `披风` 页面 zh-cn 版本的译名（`https://zh.minecraft.wiki/w/披风?variant=zh-cn`）：
+/// 以主页面所列各披风的中文名为准，接口别名取自各披风条目 Infobox 的 `api`
+/// 字段（如 `Minecon2012`、`Founder's`、`Cherry Blossom`）；主页面 wikitext
+/// 列出全部披风，各条目 wikitext 的 `api` 字段给出别名，2026-12-19 核对，
+/// 共 48 个真实接口别名。这是 Wiki 的中文译名，不是 Mojang 官方发布的游戏内
+/// 本地化文案（官方语言文件里与披风有关的只有通用词 `options.modelPart.cape`
+/// ＝「披风」，没有逐件披风的名字）；将来官方若有正式译名，只需改右边的中文，
+/// 左边的别名不用动。专名（Mojang、Crowdin、Scrolls 等）保留原文，只把「披风」
+/// 及修饰词译成中文。
+///
+/// 表里只有最后一行的 `15th` 不是 Wiki 列出的接口别名：它只是给省略
+/// `Anniversary` 的周年简写留的便利兜底，与 `15th Anniversary` 显示同一个中文名。
+/// 其余 48 行与 Wiki 的接口别名及中文名逐条对应，不另造别名；表按类别分组，
+/// 顺序不影响查表结果。
+const CAPE_NAMES: &[(&str, &str)] = &[
+    // 常规与活动披风：迁移、平台奖励、周年与各类活动。
+    ("Pan", "薄煎饼披风"),
+    ("Migrator", "迁移者披风"),
+    ("Vanilla", "原版披风"),
+    ("Common", "普通披风"),
+    ("Founder's", "创始人披风"),
+    ("Purple Heart", "紫色心形披风"),
+    ("Copper", "铜披风"),
+    ("Cherry Blossom", "樱花披风"),
+    ("15th Anniversary", "15周年纪念披风"),
+    ("Menace", "入侵披风"),
+    ("Follower's", "追随者披风"),
+    ("MCC 15th Year", "MCC 15周年披风"),
+    ("Zombie Horse", "僵尸马披风"),
+    ("Yearn", "渴望披风"),
+    ("Home", "家园披风"),
+    ("Builder", "建造者披风"),
+    ("Twisted", "扭曲披风"),
+    ("Hero", "英雄披风"),
+    ("Aurora", "极光披风"),
+    ("Snow Golem", "雪傀儡披风"),
+    ("Moonlight Trail", "Moonlight Trail披风"),
+    ("Crafter", "工匠披风"),
+    ("Minecraft Experience", "Minecraft Experience披风"),
+    // MINECON 参与者披风：各届线下 MINECON 发给到场参与者的披风。
+    ("Minecon2011", "MINECON 2011参与者披风"),
+    ("Minecon2012", "MINECON 2012参与者披风"),
+    ("Minecon2013", "MINECON 2013参与者披风"),
+    ("Minecon2015", "MINECON 2015参与者披风"),
+    ("Minecon2016", "MINECON 2016参与者披风"),
+    // 社区贡献披风：翻译者、赛事与社区项目。
+    ("Translator", "Crowdin翻译者披风"),
+    ("Translator-Chinese", "Crowdin中文翻译者披风"),
+    ("ScrollsChamp", "Scrolls披风"),
+    ("MapMaker", "Realms地图制作者披风"),
+    ("Moderator", "Mojira管理者披风"),
+    // Mojang 职员披风。
+    ("Mojang Office", "Mojang办公室披风"),
+    ("Mojang", "Mojang披风"),
+    ("Mojang-old", "旧版Mojang披风"),
+    ("Mojang-new", "Mojang Studios披风"),
+    // 其他披风：纪念、特殊发放，以及以个人或工作室命名的披风。
+    ("MillionthSale", "一百万披风"),
+    ("dannyBstyle", "dB披风"),
+    ("cheapsh0t", "cheapsh0t的披风"),
+    ("JulianClark", "雪人披风"),
+    ("Valentine", "情人节披风"),
+    ("MrMessiah", "黑桃披风"),
+    ("Turtle", "海龟披风"),
+    ("Birthday", "生日披风"),
+    ("Prismarine", "海晶石披风"),
+    ("Cobalt", "Cobalt披风"),
+    ("Oxeye", "Oxeye披风"),
+    // 以下是便利兜底，不是 Wiki 列出的接口别名：`15th` 只是 `15th Anniversary`
+    // 省略 `Anniversary` 的简写，映射到同一个中文名。
+    ("15th", "15周年纪念披风"),
+];
+
+/// 把披风别名收成用来查表的键：只留字母和数字，统一小写。
+///
+/// 接口给的是 `Minecon2012` 这种连写，但同一件披风在别的资料里也会写成
+/// `Minecon 2012`、`minecon_2012`、`15th-anniversary`，或者把 `Founder's`
+/// 写成 `Founders`。空格、标点和大小写不该决定玩家看到的是中文还是英文。
+/// 撇号（直撇号与弯撇号）不是字母数字，会一并滤掉，所以带不带撇号都能命中。
+fn normalize_cape_alias(alias: &str) -> String {
+    alias
+        .trim()
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+/// 查表：认识的别名给出中文名，不认识就交还 None，让调用方走原样显示的兜底。
+fn translate_cape_alias(alias: &str) -> Option<&'static str> {
+    let key = normalize_cape_alias(alias);
+    if key.is_empty() {
+        return None;
+    }
+    CAPE_NAMES
+        .iter()
+        .find(|(name, _)| normalize_cape_alias(name) == key)
+        .map(|(_, label)| *label)
+}
+
+/// 预览格子里那行名字：认识的翻成中文，不认识的原样显示，没给名字就按序号叫「披风 N」。
+///
+/// - 未知别名保留原文（只去掉首尾空白）：可能是官方新出的披风，或第三方改过的
+///   档案；把英文原样摆出来，玩家至少还认得出是哪一件，比显示一格空白或把内部
+///   id 露出来强。
+/// - 接口没回 `alias`、回了 null，或者只给了空白，就继续用原来的「披风 N」。
+///   序号从 1 起、按接口返回的顺序数，只在这个兜底里出现，绝不当成 id 发给服务端。
+fn cape_label(alias: Option<&str>, index: usize) -> String {
+    let Some(raw) = alias.map(str::trim).filter(|text| !text.is_empty()) else {
+        return format!("披风 {}", index + 1);
+    };
+    match translate_cape_alias(raw) {
+        Some(name) => name.to_string(),
+        None => raw.to_string(),
+    }
+}
+
+/// 把接口给的披风清单整理成预览格子：名字翻成中文，id 原样留着。
+///
+/// 取图单独作为参数传进来，是为了让测试能不走网络地核对「格子显示的名字」与
+/// 「点下去回传的 id」；真正取图仍走 `fetch_cape`，网络行为一点没变。
+fn cape_arts(
+    capes: &[Cape],
+    fetch: impl Fn(&str) -> Option<(usize, usize, Vec<u8>)>,
+) -> Vec<CapeArt> {
+    capes
         .iter()
         .enumerate()
         .map(|(index, cape)| CapeArt {
+            // id 是换披风时回给官方接口的 capeId，必须原样保留；名字只是给人看的，
+            // 译名和兜底的「披风 N」都不能顶替它。
             id: cape.id.clone(),
-            label: cape
-                .alias
-                .clone()
-                .filter(|alias| !alias.trim().is_empty())
-                .unwrap_or_else(|| format!("披风 {}", index + 1)),
+            label: cape_label(cape.alias.as_deref(), index),
             active: cape.active,
-            pixels: fetch_cape(&cape.url),
+            pixels: fetch(&cape.url),
         })
-        .collect();
+        .collect()
+}
+
+/// 档案 + 皮肤原图，一次凑齐。
+fn snapshot(wardrobe: Wardrobe) -> Snapshot {
+    let bytes = wardrobe.active_skin().and_then(|skin| {
+        match skinservice::fetch_skin_png(&skin.url) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                // 这里以前是 `.ok()`：贴图取不到时卡片只是安静地退回首字母，
+                // 日志里一个字都没有。12-05 那次收紧把贴图地址打哑了半个多月，
+                // 就是这么过去的。地址是公开的贴图地址，没有令牌。
+                aicraft_core::logging::debug(format!(
+                    "皮肤贴图未能获取：{}（{}）",
+                    skin.url, e
+                ));
+                None
+            }
+        }
+    });
+    let skin = bytes.as_ref().and_then(|bytes| {
+        match aicraft_core::png::decode(bytes) {
+            Ok(image) if image.width == 64 && image.height >= 32 => {
+                Some((image.width, image.height, image.rgba))
+            }
+            Ok(image) => {
+                aicraft_core::logging::debug(format!(
+                    "皮肤贴图尺寸不合：{}×{}",
+                    image.width, image.height
+                ));
+                None
+            }
+            Err(e) => {
+                aicraft_core::logging::debug(format!("皮肤贴图无法解码：{}", e));
+                None
+            }
+        }
+    });
+    let capes = cape_arts(&wardrobe.capes, fetch_cape);
     Snapshot {
         wardrobe,
         skin,
@@ -763,9 +934,29 @@ fn snapshot(wardrobe: Wardrobe) -> Snapshot {
 /// 披风图常见 64×32、46×22、22×17 甚至 10×16 —— 尺寸五花八门，只要不是
 /// 空图都收。它不是拿去上传的，只是拿来当缩略图。
 fn fetch_cape(url: &str) -> Option<(usize, usize, Vec<u8>)> {
-    let bytes = skinservice::fetch_skin_png(url).ok()?;
-    let image = aicraft_core::png::decode(&bytes).ok()?;
-    cape_art(image)
+    let bytes = match skinservice::fetch_skin_png(url) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            // 同 `snapshot`：这里原先是 `.ok()?`，一件披风没图就只是格子空着，
+            // 日志里看不出是下载失败、解码失败还是切不出后背那一片。
+            aicraft_core::logging::debug(format!("披风贴图未能获取：{}（{}）", url, e));
+            return None;
+        }
+    };
+    let image = match aicraft_core::png::decode(&bytes) {
+        Ok(image) => image,
+        Err(e) => {
+            aicraft_core::logging::debug(format!("披风贴图无法解码：{}（{}）", url, e));
+            return None;
+        }
+    };
+    match cape_art(image) {
+        Some(art) => Some(art),
+        None => {
+            aicraft_core::logging::debug(format!("披风贴图里找不到后背那一片：{}", url));
+            None
+        }
+    }
 }
 
 /// 从一张披风贴图里切出「后背」那一片。
@@ -896,7 +1087,7 @@ pub struct Row<'a> {
 fn card_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(theme::card_fill())
-        .corner_radius(egui::CornerRadius::same(12))
+        .corner_radius(egui::CornerRadius::same(theme::CARD_RADIUS))
         .inner_margin(egui::Margin::symmetric(14, 11))
 }
 
@@ -912,7 +1103,7 @@ fn card_border(selected: bool, expanded: bool) -> egui::Stroke {
 }
 
 /// 圆角半径，外框和描边得用同一个值才对得上。
-const CARD_RADIUS: u8 = 12;
+const CARD_RADIUS: u8 = theme::RADIUS_CARD;
 
 /// 卡片头部被点了一下之后该做什么。
 ///
@@ -939,6 +1130,7 @@ pub fn card(
     state: &mut State,
     row: Row<'_>,
     busy: bool,
+    mut offline_skin: Option<(&mut crate::offline_skin_ui::Panel, &Path)>,
 ) -> Option<Action> {
     let expanded = state.is_expanded(row.uuid);
     // 离线名字那张默认皮肤不再摆进卡片（卡片上只剩「删掉」这一件事），
@@ -967,6 +1159,7 @@ pub fn card(
     let mut loading = false;
     let mut note: Option<(String, bool)> = None;
     let mut error: Option<String> = None;
+    let mut expired = false;
     let mut capes: Vec<(String, String, bool, f32)> = Vec::new();
     let mut has_wardrobe = false;
     let mut has_skin = false;
@@ -975,6 +1168,7 @@ pub fn card(
         loading = room.loading;
         note = room.note.clone();
         error = room.error.clone();
+        expired = room.expired;
         has_wardrobe = room.wardrobe.is_some();
         has_skin = room.has_skin();
         for art in room.capes.iter() {
@@ -1085,22 +1279,23 @@ pub fn card(
         }
         let openness = collapsing.openness(ui.ctx());
 
-        if arrow_resp.hovered() && !busy {
+        let arrow_hot = theme::hover_t(
+            ui.ctx(),
+            arrow_resp.id.with("hover"),
+            arrow_resp.hovered() && !busy,
+        );
+        if arrow_hot > 0.0 {
             ui.painter().rect_filled(
                 arrow.shrink(4.0),
-                egui::CornerRadius::same(7),
-                theme::BG_BOTTOM,
+                egui::CornerRadius::same(theme::CARD_RADIUS),
+                theme::hover_fill(egui::Color32::TRANSPARENT, theme::BG_BOTTOM, arrow_hot),
             );
         }
         chevron(
             ui.painter(),
             egui::pos2(arrow.center().x, head.center().y),
             openness,
-            if arrow_resp.hovered() {
-                theme::TEXT
-            } else {
-                theme::TEXT_WEAK
-            },
+            theme::hover_fill(theme::TEXT_WEAK, theme::TEXT, arrow_hot),
         );
         if let Some(picked) = header_action(
             body_resp.clicked(),
@@ -1135,15 +1330,24 @@ pub fn card(
                     rect,
                     egui::Spinner::new().size(24.0).color(theme::accent_fill()),
                 );
-                actions_row(ui, &row, busy, loading, &mut action);
+                actions_row(ui, &row, busy, loading, false, expired, &mut action);
                 return;
             }
 
-            // 离线名字：卡片上能对它做的事只有「删掉」。没有令牌可续、没有
-            // 材质可换，那张预览图也就没必要占一整块地方。
+            // 离线名字：材质不走正版皮肤服务，但启动器自己可以给它配一张
+            // 本地皮肤。展开区直接内嵌完整的离线皮肤设置（与「离线账户」页
+            // 的面板同一份内容，只是不套外层卡片），作用于这个已保存的账户；
+            // 下面仍只有「从本机移除」。
             if row.offline {
+                ui.add_space(11.0);
+                if let Some((panel, accounts_dir)) = offline_skin.as_mut()
+                    && let Some(outcome) =
+                        panel.ui_inline(ui, ctx, accounts_dir, row.uuid, row.name)
+                {
+                    action = Some(Action::OfflineSkin(outcome));
+                }
                 ui.add_space(9.0);
-                actions_row(ui, &row, busy, loading, &mut action);
+                actions_row(ui, &row, busy, loading, false, expired, &mut action);
                 return;
             }
 
@@ -1152,7 +1356,7 @@ pub fn card(
             // 那两颗真正对这个账号有用的按钮：续期、从本机移除。
             if is_skin_station(&row) {
                 ui.add_space(9.0);
-                actions_row(ui, &row, busy, loading, &mut action);
+                actions_row(ui, &row, busy, loading, false, expired, &mut action);
                 return;
             }
 
@@ -1203,7 +1407,7 @@ pub fn card(
                             }
                             if small_button_w(
                                 ui,
-                                "存进皮肤库",
+                                "存入皮肤库",
                                 !busy && !loading && has_skin,
                                 button_w,
                             )
@@ -1220,6 +1424,17 @@ pub fn card(
                     }
                 });
             });
+            // 档案读回来了，贴图却没下来：以前这里只有一张空预览框，玩家看不出
+            // 是「还没好」还是「就是没有」。读档案本身失败的情形已经有红字，
+            // 这一行只管剩下那种安静的空。
+            if skin_texture_missing(has_wardrobe, tex.is_some(), error.is_some()) {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("未能获取皮肤贴图，预览暂不可用。")
+                        .size(11.0)
+                        .color(theme::TEXT_FAINT),
+                );
+            }
             // 皮肤站账号到此为止：披风只能在官方那边换。
             if !row.editable {
                 return;
@@ -1261,13 +1476,13 @@ pub fn card(
             ui.add_space(4.0);
             if !has_wardrobe {
                 ui.label(
-                    egui::RichText::new("读到账号资料后，这里会列出你拥有的披风。")
+                    egui::RichText::new("读取账号资料后，这里会列出你拥有的披风。")
                         .size(11.0)
                         .color(theme::TEXT_FAINT),
                 );
             } else if capes.is_empty() {
                 ui.label(
-                    egui::RichText::new("这个账号名下还没有披风。")
+                    egui::RichText::new("这个账号名下暂无披风。")
                         .size(11.0)
                         .color(theme::TEXT_FAINT),
                 );
@@ -1291,6 +1506,14 @@ pub fn card(
                     });
                     ui.add_space(8.0);
                 }
+                // 和皮肤预览同理：格子空着而不说一句，看着像这些披风本来就没有图。
+                if cape_art_missing(&capes, &cape_tex) {
+                    ui.label(
+                        egui::RichText::new("部分披风的预览图未能获取。")
+                            .size(11.0)
+                            .color(theme::TEXT_FAINT),
+                    );
+                }
             }
             if let Some((text, bad)) = note.clone() {
                 ui.add_space(8.0);
@@ -1302,15 +1525,12 @@ pub fn card(
             }
             if let Some(text) = error.clone() {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(text).size(11.0).color(theme::DANGER));
-                    if small_button(ui, "重试", !busy && !loading).clicked() {
-                        action = Some(Action::Retry);
-                    }
-                });
+                // 这一行只留红字：修它的那颗按钮在底下那一行。
+                // 两颗按钮并排放着，玩家得先试错一次才知道该按哪颗。
+                ui.label(egui::RichText::new(text).size(11.0).color(theme::DANGER));
             }
             ui.add_space(10.0);
-            actions_row(ui, &row, busy, loading, &mut action);
+            actions_row(ui, &row, busy, loading, error.is_some(), expired, &mut action);
         });
     });
     // 边框自己画：交给 Frame 会把描边宽度算进布局，两张卡的内容就错开了。
@@ -1365,6 +1585,22 @@ fn waits_for_wardrobe(row: &Row<'_>, loading: bool) -> bool {
     loading && row.editable
 }
 
+/// 该不该说那句「预览暂不可用」。
+///
+/// 三个条件缺一不可：档案读回来了（否则是还没好，不是没有）、贴图纹理没
+/// 烤出来、而且读档案本身没有报错（报错已经有红字，不必再说一遍）。
+fn skin_texture_missing(has_wardrobe: bool, has_tex: bool, has_error: bool) -> bool {
+    has_wardrobe && !has_tex && !has_error
+}
+
+/// 有没有哪件披风没烤出缩略图。
+fn cape_art_missing(
+    capes: &[(String, String, bool, f32)],
+    tex: &HashMap<String, egui::TextureId>,
+) -> bool {
+    capes.iter().any(|(id, ..)| !tex.contains_key(id))
+}
+
 /// 皮肤库那一块：标题 + 一排排模板格子。
 ///
 /// 库里存的是「贴图 + 手臂粗细」，所以同一张脸配经典手臂和细手臂是两条，
@@ -1404,7 +1640,7 @@ fn library_section(
 
     if items.is_empty() {
         ui.label(
-            egui::RichText::new("还没有存过皮肤。穿上喜欢的皮肤，点「存进皮肤库」就能把它连模型一起收在这里。")
+            egui::RichText::new("尚未保存过皮肤。穿上喜欢的皮肤后，点「存入皮肤库」即可连同模型一并保存。")
                 .size(11.0)
                 .color(theme::TEXT_FAINT),
         );
@@ -1495,7 +1731,7 @@ fn library_section(
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if small_button(ui, "换一张图…", enabled).clicked() {
+                if small_button(ui, "更换图片…", enabled).clicked() {
                     pick = true;
                 }
                 if small_button(ui, "保存", enabled).clicked() {
@@ -1522,7 +1758,11 @@ fn library_section(
 fn face_frame(ui: &mut egui::Ui, art: Option<egui::TextureId>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(6), theme::BG_BOTTOM);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(theme::RADIUS_CONTROL),
+        theme::BG_BOTTOM,
+    );
     if let Some(art) = art {
         painter.image(
             art,
@@ -1533,7 +1773,7 @@ fn face_frame(ui: &mut egui::Ui, art: Option<egui::TextureId>) {
     }
     painter.rect_stroke(
         rect,
-        egui::CornerRadius::same(6),
+        egui::CornerRadius::same(theme::RADIUS_CONTROL),
         egui::Stroke::new(1.0, egui::Color32::from_black_alpha(30)),
         egui::StrokeKind::Inside,
     );
@@ -1553,17 +1793,23 @@ fn template_chip(
     } else {
         response
     };
-    let hovered = response.hovered() && enabled;
+    // 悬停时底色和描边一起在 120ms 里淡进来，不会「啪」地跳一格。
+    let hot = theme::hover_t(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered() && enabled,
+    );
+    let hovered = hot > 0.0;
     let painter = ui.painter();
-    let corner = egui::CornerRadius::same(8);
+    let corner = egui::CornerRadius::same(theme::RADIUS_CHIP);
     painter.rect(
         rect,
         corner,
-        if hovered {
-            theme::accent_fill().gamma_multiply(0.10)
-        } else {
-            egui::Color32::TRANSPARENT
-        },
+        theme::hover_fill(
+            egui::Color32::TRANSPARENT,
+            theme::accent_fill().gamma_multiply(0.10),
+            hot,
+        ),
         egui::Stroke::new(
             1.0,
             if hovered {
@@ -1581,7 +1827,11 @@ fn template_chip(
         egui::pos2(rect.center().x, rect.top() + INNER + THUMB_H / 2.0),
         Vec2::splat(side),
     );
-    painter.rect_filled(frame, egui::CornerRadius::same(6), theme::BG_BOTTOM);
+    painter.rect_filled(
+        frame,
+        egui::CornerRadius::same(theme::RADIUS_CHIP),
+        theme::BG_BOTTOM,
+    );
     if let Some(art) = art {
         painter.image(
             art,
@@ -1592,7 +1842,7 @@ fn template_chip(
     }
     painter.rect_stroke(
         frame,
-        egui::CornerRadius::same(6),
+        egui::CornerRadius::same(theme::RADIUS_CHIP),
         egui::Stroke::new(1.0, egui::Color32::from_black_alpha(30)),
         egui::StrokeKind::Inside,
     );
@@ -1631,7 +1881,11 @@ fn template_chip(
     );
     response
 }
-/// 卡片最底下那一行：左边「刷新登录状态」，右边「从本机移除」。
+/// 卡片最底下那一行：左边那颗「管登录」的按钮，右边「从本机移除」。
+///
+/// 左边只有一颗，但它一件事管四种情形：平时是「刷新登录状态」（顺手续个期），
+/// 过期了是「重新登录」（续完再重读），读档案失败是「重试」（只重读），
+/// 正在跑是「刷新中…」。分成两颗并排放着，玩家得先试错一次才知道按哪颗。
 ///
 /// 正文还没回来的时候也要画这一行 —— 读档案只是一件事，玩家想撤回了
 /// 照样该有地方点，不该被一个转圈钉在原地等。
@@ -1640,21 +1894,35 @@ fn actions_row(
     row: &Row<'_>,
     busy: bool,
     loading: bool,
+    failed: bool,
+    expired: bool,
     action: &mut Option<Action>,
 ) {
+    // 没有令牌可续的账号，「过期」这件事不是这颗按钮能修的：那就当普通失败，
+    // 老老实实重读一遍，别顶着「重新登录」的牌子干另一件事。
+    let expired = expired && row.can_refresh;
     ui.horizontal(|ui| {
         // 「用这个账号」不再单独占一颗按钮：卡片头部点一下就是它。
-        if row.can_refresh {
+        // 出错时这颗按钮也得在：它是这张卡上唯一能把错误修好的地方。
+        if row.can_refresh || failed {
             // 续一次期是两三个网络往返，一秒起步。这段时间里按钮只是变灰的话，
             // 玩家看不出「到底按到了没有」—— 转个圈、字换成进行时，才算回了话。
             if row.refreshing {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add(egui::Spinner::new().size(13.0).color(theme::accent_fill()));
             }
-            let label = refresh_label(row.refreshing);
+            let label = login_label(row.refreshing, expired, failed);
             let usable = !busy && !loading && !row.refreshing;
-            if small_button(ui, label, usable).clicked() {
-                *action = Some(Action::Refresh);
+            // 这颗按钮一件事管三种情形，靠按钮上的字自己说清楚，不再挂悬停提示。
+            let button = small_button(ui, label, usable);
+            if button.clicked() {
+                *action = Some(if expired {
+                    Action::RenewAndLoad
+                } else if failed {
+                    Action::Retry
+                } else {
+                    Action::Refresh
+                });
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1665,7 +1933,7 @@ fn actions_row(
             )
             .fill(egui::Color32::TRANSPARENT)
             .stroke(egui::Stroke::new(1.0, theme::DANGER.gamma_multiply(0.45)))
-            .corner_radius(egui::CornerRadius::same(8))
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
             .min_size(Vec2::new(0.0, 26.0));
             if ui.add_enabled(!busy, remove).clicked() {
                 *action = Some(Action::Remove);
@@ -1698,6 +1966,22 @@ fn refresh_label(refreshing: bool) -> &'static str {
     }
 }
 
+/// 令牌过期时那颗按钮该叫什么。
+///
+/// 「刷新登录状态」听着像顺手保养一下；过期了要玩家做的其实是重新登录一次。
+/// 还是同一个动作，只是把「这是修问题的」说出来。
+fn login_label(refreshing: bool, expired: bool, failed: bool) -> &'static str {
+    if refreshing {
+        refresh_label(true)
+    } else if expired {
+        "重新登录"
+    } else if failed {
+        "重试"
+    } else {
+        refresh_label(false)
+    }
+}
+
 fn small_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     small_button_w(ui, text, enabled, 0.0)
 }
@@ -1710,7 +1994,7 @@ fn small_button_w(ui: &mut egui::Ui, text: &str, enabled: bool, width: f32) -> e
     let button = egui::Button::new(egui::RichText::new(text).size(11.5))
         .fill(theme::BG_BOTTOM)
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(egui::CornerRadius::same(8))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
         .min_size(Vec2::new(width, 27.0));
     ui.add_enabled(enabled, button)
 }
@@ -1772,7 +2056,7 @@ fn cape_chip(
         response
     };
     let painter = ui.painter();
-    let corner = egui::CornerRadius::same(8);
+    let corner = egui::CornerRadius::same(theme::RADIUS_CONTROL);
     painter.rect(
         rect,
         corner,
@@ -1796,7 +2080,7 @@ fn cape_chip(
         );
         painter.rect_stroke(
             frame,
-            egui::CornerRadius::same(3),
+            egui::CornerRadius::same(theme::RADIUS_CHIP),
             egui::Stroke::new(1.0, egui::Color32::from_black_alpha(30)),
             egui::StrokeKind::Inside,
         );
@@ -1916,14 +2200,14 @@ const SKELETON_H: f32 = PREVIEW_PX + 12.0;
 ///
 /// 灰底一直留着：它把这块位置和白色卡片分开，有没有图都该在。图外面那圈
 /// 深色细线则去掉 —— 展开图本身是整块像素画，套一圈线看着像相框。
-fn skin_preview(
+pub(crate) fn skin_preview(
     painter: &egui::Painter,
     rect: egui::Rect,
     tex: Option<egui::TextureId>,
     name: &str,
     aspect: f32,
 ) {
-    let corner = egui::CornerRadius::same(10);
+    let corner = egui::CornerRadius::same(theme::RADIUS_CARD);
     painter.rect_filled(rect, corner, theme::BG_BOTTOM);
     let Some(tex) = tex else {
         // 没有图时多一圈描边：光一个字母飘着认不出这是预览位。
@@ -1991,6 +2275,34 @@ mod tests {
         state.collapse("b");
         assert!(!state.is_expanded("b"));
         assert!(state.active.is_none());
+    }
+
+    #[test]
+    fn the_missing_texture_notice_only_shows_after_a_silent_load() {
+        // 档案读回来了、纹理没烤出来、读档案本身没报错 —— 三者齐了才说。
+        assert!(skin_texture_missing(true, false, false));
+        // 档案还在路上：说「未能获取」是错的。
+        assert!(!skin_texture_missing(false, false, false));
+        // 纹理在：没什么可说的。
+        assert!(!skin_texture_missing(true, true, false));
+        // 读档案失败了：红字已经说过了，不再叠一句浅色的。
+        assert!(!skin_texture_missing(true, false, true));
+    }
+
+    #[test]
+    fn the_cape_notice_shows_when_any_chip_has_no_thumbnail() {
+        let mut tex = HashMap::new();
+        tex.insert("a".to_string(), egui::TextureId::Managed(1));
+        let both = vec![
+            ("a".to_string(), "披风 1".to_string(), true, 1.0),
+            ("b".to_string(), "披风 2".to_string(), false, 1.0),
+        ];
+        assert!(cape_art_missing(&both, &tex));
+        // 都烤出来了就闭嘴。
+        tex.insert("b".to_string(), egui::TextureId::Managed(2));
+        assert!(!cape_art_missing(&both, &tex));
+        // 一件披风都没有：这句是关于「有格子却没图」的，不该出现。
+        assert!(!cape_art_missing(&[], &tex));
     }
 
     #[test]
@@ -2382,6 +2694,22 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_token_points_at_the_button_that_can_fix_it() {
+        // 过期时那颗按钮改口叫「重新登录」：它做的事也从「顺手续一下」
+        // 变成了「续完再重读」，名字得跟上。
+        assert_eq!(login_label(false, true, true), "重新登录");
+        assert_eq!(login_label(false, false, true), "重试");
+        assert_eq!(login_label(false, false, false), "刷新登录状态");
+        // 正在跑的时候还是同一句进行时，不跟着状态换字。
+        assert_eq!(login_label(true, true, true), refresh_label(true));
+        assert_eq!(login_label(true, false, false), refresh_label(true));
+        // 「重新登录」不能比平时那颗更宽：同一行右边还站着「从本机移除」。
+        let grew = login_label(false, true, true).chars().count() as i32
+            - refresh_label(false).chars().count() as i32;
+        assert!(grew <= 0, "过期时那颗按钮反而变宽了 {} 个字符", grew);
+    }
+
+    #[test]
     fn the_arrow_is_the_only_way_in() {
         assert!(matches!(
             header_action(false, true, false, false),
@@ -2392,5 +2720,189 @@ mod tests {
         // 有请求在飞的时候整张卡都不接手势。
         assert!(header_action(true, true, false, true).is_none());
         assert!(header_action(true, false, false, true).is_none());
+    }
+
+    fn cape(id: &str, alias: Option<&str>, active: bool) -> Cape {
+        Cape {
+            id: id.to_string(),
+            active,
+            url: format!("http://textures.minecraft.net/texture/{id}"),
+            alias: alias.map(|text| text.to_string()),
+        }
+    }
+
+    #[test]
+    fn every_listed_cape_alias_gets_its_chinese_name() {
+        // 表里每一行都要能查到，且查出来就是右边那个中文名。
+        for (alias, chinese) in CAPE_NAMES {
+            assert_eq!(translate_cape_alias(alias), Some(*chinese), "{alias}");
+            assert_eq!(cape_label(Some(alias), 7), *chinese, "{alias}");
+        }
+        // 本次需求的起点：测试夹具里的两件常见披风。
+        assert_eq!(cape_label(Some("Migrator"), 0), "迁移者披风");
+        assert_eq!(cape_label(Some("Minecon2012"), 1), "MINECON 2012参与者披风");
+    }
+
+    #[test]
+    fn cape_aliases_are_matched_regardless_of_case_and_spacing() {
+        // 首尾空白、大小写、空格 / 连字符 / 下划线、撇号的有无都不影响命中。
+        let cases = [
+            ("  mIgRaToR\t", "迁移者披风"),
+            ("Minecon 2012", "MINECON 2012参与者披风"),
+            ("MINECON_2012", "MINECON 2012参与者披风"),
+            ("minecon-2012", "MINECON 2012参与者披风"),
+            ("CherryBlossom", "樱花披风"),
+            ("  cherry-blossom  ", "樱花披风"),
+            ("Founders", "创始人披风"),
+            (" FOUNDER\u{2019}S ", "创始人披风"),
+            ("founder's", "创始人披风"),
+            ("Follower's", "追随者披风"),
+            ("followers", "追随者披风"),
+            ("15th-anniversary", "15周年纪念披风"),
+            ("purple heart", "紫色心形披风"),
+            ("mojang-new", "Mojang Studios披风"),
+            ("translator chinese", "Crowdin中文翻译者披风"),
+            ("MinecraftExperience", "Minecraft Experience披风"),
+            ("mojang-old", "旧版Mojang披风"),
+            ("minecraft experience", "Minecraft Experience披风"),
+            ("DANNYBSTYLE", "dB披风"),
+            ("CheapSh0t", "cheapsh0t的披风"),
+            ("julian clark", "雪人披风"),
+        ];
+        for (alias, chinese) in cases {
+            assert_eq!(translate_cape_alias(alias), Some(chinese), "{alias}");
+        }
+        // 上述写法作为一个整体进预览时，给出的名字同样是中文。
+        assert_eq!(
+            cape_label(Some("  Minecon 2012 "), 3),
+            "MINECON 2012参与者披风"
+        );
+        assert_eq!(cape_label(Some("CHERRY BLOSSOM"), 3), "樱花披风");
+        assert_eq!(cape_label(Some("15th anniversary"), 3), "15周年纪念披风");
+        assert_eq!(cape_label(Some("15th"), 3), "15周年纪念披风");
+        assert_eq!(cape_label(Some("mcc 15th year"), 3), "MCC 15周年披风");
+    }
+
+    #[test]
+    fn the_cape_name_table_has_no_ambiguous_keys() {
+        // 规范化会把空格和标点抹掉，两条不同的别名不能因此撞到同一个键上。
+        let mut keys: Vec<String> = CAPE_NAMES
+            .iter()
+            .map(|(alias, _)| normalize_cape_alias(alias))
+            .collect();
+        assert!(keys.iter().all(|key| !key.is_empty()));
+        let total = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), total, "规范化后有别名撞键");
+    }
+
+    #[test]
+    fn an_unknown_alias_is_shown_as_given_but_trimmed() {
+        // 没收录的别名原样保留（只去首尾空白），不丢成空白，也不拿 id 顶替。
+        assert_eq!(translate_cape_alias("Brand New Cape"), None);
+        assert_eq!(cape_label(Some("  Brand New Cape  "), 4), "Brand New Cape");
+        // 只剩标点的别名规范化后是空键：原样显示，不误命中、不崩、不换成 id。
+        assert_eq!(translate_cape_alias("???"), None);
+        assert_eq!(cape_label(Some("???"), 0), "???");
+    }
+
+    #[test]
+    fn a_missing_or_blank_alias_falls_back_to_its_number() {
+        // 缺失（None）与空 / 纯空白都走「披风 N」，N 是它在清单里的位次（从 1 起）。
+        assert_eq!(cape_label(None, 0), "披风 1");
+        assert_eq!(cape_label(Some(""), 1), "披风 2");
+        assert_eq!(cape_label(Some("   \t\n "), 2), "披风 3");
+        assert_eq!(cape_label(Some(" \u{3000} "), 9), "披风 10");
+    }
+
+    #[test]
+    fn the_preview_shows_chinese_names_while_keeping_the_original_ids() {
+        // 预览格子这一层：label 走翻译与兜底，id 始终是接口给的原始 capeId。
+        let capes = vec![
+            cape("6b7c1a2d-migrator", Some("  Migrator  "), false),
+            cape("9f0e2b3c-cape-2", Some("minecon 2012"), true),
+            cape("d41d8cd9-cape-3", Some("CherryBlossom"), false),
+            cape("new-cape-uuid-4", Some("Brand New Cape"), false),
+            cape("no-alias-uuid-5", None, false),
+            cape("blank-alias-uuid-6", Some("   "), false),
+        ];
+        let arts = cape_arts(&capes, |_| None);
+        let labels: Vec<&str> = arts.iter().map(|art| art.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "迁移者披风",
+                "MINECON 2012参与者披风",
+                "樱花披风",
+                "Brand New Cape",
+                "披风 5",
+                "披风 6",
+            ]
+        );
+        let ids: Vec<&str> = arts.iter().map(|art| art.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "6b7c1a2d-migrator",
+                "9f0e2b3c-cape-2",
+                "d41d8cd9-cape-3",
+                "new-cape-uuid-4",
+                "no-alias-uuid-5",
+                "blank-alias-uuid-6",
+            ]
+        );
+        // 每一格的名字都不能等于它的 id：译名和「披风 N」只属于显示层。
+        for art in &arts {
+            assert_ne!(art.label, art.id);
+        }
+        // 是否穿着、有没有图都照旧：取图闭包给 None，就都没有缩略图。
+        assert!(arts[1].active && !arts[0].active);
+        assert!(arts.iter().all(|art| art.pixels.is_none()));
+    }
+
+    #[test]
+    fn reviewed_wiki_names_cover_the_corrected_and_added_capes() {
+        // 按 zh.minecraft.wiki（zh-cn）2026-12-19 核对的译名：先钉住这次改过的
+        // 几件——五届 MINECON 参与者披风、Minecraft Experience 与旧版 Mojang。
+        let corrected = [
+            ("Minecon2011", "MINECON 2011参与者披风"),
+            ("Minecon2012", "MINECON 2012参与者披风"),
+            ("Minecon2013", "MINECON 2013参与者披风"),
+            ("Minecon2015", "MINECON 2015参与者披风"),
+            ("Minecon2016", "MINECON 2016参与者披风"),
+            ("Minecraft Experience", "Minecraft Experience披风"),
+            ("Mojang-old", "旧版Mojang披风"),
+        ];
+        // 以及补齐的 14 个别名，逐条给出应有的中文名。
+        let added = [
+            ("Twisted", "扭曲披风"),
+            ("Hero", "英雄披风"),
+            ("Aurora", "极光披风"),
+            ("Snow Golem", "雪傀儡披风"),
+            ("MillionthSale", "一百万披风"),
+            ("dannyBstyle", "dB披风"),
+            ("cheapsh0t", "cheapsh0t的披风"),
+            ("JulianClark", "雪人披风"),
+            ("Valentine", "情人节披风"),
+            ("MrMessiah", "黑桃披风"),
+            ("Turtle", "海龟披风"),
+            ("Birthday", "生日披风"),
+            ("Prismarine", "海晶石披风"),
+            ("Oxeye", "Oxeye披风"),
+        ];
+        for &(alias, chinese) in corrected.iter().chain(added.iter()) {
+            assert_eq!(translate_cape_alias(alias), Some(chinese), "{alias}");
+            assert_eq!(cape_label(Some(alias), 0), chinese, "{alias}");
+            assert!(CAPE_NAMES.contains(&(alias, chinese)), "{alias} 不在表里");
+        }
+        // 48 条是 Wiki 列出的真实接口别名，只有末尾的 `15th` 是不在 Wiki 里的简写变体。
+        let wiki_aliases = CAPE_NAMES
+            .iter()
+            .filter(|(alias, _)| *alias != "15th")
+            .count();
+        assert_eq!(wiki_aliases, 48);
+        assert_eq!(CAPE_NAMES.len(), 49);
+        assert_eq!(translate_cape_alias("15th"), Some("15周年纪念披风"));
     }
 }

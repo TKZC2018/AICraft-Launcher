@@ -33,7 +33,7 @@ pub fn copy(text: &str) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = text;
-        Err("这个系统上还没实现写剪贴板，麻烦手动选一下吧".to_string())
+        Err("当前系统未实现剪贴板写入，请手动选择".to_string())
     }
 }
 
@@ -47,7 +47,7 @@ fn copy_with_clip(text: &str) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("起不来系统剪贴板工具：{e}"))?;
+        .map_err(|e| format!("无法启动系统剪贴板工具：{e}"))?;
 
     // 先把自己的 stdin 关掉（`take()` 之后 drop），clip.exe 才会认为输入结束、
     // 把攒下的内容真正写进剪贴板。不关的话它会一直等。
@@ -57,11 +57,11 @@ fn copy_with_clip(text: &str) -> Result<(), String> {
     };
     wrote.map_err(|e| format!("写剪贴板失败：{e}"))?;
 
-    let status = child.wait().map_err(|e| format!("剪贴板工具没跑完：{e}"))?;
+    let status = child.wait().map_err(|e| format!("剪贴板工具未正常结束：{e}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("剪贴板工具返回了 {status}"))
+        Err(format!("剪贴板工具返回状态 {status}"))
     }
 }
 
@@ -108,7 +108,7 @@ fn copy_with_powershell(text: &str) -> Result<(), String> {
     let output = crate::spawn::silent(crate::sysbin::powershell())
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .output()
-        .map_err(|e| format!("起不来 PowerShell：{e}"))?;
+        .map_err(|e| format!("无法启动 PowerShell：{e}"))?;
 
     if output.status.success() {
         Ok(())

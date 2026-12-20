@@ -54,8 +54,8 @@ impl ExportFormat {
     /// 一句话说明这个格式长什么样，界面上摆在选项旁边。
     pub fn hint(self) -> &'static str {
         match self {
-            ExportFormat::Modrinth => "文件列下载地址，包体小；别人装的时候要联网",
-            ExportFormat::Hmcl => "文件全打进包里，包体大；断网也能装",
+            ExportFormat::Modrinth => "清单中列出下载地址，包体较小；他人安装时需要联网",
+            ExportFormat::Hmcl => "文件全部打包进压缩包，包体较大；离线亦可安装",
         }
     }
 
@@ -166,11 +166,11 @@ pub fn export_pack(
         return Ok(ExportReport::cancelled(config.dest));
     }
 
-    on_progress(ExportProgress::Stage("读取实例清单".to_string()));
+    on_progress(ExportProgress::Stage("正在读取实例清单".to_string()));
     let game_version = crate::install::instance_game_version(config.game_dir, config.instance)
         .ok_or_else(|| {
             format!(
-                "认不出 {} 是哪个 Minecraft 版本，这样的包别人装不起来",
+                "无法识别 {} 对应的 Minecraft 版本，此类整合包他人无法安装",
                 config.instance
             )
         })?;
@@ -187,18 +187,18 @@ pub fn export_pack(
 
     // 压平清单。压不了不是死路：HMCL 包没有 pack.json 也读得出来，
     // 只是别人装完是原版，所以这里降级成一条警告。
-    on_progress(ExportProgress::Stage("整理版本清单".to_string()));
+    on_progress(ExportProgress::Stage("正在整理版本清单".to_string()));
     let mut warnings = Vec::new();
     let pack_json = match crate::flatten::flatten_instance(config.game_dir, config.instance) {
         Ok(text) => match pack_json_text(&text, &game_version) {
             Ok(text) => Some(text),
             Err(e) => {
-                warnings.push(format!("版本清单没法压平：{}", e));
+                warnings.push(format!("版本清单无法压平：{}", e));
                 None
             }
         },
         Err(e) => {
-            warnings.push(format!("版本清单没法压平：{}", e));
+            warnings.push(format!("版本清单无法压平：{}", e));
             None
         }
     };
@@ -206,14 +206,14 @@ pub fn export_pack(
         on_log(line);
     }
 
-    on_progress(ExportProgress::Stage("清点要打包的文件".to_string()));
+    on_progress(ExportProgress::Stage("正在清点需打包的文件".to_string()));
     let instance_dir = crate::instance::version_dir(config.game_dir, config.instance);
     if !instance_dir.is_dir() {
-        return Err(format!("{} 不在盘上", instance_dir.display()));
+        return Err(format!("{} 不存在于磁盘上", instance_dir.display()));
     }
     let picked = collect(&instance_dir, config.instance, config.include);
     if picked.is_empty() {
-        return Err("一个文件都没勾，这样的包别人装上什么也没有".to_string());
+        return Err("未勾选任何文件，他人安装后不会得到任何内容".to_string());
     }
     let total_bytes: u64 = picked.iter().map(|p| p.size).sum();
     on_log(&format!(
@@ -231,11 +231,11 @@ pub fn export_pack(
             .collect();
         if !wanted.is_empty() {
             on_progress(ExportProgress::Stage(
-                "问 Modrinth 这些文件在哪下载".to_string(),
+                "正在向 Modrinth 查询文件下载地址".to_string(),
             ));
             hits = resolve_downloads(&wanted, on_log);
             on_log(&format!(
-                "{} / {} 个文件找到了下载地址",
+                "{} / {} 个文件已找到下载地址",
                 hits.len(),
                 wanted.len()
             ));
@@ -251,7 +251,7 @@ pub fn export_pack(
         ExportFormat::Modrinth => None,
     };
 
-    on_progress(ExportProgress::Stage("打包".to_string()));
+    on_progress(ExportProgress::Stage("正在打包".to_string()));
     let mut written = 0usize;
     let result = write_archive(
         config,
@@ -494,7 +494,7 @@ fn resolve_downloads(entries: &[&Picked], on_log: &mut dyn FnMut(&str)) -> HashM
                     by_hash.insert(hash.clone(), picked);
                     hashes.push(hash);
                 }
-                Err(e) => on_log(&format!("算不出 {} 的指纹：{}", picked.rel, e)),
+                Err(e) => on_log(&format!("无法计算 {} 的指纹：{}", picked.rel, e)),
             }
         }
         if hashes.is_empty() {
@@ -513,7 +513,7 @@ fn resolve_downloads(entries: &[&Picked], on_log: &mut dyn FnMut(&str)) -> HashM
             Ok(response) => response,
             Err(e) => {
                 on_log(&format!(
-                    "问不到 Modrinth（{}），模组都放进 overrides",
+                    "无法访问 Modrinth（{}），模组将全部放入 overrides",
                     e.message
                 ));
                 continue;
@@ -521,13 +521,13 @@ fn resolve_downloads(entries: &[&Picked], on_log: &mut dyn FnMut(&str)) -> HashM
         };
         if !response.is_success() {
             on_log(&format!(
-                "Modrinth 回了 {}，模组都放进 overrides",
+                "Modrinth 返回 {}，模组将全部放入 overrides",
                 response.status
             ));
             continue;
         }
         let Ok(value) = json::parse(&response.body) else {
-            on_log("Modrinth 回的东西看不懂，模组都放进 overrides");
+            on_log("无法解析 Modrinth 的响应，模组将全部放入 overrides");
             continue;
         };
 
@@ -657,9 +657,9 @@ fn hmcl_manifest(config: &ExportConfig, game_version: &str) -> String {
 /// 就是 pack.json 的 jar.id（见 [crate::modpack::parse_hmcl]），留着实例名
 /// 会让「要装哪个 Minecraft」变成一个实例名。
 fn pack_json_text(text: &str, game_version: &str) -> Result<String, String> {
-    let mut value = json::parse(text).map_err(|e| format!("实例清单不是合法 JSON: {}", e))?;
+    let mut value = json::parse(text).map_err(|e| format!("实例清单不是合法的 JSON：{}", e))?;
     let Json::Object(entries) = &mut value else {
-        return Err("实例清单顶层不是对象".to_string());
+        return Err("实例清单的顶层不是对象".to_string());
     };
     match entries.iter_mut().find(|(key, _)| key == "jar") {
         Some((_, slot)) => *slot = Json::Str(game_version.to_string()),
@@ -681,27 +681,27 @@ fn write_archive(
 ) -> Result<(), String> {
     if let Some(parent) = config.dest.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目录失败: {}（{}）", e, parent.display()))?;
+            .map_err(|e| format!("无法创建目录：{}（{}）", e, parent.display()))?;
     }
     let file = std::fs::File::create(config.dest)
-        .map_err(|e| format!("写不了 {}: {}", config.dest.display(), e))?;
+        .map_err(|e| format!("无法写入 {}：{}", config.dest.display(), e))?;
     let mut zip = Zip::new(io::BufWriter::new(file));
 
     match config.format {
         ExportFormat::Modrinth => {
-            let text = index.ok_or_else(|| "缺清单".to_string())?;
+            let text = index.ok_or_else(|| "缺少清单".to_string())?;
             zip.add_bytes(crate::modpack::MODRINTH_INDEX, text.as_bytes())
-                .map_err(|e| format!("写清单失败: {}", e))?;
+                .map_err(|e| format!("无法写入清单：{}", e))?;
             *written += 1;
         }
         ExportFormat::Hmcl => {
-            let text = manifest.ok_or_else(|| "缺清单".to_string())?;
+            let text = manifest.ok_or_else(|| "缺少清单".to_string())?;
             zip.add_bytes(crate::modpack::HMCL_MANIFEST, text.as_bytes())
-                .map_err(|e| format!("写清单失败: {}", e))?;
+                .map_err(|e| format!("无法写入清单：{}", e))?;
             *written += 1;
             if let Some(text) = pack_json {
                 zip.add_bytes(crate::modpack::HMCL_PACK, text.as_bytes())
-                    .map_err(|e| format!("写 pack.json 失败: {}", e))?;
+                    .map_err(|e| format!("无法写入 pack.json：{}", e))?;
                 *written += 1;
             }
         }
@@ -710,7 +710,7 @@ fn write_archive(
     let total = picked.len();
     for (done, entry) in picked.iter().enumerate() {
         if config.cancel.is_cancelled() {
-            return Err("导出被取消了".to_string());
+            return Err("导出已取消".to_string());
         }
         let name = match config.format {
             // 找得到下载地址的已经在清单里了，包体里再放一份就重复了。
@@ -723,12 +723,12 @@ fn write_archive(
             ExportFormat::Hmcl => format!("minecraft/{}", entry.rel),
         };
         zip.add_file(&name, &entry.path)
-            .map_err(|e| format!("打包 {} 失败: {}", entry.rel, e))?;
+            .map_err(|e| format!("打包 {} 失败：{}", entry.rel, e))?;
         *written += 1;
         on_progress(ExportProgress::File { done: done + 1, total });
     }
 
-    zip.finish().map_err(|e| format!("收尾失败: {}", e))?;
+    zip.finish().map_err(|e| format!("收尾失败：{}", e))?;
     Ok(())
 }
 
@@ -789,7 +789,7 @@ impl<W: Write> Zip<W> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{} 读到一半变了（{} ≠ {} 字节）",
+                    "{} 在读取过程中发生变化（{} ≠ {} 字节）",
                     path.display(),
                     copied,
                     size
@@ -810,7 +810,7 @@ impl<W: Write> Zip<W> {
         if self.pos > u32::MAX as u64 || size > u32::MAX as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "整合包超过 4 GB，这个写入器不支持 ZIP64",
+                "整合包超过 4 GB，当前写入器不支持 ZIP64",
             ));
         }
         let mut head = Vec::with_capacity(30 + name.len());
@@ -861,7 +861,7 @@ impl<W: Write> Zip<W> {
         if self.pos > u32::MAX as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "整合包超过 4 GB，这个写入器不支持 ZIP64",
+                "整合包超过 4 GB，当前写入器不支持 ZIP64",
             ));
         }
 
@@ -1222,7 +1222,7 @@ mod tests {
             cancel: &cancel,
         };
         let err = export_pack(&config, &|_| {}, &mut |_| {}).unwrap_err();
-        assert!(err.contains("没勾"), "实际是：{}", err);
+        assert!(err.contains("未勾选"), "实际是：{}", err);
         assert!(!dest.exists());
     }
 

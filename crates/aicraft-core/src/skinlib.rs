@@ -135,7 +135,7 @@ pub fn purge_account(data_dir: &Path, account: &str) -> Result<(), String> {
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("删不掉皮肤库：{}", e)),
+        Err(e) => Err(format!("无法删除皮肤库：{}", e)),
     }
 }
 
@@ -267,10 +267,10 @@ impl Library {
         skinservice::check_skin_png(png_bytes)?;
         let id = template_id(png_bytes, variant);
         std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("建不了皮肤库目录：{}", e))?;
+            .map_err(|e| format!("无法创建皮肤库目录：{}", e))?;
         let path = self.png_path(&id);
         std::fs::write(&path, png_bytes)
-            .map_err(|e| format!("存不下这张贴图：{}", e))?;
+            .map_err(|e| format!("无法保存该贴图：{}", e))?;
 
         let now = unix_now();
         let given = name.map(clean_name).filter(|text| !text.is_empty());
@@ -318,7 +318,7 @@ impl Library {
         name: Option<&str>,
     ) -> Result<String, String> {
         let Some(old) = self.get(id).cloned() else {
-            return Err("这条模板已经不在库里了".to_string());
+            return Err("该模板已不在库中".to_string());
         };
         let name = name
             .map(clean_name)
@@ -346,7 +346,7 @@ impl Library {
             return Ok(());
         }
         let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
-            return Err("这条模板已经不在库里了".to_string());
+            return Err("该模板已不在库中".to_string());
         };
         if item.name == name {
             return Ok(());
@@ -380,7 +380,7 @@ impl Library {
 
     fn persist(&self) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("建不了皮肤库目录：{}", e))?;
+            .map_err(|e| format!("无法创建皮肤库目录：{}", e))?;
         let items = self
             .items
             .iter()
@@ -404,10 +404,10 @@ impl Library {
         // 先写临时文件再换名：写到一半断电，索引不会变成半截 JSON。
         let temp = self.dir.join("index.json.tmp");
         std::fs::write(&temp, json::write(&root))
-            .map_err(|e| format!("写不了皮肤库索引：{}", e))?;
+            .map_err(|e| format!("无法写入皮肤库索引：{}", e))?;
         std::fs::rename(&temp, &path).map_err(|e| {
             let _ = std::fs::remove_file(&temp);
-            format!("写不了皮肤库索引：{}", e)
+            format!("无法写入皮肤库索引：{}", e)
         })
     }
 }
@@ -438,11 +438,11 @@ fn read_index(dir: &Path) -> (Vec<Template>, Option<String>) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None),
-        Err(e) => return (Vec::new(), Some(format!("读不了皮肤库索引：{}", e))),
+        Err(e) => return (Vec::new(), Some(format!("无法读取皮肤库索引：{}", e))),
     };
     let root = match json::parse(&text) {
         Ok(root) => root,
-        Err(e) => return (Vec::new(), Some(format!("皮肤库索引坏了：{}", e))),
+        Err(e) => return (Vec::new(), Some(format!("皮肤库索引已损坏：{}", e))),
     };
     let mut items = Vec::new();
     for entry in root.get("items").and_then(Json::as_array).unwrap_or(&[]) {
@@ -566,7 +566,7 @@ mod tests {
         let dir = temp_dir("replace-missing");
         let mut lib = Library::open(&dir);
         let err = lib.replace("nope", &skin(1), Variant::Classic, None).unwrap_err();
-        assert!(err.contains("不在库里"));
+        assert!(err.contains("不在库中"));
         assert!(lib.is_empty());
     }
 

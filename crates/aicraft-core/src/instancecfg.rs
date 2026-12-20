@@ -1,4 +1,4 @@
-//! 单个实例自己的游戏设置（Java、内存、JVM 参数）。
+//! 单个实例自己的游戏设置（Java、内存、JVM 参数、窗口）。
 //!
 //! 默认全部沿用全局设置；玩家在「管理 → 游戏设置」里取消勾选「沿用全局设置」
 //! 之后，这一份才开始有自己的一套。
@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::json::{self, Json};
+use crate::settings::WindowMode;
 
 /// 配置文件名。放在实例目录（`versions/<实例>/`）下。
 pub const FILE_NAME: &str = "aicraft-instance.json";
@@ -31,6 +32,19 @@ pub struct InstanceConfig {
     pub jvm_args: String,
     /// 指定的 Java；`None` = 按版本要求自动挑。
     pub java_path: Option<PathBuf>,
+    /// 按挑中的 Java 版本补一套 GC 调优参数（见 [`crate::jvmtune`]）。
+    ///
+    /// 老配置文件里没有这一项：缺省取 `true`，与全局设置同默认，行为不变。
+    pub tune_jvm: bool,
+    /// 这一份实例要怎么开窗口。
+    ///
+    /// 与全局的 `Settings::window_mode` 同一套语义；`Auto` 表示不传尺寸，
+    /// 让游戏自己记住上次开多大。
+    pub window_mode: WindowMode,
+    /// `window_mode` 为 [`WindowMode::Fixed`] 时的窗口宽（像素）。
+    pub window_width: u32,
+    /// `window_mode` 为 [`WindowMode::Fixed`] 时的窗口高（像素）。
+    pub window_height: u32,
     /// 这个实例是从整合包导入来的。
     ///
     /// 整合包自己写着「我是 1.20.1 + Fabric 0.16.10」，那套组合是打包的人
@@ -38,6 +52,12 @@ pub struct InstanceConfig {
     /// 所以这类实例把这两项锁住，只留「换加载器版本」这一条路。
     pub from_pack: bool,
 }
+
+/// 窗口宽的合法区间，与全局设置页的两个输入框同口径。
+pub const WINDOW_WIDTH_RANGE: std::ops::RangeInclusive<u32> = crate::settings::WINDOW_WIDTH_RANGE;
+
+/// 窗口高的合法区间，与全局设置页的两个输入框同口径。
+pub const WINDOW_HEIGHT_RANGE: std::ops::RangeInclusive<u32> = crate::settings::WINDOW_HEIGHT_RANGE;
 
 impl Default for InstanceConfig {
     fn default() -> Self {
@@ -47,6 +67,10 @@ impl Default for InstanceConfig {
             max_memory_mb: 4096,
             jvm_args: String::new(),
             java_path: None,
+            tune_jvm: true,
+            window_mode: WindowMode::Auto,
+            window_width: 1280,
+            window_height: 720,
             from_pack: false,
         }
     }
@@ -69,10 +93,17 @@ impl InstanceConfig {
             .collect()
     }
 
-    /// 收进合法范围。堆大小与全局设置同一口径（512 MiB ~ 64 GiB）。
+    /// 收进合法范围。堆大小与全局设置同一口径（512 MiB ~ 64 GiB），
+    /// 窗口宽高与全局设置页的两个输入框同一口径。
     pub fn clamp(&mut self) {
         self.max_memory_mb = self.max_memory_mb.clamp(512, 65536);
         self.jvm_args = self.jvm_args.trim().to_string();
+        self.window_width = self
+            .window_width
+            .clamp(*WINDOW_WIDTH_RANGE.start(), *WINDOW_WIDTH_RANGE.end());
+        self.window_height = self
+            .window_height
+            .clamp(*WINDOW_HEIGHT_RANGE.start(), *WINDOW_HEIGHT_RANGE.end());
     }
 
     pub fn to_json(&self) -> String {
@@ -81,12 +112,16 @@ impl InstanceConfig {
             None => "null".to_string(),
         };
         format!(
-            "{{\n  \"follow_global\": {},\n  \"auto_memory\": {},\n  \"max_memory_mb\": {},\n  \"jvm_args\": \"{}\",\n  \"java_path\": {},\n  \"from_pack\": {}\n}}\n",
+            "{{\n  \"follow_global\": {},\n  \"auto_memory\": {},\n  \"max_memory_mb\": {},\n  \"jvm_args\": \"{}\",\n  \"java_path\": {},\n  \"tune_jvm\": {},\n  \"window_mode\": \"{}\",\n  \"window_width\": {},\n  \"window_height\": {},\n  \"from_pack\": {}\n}}\n",
             self.follow_global,
             self.auto_memory,
             self.max_memory_mb,
             crate::auth::json_escape(&self.jvm_args),
             java,
+            self.tune_jvm,
+            self.window_mode.id(),
+            self.window_width,
+            self.window_height,
             self.from_pack,
         )
     }
@@ -118,6 +153,21 @@ impl InstanceConfig {
         if let Some(flag) = root.get("from_pack").and_then(Json::as_bool) {
             cfg.from_pack = flag;
         }
+        // 老配置文件里没有下面这四项：缺了就保持默认（调优开着、窗口自动），
+        // 与加这个功能之前的表现一模一样。
+        if let Some(flag) = root.get("tune_jvm").and_then(Json::as_bool) {
+            cfg.tune_jvm = flag;
+        }
+        if let Some(id) = root.get("window_mode").and_then(Json::as_str) {
+            // 认不出的模式一律回到「自动」，别让一个手改坏的字符串卡住启动。
+            cfg.window_mode = WindowMode::from_id(id).unwrap_or_default();
+        }
+        if let Some(n) = root.get("window_width").and_then(Json::as_i64) {
+            cfg.window_width = n.max(0) as u32;
+        }
+        if let Some(n) = root.get("window_height").and_then(Json::as_i64) {
+            cfg.window_height = n.max(0) as u32;
+        }
         cfg.clamp();
         Ok(cfg)
     }
@@ -145,11 +195,11 @@ pub fn save(game_dir: &Path, instance: &str, config: &InstanceConfig) -> Result<
     clean.clamp();
     let file = path(game_dir, instance);
     if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建实例目录失败: {}", e))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建实例目录：{}", e))?;
     }
     let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, clean.to_json()).map_err(|e| format!("写实例设置失败: {}", e))?;
-    std::fs::rename(&tmp, &file).map_err(|e| format!("保存实例设置失败: {}", e))
+    std::fs::write(&tmp, clean.to_json()).map_err(|e| format!("无法写入实例设置：{}", e))?;
+    std::fs::rename(&tmp, &file).map_err(|e| format!("无法保存实例设置：{}", e))
 }
 
 #[cfg(test)]
@@ -191,11 +241,69 @@ mod tests {
             max_memory_mb: 6144,
             jvm_args: "-XX:+UseG1GC".to_string(),
             java_path: Some(PathBuf::from(r"C:\Program Files\Java\jdk-21\bin\javaw.exe")),
+            tune_jvm: false,
+            window_mode: WindowMode::Fixed,
+            window_width: 1600,
+            window_height: 900,
             from_pack: true,
         };
         save(&dir, "1.20.1-Fabric", &config).expect("save");
         let back = load(&dir, "1.20.1-Fabric");
         assert_eq!(back, config);
+    }
+
+    #[test]
+    fn a_legacy_file_without_window_keys_follows_the_defaults() {
+        let dir = fresh_dir("instancecfg-legacy-window");
+        let file = path(&dir, "26.3");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // 加窗口与调优之前的那版文件：一个字段都没有。
+        std::fs::write(
+            &file,
+            r#"{"follow_global":false,"auto_memory":false,"max_memory_mb":6144,"jvm_args":"-Xss1m","java_path":null,"from_pack":false}"#,
+        )
+        .unwrap();
+        let cfg = load(&dir, "26.3");
+        // 调优缺省是开的，与全局设置同默认；窗口缺省是「自动」。
+        assert!(cfg.tune_jvm);
+        assert_eq!(cfg.window_mode, WindowMode::Auto);
+        assert_eq!((cfg.window_width, cfg.window_height), (1280, 720));
+        // 老字段照旧读得回来。
+        assert!(!cfg.follow_global);
+        assert_eq!(cfg.max_memory_mb, 6144);
+    }
+
+    #[test]
+    fn silly_window_numbers_are_pulled_back_into_range() {
+        let mut config = InstanceConfig {
+            window_mode: WindowMode::Fixed,
+            window_width: 100,
+            window_height: 99_999,
+            ..InstanceConfig::default()
+        };
+        config.clamp();
+        assert_eq!(config.window_width, 320);
+        assert_eq!(config.window_height, 8192);
+
+        // 手改坏的窗口模式回到「自动」，不认识的字符串不该卡住启动。
+        let cfg = InstanceConfig::from_json(r#"{"window_mode":"nonsense"}"#).expect("parse");
+        assert_eq!(cfg.window_mode, WindowMode::Auto);
+    }
+
+    #[test]
+    fn the_tuning_switch_round_trips_and_defaults_to_on() {
+        let dir = fresh_dir("instancecfg-tune-jvm");
+        let config = InstanceConfig {
+            follow_global: false,
+            tune_jvm: false,
+            ..InstanceConfig::default()
+        };
+        save(&dir, "26.3", &config).expect("save");
+        assert!(!load(&dir, "26.3").tune_jvm);
+
+        // 空对象（一个键都没有）读出来仍是开着的。
+        let cfg = InstanceConfig::from_json("{}").expect("parse");
+        assert!(cfg.tune_jvm);
     }
 
     #[test]

@@ -124,7 +124,7 @@ pub fn extract_natives(
                 report.overwritten += 1;
                 if let Some(first) = first_seen {
                     logging::warn(format!(
-                        "{}: 这一份库被两个 jar 各带了一次（{} 与 {}），内容不一样，留下的是后者的",
+                        "{}：该库被两个 jar 各引入一次（{} 与 {}），内容不一致，保留的是后者的",
                         file_name.to_string_lossy(),
                         first.display(),
                         jar.display()
@@ -411,7 +411,7 @@ fn find_eocd(data: &[u8], base: usize) -> io::Result<(usize, usize, usize)> {
     if total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "这是 ZIP64 格式的包，现在还不支持（多半是超过 4 GB 的整合包）",
+            "该压缩包为 ZIP64 格式，暂不支持（通常为超过 4 GB 的整合包）",
         ));
     }
     Ok((total_entries, cd_offset, cd_size))
@@ -1313,7 +1313,7 @@ mod tests {
 
         let said = crate::logging::entries(None)
             .into_iter()
-            .any(|e| e.message.contains("两个 jar 各带了一次"));
+            .any(|e| e.message.contains("各引入一次"));
         assert!(said, "同名文件被覆盖时应当留一行日志");
     }
 

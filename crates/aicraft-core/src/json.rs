@@ -32,7 +32,7 @@ pub struct JsonError {
 
 impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "JSON 解析错误 (偏移 {}): {}", self.offset, self.message)
+        write!(f, "JSON 解析错误（偏移 {}）：{}", self.offset, self.message)
     }
 }
 
@@ -223,10 +223,10 @@ impl<'a> Parser<'a> {
         match self.bump() {
             Some(b) if b == want => Ok(()),
             Some(b) => Err(self.err(&format!(
-                "期望 '{}'，实际是 '{}'",
+                "期望 '{}'，实际为 '{}'",
                 want as char, b as char
             ))),
-            None => Err(self.err(&format!("期望 '{}'，但已到文档末尾", want as char))),
+            None => Err(self.err(&format!("期望 '{}'，但已到达文档末尾", want as char))),
         }
     }
 
@@ -240,7 +240,7 @@ impl<'a> Parser<'a> {
             Some(b'f') => self.parse_literal("false", Json::Bool(false)),
             Some(b'n') => self.parse_literal("null", Json::Null),
             Some(b) if b == b'-' || b.is_ascii_digit() => self.parse_number(),
-            Some(b) => Err(self.err(&format!("无法识别的字符 '{}'", b as char))),
+            Some(b) => Err(self.err(&format!("无法识别的字符：'{}'", b as char))),
             None => Err(self.err("文档意外结束")),
         }
     }
@@ -273,7 +273,7 @@ impl<'a> Parser<'a> {
             match self.bump() {
                 Some(b',') => continue,
                 Some(b'}') => break,
-                Some(b) => return Err(self.err(&format!("对象中期望 ',' 或 '}}'，实际是 '{}'", b as char))),
+                Some(b) => return Err(self.err(&format!("对象中期望 ',' 或 '}}'，实际为 '{}'", b as char))),
                 None => return Err(self.err("对象未闭合")),
             }
         }
@@ -295,7 +295,7 @@ impl<'a> Parser<'a> {
             match self.bump() {
                 Some(b',') => continue,
                 Some(b']') => break,
-                Some(b) => return Err(self.err(&format!("数组中期望 ',' 或 ']'，实际是 '{}'", b as char))),
+                Some(b) => return Err(self.err(&format!("数组中期望 ',' 或 ']'，实际为 '{}'", b as char))),
                 None => return Err(self.err("数组未闭合")),
             }
         }
@@ -332,17 +332,17 @@ impl<'a> Parser<'a> {
                                 }
                                 let low = self.parse_hex4()?;
                                 if !(0xDC00..0xE000).contains(&low) {
-                                    return Err(self.err("非法的低代理项"));
+                                    return Err(self.err("低代理项不合法"));
                                 }
                                 let combined =
                                     0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
                                 out.push(
                                     char::from_u32(combined)
-                                        .ok_or_else(|| self.err("非法码点"))?,
+                                        .ok_or_else(|| self.err("码点不合法"))?,
                                 );
                             } else {
                                 out.push(
-                                    char::from_u32(cp).ok_or_else(|| self.err("非法码点"))?,
+                                    char::from_u32(cp).ok_or_else(|| self.err("码点不合法"))?,
                                 );
                             }
                         }
@@ -364,7 +364,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                     let piece = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| self.err("非法 UTF-8"))?;
+                        .map_err(|_| self.err("UTF-8 编码不合法"))?;
                     out.push_str(piece);
                 }
             }
@@ -422,7 +422,7 @@ impl<'a> Parser<'a> {
             }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| self.err("数字不是合法 UTF-8"))?;
+            .map_err(|_| self.err("数字不是合法的 UTF-8"))?;
         let value: f64 = text
             .parse()
             .map_err(|_| self.err(&format!("无法解析数字 '{}'", text)))?;

@@ -50,6 +50,13 @@ pub const MIN_LIMIT_KBPS: u32 = 16;
 /// 家用网络远达不到这个数，留着只是防止手滑输入天文数字。
 pub const MAX_LIMIT_KBPS: u32 = 102_400;
 
+/// 窗口宽的合法区间。全局设置页与实例的游戏设置页共用同一组上下限：
+/// 太小窗口里点不到按钮，太大超过显卡能给的纹理尺寸，8192 是各家驱动都认的安全上限。
+pub const WINDOW_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 320..=8192;
+
+/// 窗口高的合法区间，口径同 [`WINDOW_WIDTH_RANGE`]。
+pub const WINDOW_HEIGHT_RANGE: std::ops::RangeInclusive<u32> = 240..=8192;
+
 /// 版本下载源：下载游戏版本文件（清单、版本 JSON、库、资源）时用哪个。
 ///
 /// 只管版本文件；账号、日志这些跟 Mojang 无关的请求不经过它。
@@ -729,8 +736,12 @@ impl Settings {
         self.max_memory_mb = self.max_memory_mb.clamp(512, 65536);
         // 窗口尺寸的手输防呆：太小窗口里点不到按钮，太大超过显卡能给的纹理尺寸。
         // 8192 是各家驱动都认的安全上限。
-        self.window_width = self.window_width.clamp(320, 8192);
-        self.window_height = self.window_height.clamp(240, 8192);
+        self.window_width = self
+            .window_width
+            .clamp(*WINDOW_WIDTH_RANGE.start(), *WINDOW_WIDTH_RANGE.end());
+        self.window_height = self
+            .window_height
+            .clamp(*WINDOW_HEIGHT_RANGE.start(), *WINDOW_HEIGHT_RANGE.end());
         if let Some(min) = self.min_memory_mb {
             self.min_memory_mb = Some(min.clamp(256, self.max_memory_mb));
         }
@@ -957,7 +968,7 @@ impl Settings {
     pub fn from_json(text: &str) -> Result<Settings, String> {
         let root = json::parse(text).map_err(|e| e.to_string())?;
         if !matches!(root, Json::Object(_)) {
-            return Err("设置文件根节点不是对象".to_string());
+            return Err("设置文件的根节点不是对象".to_string());
         }
 
         let mut s = Settings::default();
@@ -1132,11 +1143,11 @@ impl Settings {
         clean.clamp();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建设置目录失败: {}", e))?;
+                .map_err(|e| format!("无法创建设置目录：{}", e))?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, clean.to_json()).map_err(|e| format!("写设置失败: {}", e))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("保存设置失败: {}", e))
+        std::fs::write(&tmp, clean.to_json()).map_err(|e| format!("无法写入设置文件：{}", e))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("无法保存设置：{}", e))
     }
 }
 

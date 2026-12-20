@@ -75,9 +75,9 @@ impl Form {
     /// 顶上那行小字：第几步、到哪了。
     pub fn step_label(&self) -> String {
         match self.step {
-            Step::Version => "第 1 步 / 共 3 步 · 选原版版本".to_string(),
-            Step::Name => "第 2 步 / 共 3 步 · 起名字".to_string(),
-            Step::Core => "第 3 步 / 共 3 步 · 选核心".to_string(),
+            Step::Version => "第 1 步 / 共 3 步 · 选择原版版本".to_string(),
+            Step::Name => "第 2 步 / 共 3 步 · 填写名称".to_string(),
+            Step::Core => "第 3 步 / 共 3 步 · 选择核心".to_string(),
         }
     }
 
@@ -122,10 +122,10 @@ impl Form {
             return None;
         }
         if !server::is_valid_name(name) {
-            return Some("不能含 \\ / : * ? \" < > | 这些字符".to_string());
+            return Some("不能包含 \\ / : * ? \" < > | 这些字符".to_string());
         }
         if server::name_taken(name) {
-            return Some(format!("servers/{} 已经有了，换一个名字", name));
+            return Some(format!("servers/{} 已存在，请更换名称", name));
         }
         None
     }
@@ -231,7 +231,7 @@ impl StepProgress {
                 (got as f32 / total as f32).min(1.0) * 100.0
             )
         } else {
-            format!("已下 {}", human_size(got as f64))
+            format!("已下载 {}", human_size(got as f64))
         });
 
         let now = std::time::Instant::now();
@@ -362,7 +362,7 @@ impl State {
         self.form.name.clear();
         self.form.target = None;
         self.reload();
-        self.notice = Some((format!("servers/{} 装好了", name), false));
+        self.notice = Some((format!("servers/{} 安装完成", name), false));
     }
 
     pub fn failed(&mut self, message: String) {
@@ -549,8 +549,8 @@ fn list_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action>
     ui.add_space(4.0);
     ui.label(
         egui::RichText::new(
-            "点「添加服务端目录」挑一个文件夹：里面已经有服务端，就把它的核心和版本认出来；\n\
-             里面是空的，就在原地装一个。目录下的文件我们只读，不会覆盖。",
+            "点「添加服务端目录」选择一个文件夹：如果其中已有服务端，将自动识别其核心与版本；\n\
+             如果是空文件夹，则在该位置安装一份。目录下的文件仅作读取，不会被覆盖。",
         )
         .size(11.0)
         .color(theme::TEXT_FAINT),
@@ -574,7 +574,7 @@ fn list_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action>
                 ui.spinner();
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(format!("正在装 servers/{}", name))
+                    egui::RichText::new(format!("正在安装 servers/{}", name))
                         .size(12.0)
                         .color(theme::TEXT),
                 );
@@ -633,9 +633,9 @@ fn list_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action>
         ui.vertical_centered(|ui| {
             ui.label(
                 egui::RichText::new(if state.loaded {
-                    "还没有服务端。点右上「添加服务端目录」，\n挑一个已有的服，或者一个空文件夹让它就地装一个。"
+                    "尚未添加服务端。请点右上角「添加服务端目录」，\n选择已有的服务端目录，或选择一个空文件夹就地安装。"
                 } else {
-                    "正在读 servers/ …"
+                    "正在读取 servers/ …"
                 })
                 .size(12.0)
                 .color(theme::TEXT_FAINT),
@@ -678,7 +678,7 @@ fn list_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action>
             .show(ui.ctx(), |ui| {
                 ui.set_width(400.0);
                 ui.label(
-                    egui::RichText::new("把这个目录从列表里移除？")
+                    egui::RichText::new("确定将此目录从列表中移除？")
                         .size(15.0)
                         .strong(),
                 );
@@ -690,7 +690,7 @@ fn list_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Action>
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("仅移除目录卡片，不会删除实际文件")
+                    egui::RichText::new("仅移除目录卡片，不会删除任何实际文件")
                         .size(11.0)
                         .color(theme::TEXT_FAINT),
                 );
@@ -897,7 +897,7 @@ fn new_flow(
 
     // 按钮钉在底下：三步的内容高矮差得多，按钮跟着内容跑会一跳一跳。
     let note = (state.form.step == Step::Version && !state.form.mc_version.is_empty())
-        .then(|| format!("已选 {}", state.form.mc_version));
+        .then(|| format!("已选择 {}", state.form.mc_version));
     let out = crate::flow::footer(
         ui,
         crate::flow::Buttons {
@@ -1007,7 +1007,7 @@ fn version_step(ui: &mut egui::Ui, state: &mut State, game_versions: &[String]) 
     ui.add_space(8.0);
 
     if game_versions.is_empty() {
-        crate::flow::loading(ui, "正在拉官方版本清单，稍等一下…");
+        crate::flow::loading(ui, "正在获取官方版本清单，请稍候…");
         return;
     }
 
@@ -1023,7 +1023,7 @@ fn version_step(ui: &mut egui::Ui, state: &mut State, game_versions: &[String]) 
     }
 
     ui.label(
-        egui::RichText::new("服务端只装正式版——快照与远古版本的 server.jar 通常没有发布。")
+        egui::RichText::new("服务端仅支持正式版；快照与远古版本通常不提供 server.jar。")
             .size(10.5)
             .color(theme::TEXT_FAINT),
     );
@@ -1053,9 +1053,9 @@ fn name_step(ui: &mut egui::Ui, state: &mut State) {
     theme::card().show(ui, |ui| {
         ui.label(
             egui::RichText::new(if state.form.existing {
-                "这一份的名字"
+                "该服务端的名称"
             } else {
-                "给这个服务端起个名字"
+                "为该服务端命名"
             })
             .size(13.0)
             .strong(),
@@ -1063,9 +1063,9 @@ fn name_step(ui: &mut egui::Ui, state: &mut State) {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(if state.form.existing {
-                "名字跟着目录走，改不了——想换名字得换个目录重新装。"
+                "名称随目录确定，无法修改。如需更换名称，请换一个目录重新安装。"
             } else {
-                "会成为 servers/ 下面的文件夹名，也是列表里显示的名字。"
+                "将作为 servers/ 下的文件夹名，同时也是列表中显示的名称。"
             })
             .size(11.0)
             .color(theme::TEXT_WEAK),
@@ -1073,7 +1073,7 @@ fn name_step(ui: &mut egui::Ui, state: &mut State) {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            field_label(ui, "名字");
+            field_label(ui, "名称");
             if state.form.existing {
                 ui.label(
                     egui::RichText::new(state.form.name.trim())
@@ -1100,7 +1100,7 @@ fn name_step(ui: &mut egui::Ui, state: &mut State) {
                     .map(|dir| dir.display().to_string())
                     .unwrap_or_default();
                 ui.label(
-                    egui::RichText::new(format!("会装到 {}", where_to))
+                    egui::RichText::new(format!("将安装到 {}", where_to))
                         .size(11.0)
                         .color(theme::TEXT_FAINT),
                 );
@@ -1115,7 +1115,7 @@ fn name_step(ui: &mut egui::Ui, state: &mut State) {
                             None => format!("servers/{}", state.form.name.trim()),
                         };
                         ui.label(
-                            egui::RichText::new(format!("会装到 {}", where_to))
+                            egui::RichText::new(format!("将安装到 {}", where_to))
                                 .size(11.0)
                                 .color(theme::TEXT_FAINT),
                         );
@@ -1139,7 +1139,7 @@ fn name_step(ui: &mut egui::Ui, state: &mut State) {
             }
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new("会写进启动脚本的 -Xmx")
+                egui::RichText::new("将写入启动脚本的 -Xmx")
                     .size(10.5)
                     .color(theme::TEXT_FAINT),
             );
@@ -1178,7 +1178,7 @@ fn core_step(ui: &mut egui::Ui, state: &mut State) -> Option<Action> {
     if state.form.core.needs_loader_version() {
         ui.add_space(10.0);
         ui.label(
-            egui::RichText::new(format!("选一个 {} 版本", state.form.core.label()))
+            egui::RichText::new(format!("请选择一个 {} 版本", state.form.core.label()))
                 .size(12.0)
                 .strong(),
         );
@@ -1189,7 +1189,7 @@ fn core_step(ui: &mut egui::Ui, state: &mut State) -> Option<Action> {
                 ui.spinner();
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("正在问官方要版本…")
+                    egui::RichText::new("正在获取官方版本列表…")
                         .size(11.0)
                         .color(theme::TEXT_WEAK),
                 );
@@ -1235,7 +1235,7 @@ fn core_step(ui: &mut egui::Ui, state: &mut State) -> Option<Action> {
         ui.add_space(10.0);
         ui.label(
             egui::RichText::new(format!(
-                "原版服务端：Minecraft {} 的官方 server.jar，不带任何加载器。",
+                "原版服务端：Minecraft {} 的官方 server.jar，不含任何加载器。",
                 state.form.mc_version
             ))
             .size(11.0)
@@ -1247,7 +1247,7 @@ fn core_step(ui: &mut egui::Ui, state: &mut State) -> Option<Action> {
     ui.add_space(14.0);
     let mut mcdr = state.form.mcdr;
     if ui
-        .checkbox(&mut mcdr, "同时套一层 MCDReforged（有插件和 !!命令）")
+        .checkbox(&mut mcdr, "同时套用一层 MCDReforged（可使用插件与 !!命令）")
         .changed()
     {
         state.form.mcdr = mcdr;
@@ -1303,7 +1303,7 @@ fn probing_row(ui: &mut egui::Ui) {
         ui.spinner();
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new("正在看本机的 Python 和 MCDR…")
+            egui::RichText::new("正在检测本机的 Python 与 MCDR…")
                 .size(11.0)
                 .color(theme::TEXT_WEAK),
         );
@@ -1339,10 +1339,10 @@ fn env_body(ui: &mut egui::Ui, env: &aicraft_core::mcdr::Env) -> Option<EnvWant>
             Some(python) => env_line(
                 &mut cols[0],
                 "Python：",
-                &format!("{}（版本太旧，至少要 3.9）", python.version),
+                &format!("{}（版本过低，需 3.9 及以上）", python.version),
                 false,
             ),
-            None => env_line(&mut cols[0], "Python：", "缺少Python运行时", false),
+            None => env_line(&mut cols[0], "Python：", "未检测到 Python 运行时", false),
         }
         match env.mcdr_version.as_deref() {
             Some(version) => env_line(&mut cols[1], "MCDReforg：", version, true),
@@ -1498,11 +1498,11 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
                         |ui| {
                             ui.label(
                                 egui::RichText::new(if managing.mcdr {
-                                    "这一份已经套了 MCDReforged：真正的服务端在 server/ 里，\
-                                     用 help 面板的 !!命令管它。"
+                                    "该服务端已套用 MCDReforged：服务端本体位于 server/ 目录，\
+                                     可通过 help 面板的 !!命令进行管理。"
                                 } else {
-                                    "MCDReforged 是套在服务端外面的一层：装了它就能用插件、\
-                                     用 !!命令做热重载，不用重启。"
+                                    "MCDReforged 是套在服务端外层的一层框架：安装后即可使用插件、\
+                                     通过 !!命令完成热重载，无需重启服务端。"
                                 })
                                 .size(11.0)
                                 .color(theme::TEXT_WEAK),
@@ -1553,13 +1553,13 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(if managing.mcdr {
-                            "已经是开着的了，没有关掉的入口——想拆回去只能打开\
-                             资源管理器，把 server/ 里的东西搬回外面。"
+                            "该功能已开启，且不提供关闭入口；如需还原，请自行打开\
+                             资源管理器，将 server/ 中的内容移回外层。"
                         } else if managing.recognized {
-                            "打开之后，这个目录里现有的东西会全部搬进 server/，\
-                             这一步不可逆。"
+                            "开启后，该目录中现有的内容将全部移入 server/，\
+                             此操作不可逆。"
                         } else {
-                            "打开之后，核心会装在 server/ 里，外层由 MCDReforged 接管。"
+                            "开启后，核心将安装在 server/ 中，外层由 MCDReforged 接管。"
                         })
                         .size(11.0)
                         .color(theme::TEXT_FAINT),
@@ -1570,7 +1570,7 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
                 // 起名字，而这里的人可能只是想快点开一个带插件的服。
                 if !managing.recognized && ready && !managing.mcdr {
                     ui.add_space(8.0);
-                    if theme::primary_button(ui, "建一份带 MCDR 的", !busy).clicked() {
+                    if theme::primary_button(ui, "创建带 MCDR 的服务端", !busy).clicked() {
                         action = Some(Action::InstallMcdr(managing.dir.clone()));
                     }
                 }
@@ -1586,7 +1586,7 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
                             egui::RichText::new(if managing.eula {
                                 "已同意 Mojang 的最终用户许可协议。"
                             } else {
-                                "还没同意 Mojang 的 EULA，服务端起不来。"
+                                "尚未同意 Mojang 的 EULA，服务端无法启动。"
                             })
                             .size(11.5)
                             .color(if managing.eula {
@@ -1623,7 +1623,7 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
                     ui.set_width(card_width);
                     ui.label(
                         egui::RichText::new(
-                            "代理端没有 server.properties，配置在 velocity.toml 里改。",
+                            "代理端不包含 server.properties，配置请在 velocity.toml 中修改。",
                         )
                         .size(11.0)
                         .color(theme::TEXT_WEAK),
@@ -1740,7 +1740,7 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
                         );
                     } else {
                         ui.label(
-                            egui::RichText::new("改完记得点保存；服务端重启后生效。")
+                            egui::RichText::new("修改后请点击保存；配置将在服务端重启后生效。")
                                 .size(11.0)
                                 .color(theme::TEXT_FAINT),
                         );
@@ -1761,14 +1761,14 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
             .show(ui.ctx(), |ui| {
                 ui.set_width(420.0);
                 ui.label(
-                    egui::RichText::new("启用 MCDReforged？")
+                    egui::RichText::new("确定启用 MCDReforged？")
                         .size(15.0)
                         .strong(),
                 );
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "整个目录里现有的东西（核心、库、存档、配置）都会搬进 server/，\
+                        "该目录中现有的全部内容（核心、依赖库、存档、配置）都将移入 server/，\
                          外层由 MCDReforged 接管。",
                     )
                     .size(11.5)
@@ -1777,21 +1777,21 @@ fn manage_view(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<Actio
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
-                        "搬家是在同一个目录里重命名，几 GB 的存档也是瞬间完成，不会中途损坏。",
+                        "此过程仅在同一个目录内重命名，数 GB 的存档也可瞬间完成，不会中途损坏。",
                     )
                     .size(11.0)
                     .color(theme::TEXT_FAINT),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("这一步不可逆：启动器没有「关掉」的入口。")
+                    egui::RichText::new("此操作不可逆：启动器不提供「关闭」入口。")
                         .size(11.0)
                         .color(theme::WARN),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "想拆回去只能自己打开资源管理器，把 server/ 里的东西搬回外面。",
+                        "如需还原，请自行打开资源管理器，将 server/ 中的内容移回外层。",
                     )
                     .size(11.0)
                     .color(theme::TEXT_FAINT),
@@ -1857,7 +1857,7 @@ fn core_row(ui: &mut egui::Ui, managing: &Managing) -> bool {
                 )
                 .fill(theme::accent_soft())
                 .stroke(egui::Stroke::new(1.0, theme::accent_fill()))
-                .corner_radius(egui::CornerRadius::same(6)),
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
             );
             theme::hand(button.clone());
             if button.clicked() {
@@ -1928,7 +1928,7 @@ mod tests {
             name: "a/b".to_string(),
             ..Form::default()
         };
-        assert!(form.name_hint().is_some_and(|h| h.contains("不能含")));
+        assert!(form.name_hint().is_some_and(|h| h.contains("不能包含")));
         assert!(!form.can_create());
     }
 

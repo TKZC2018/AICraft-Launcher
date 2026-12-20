@@ -84,7 +84,7 @@ pub struct State {
     /// 这一批清单开始「逐行进场」的时刻；播完置回 None。
     ///
     /// 放在 State 里而不是 App：进场跟着「这一批行」走，清单换了才重播。
-    pub reveal_at: Option<std::time::Instant>,
+    pub reveal_at: Option<theme::Clock>,
 }
 
 impl Default for State {
@@ -119,7 +119,7 @@ impl State {
         self.loaded = true;
         self.fetching = false;
         // 换了一批行，进场重播一次。
-        self.reveal_at = Some(std::time::Instant::now());
+        self.reveal_at = Some(theme::Clock::new());
     }
 
     /// 拉取失败。
@@ -173,118 +173,128 @@ pub fn header(
     busy: Option<&str>,
     // 页头动画已经跑了多久（秒）；None = 早就播完，或者动画关着。
     //
-    // 标题与工具栏各有各的起步点，所以这里收的是时间而不是进度：
-    // 两段各自折成 0 到 1，才排得出「先标题、再工具栏」的先后。
+    // 这里收的是时间而不是进度：折成 0 到 1 的那一步留给
+    // `theme::drop_progress`，卡片和里面的字才共用同一条位移。
     head: Option<f32>,
 ) -> Option<Action> {
+    // 标题和工具栏一起装进一张卡片：它们是「这一页的开头」，和下面那一列
+    // 版本行属于同一页。之前这两行直接画在页面底色上，看着像浮在列表外面的
+    // 两行字，和底下的卡片列不成一整块。
+    //
+    // 卡片自带一圈 16px 内边距，所以工具栏里那句「手让 16px」不用再写了：
+    // 两边现在由同一个 Frame 让，右边缘自然对得上。
+    //
+    // 内容抽在 `head_body` 里，外面这层只负责包壳。落位动画包在壳上：
+    // `card_drop` 先占好底板的位置再画内容，于是整张卡和卡上的字同一步落下。
+    let mut action = None;
+    theme::card_drop(ui, theme::drop_progress(head), |ui| {
+        action = head_body(ui, state, busy);
+    });
+    ui.add_space(10.0);
+
+    action
+}
+
+/// 页头卡片里的内容：标题行 + 工具栏。
+fn head_body(ui: &mut egui::Ui, state: &mut State, busy: Option<&str>) -> Option<Action> {
     let mut action = None;
 
-    let title = theme::slide_progress(head, 0.0, theme::TITLE_SLIDE_SECS);
-    theme::title_slide(ui, title, |ui| {
-        // ---- 标题行 ----
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("下载版本").size(17.0).strong());
-            ui.add_space(4.0);
-            if theme::refresh_button(ui, busy.is_none() && !state.fetching)
-                .on_hover_text("点击刷新列表")
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
+    // ---- 标题行 ----
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("下载版本").size(17.0).strong());
+        ui.add_space(4.0);
+        if theme::refresh_button(ui, busy.is_none() && !state.fetching)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            action = Some(Action::Refresh);
+        }
+        ui.add_space(6.0);
+        if state.fetching {
+            ui.spinner();
+            ui.label(
+                RichText::new("正在获取官方版本清单…")
+                    .size(11.0)
+                    .color(theme::TEXT_WEAK),
+            );
+        } else if let Some(name) = &state.installing {
+            ui.spinner();
+            ui.label(
+                RichText::new(format!("正在安装 {}", name))
+                    .size(11.0)
+                    .color(theme::accent_strong()),
+            );
+        } else if state.loaded {
+            ui.label(
+                RichText::new(format!("官方清单共 {} 个版本", state.entries.len()))
+                    .size(11.0)
+                    .color(theme::TEXT_WEAK),
+            );
+        } else {
+            ui.label(
+                RichText::new("尚未获取版本清单")
+                    .size(11.0)
+                    .color(theme::TEXT_WEAK),
+            );
+        }
+
+        // 导入整合包放在标题行右侧：它和「下载版本」是同一件事的两种来源
+        // （一个是官方清单，一个是别人打包好的），放同一行读着顺。
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let enabled = busy.is_none();
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new("导入整合包").size(12.0).color(if enabled {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_FAINT
+                    }))
+                    .fill(theme::CARD)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
+                    .min_size(egui::vec2(88.0, 26.0)),
+                )
                 .clicked()
             {
-                action = Some(Action::Refresh);
+                action = Some(Action::ImportPack);
             }
-            ui.add_space(6.0);
-            if state.fetching {
-                ui.spinner();
-                ui.label(
-                    RichText::new("正在获取官方版本清单…")
-                        .size(11.0)
-                        .color(theme::TEXT_WEAK),
-                );
-            } else if let Some(name) = &state.installing {
-                ui.spinner();
-                ui.label(
-                    RichText::new(format!("正在安装 {}", name))
-                        .size(11.0)
-                        .color(theme::accent_strong()),
-                );
-            } else if state.loaded {
-                ui.label(
-                    RichText::new(format!("官方清单共 {} 个版本", state.entries.len()))
-                        .size(11.0)
-                        .color(theme::TEXT_WEAK),
-                );
-            } else {
-                ui.label(
-                    RichText::new("还没有获取清单")
-                        .size(11.0)
-                        .color(theme::TEXT_WEAK),
-                );
-            }
-
-            // 导入整合包放在标题行右侧：它和「下载版本」是同一件事的两种来源
-            // （一个是官方清单，一个是别人打包好的），放同一行读着顺。
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let enabled = busy.is_none();
-                if ui
-                    .add_enabled(
-                        enabled,
-                        egui::Button::new(RichText::new("导入整合包").size(12.0).color(if enabled {
-                            theme::TEXT
-                        } else {
-                            theme::TEXT_FAINT
-                        }))
-                        .fill(theme::CARD)
-                        .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .min_size(egui::vec2(88.0, 26.0)),
-                    )
-                    .on_hover_text("从磁盘挑一个 .mrpack 或 .zip；也可以直接把文件拖进窗口")
-                    .clicked()
-                {
-                    action = Some(Action::ImportPack);
-                }
-            });
         });
     });
     ui.add_space(10.0);
 
     // ---- 工具栏：搜索 + 类型筛选 ----
     //
-    // 和标题同一个动作，但晚半拍起步：两条一起动像整块页头在平移，
-    // 错开一点才读得出「先标题、再工具栏」的先后。
-    let toolbar = theme::slide_progress(head, theme::TOOLBAR_SLIDE_DELAY, theme::TITLE_SLIDE_SECS);
-    theme::title_slide(ui, toolbar, |ui| {
-        ui.horizontal(|ui| {
-            // 从右往左排：先排四个筛选按钮，搜索框最后吃掉剩下的宽度。
-            //
-            // 为什么不用「available_width() - 固定值」：按钮要占多宽取决于字号、
-            // 按钮内边距和 DPI，写死的保留值一旦估少了，最后一个按钮就会被挤出
-            // 卡片右边缘（125% 缩放时「全部」正好压到边框上）。让 egui 自己排，
-            // 它知道每个按钮的真实尺寸。
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // 让最右边那个按钮和下面卡片里的「下载」右边缘对齐：
-                // 卡片自己有一圈 16px 内边距，工具栏不在卡片里，得自己让出来。
-                ui.add_space(16.0);
-                let mut clicked = None;
-                for filter in [Filter::All, Filter::Old, Filter::Snapshot, Filter::Release] {
-                    let selected = state.filter == filter;
-                    if ui.selectable_label(selected, filter.label()).clicked() {
-                        clicked = Some(filter);
-                    }
+    // 页头整张卡片一起落，标题和工具栏之间不再错开半拍：
+    // 让字看着像写在卡上，就得让它们跟卡同一次位移。
+    ui.horizontal(|ui| {
+        // 从右往左排：先排四个筛选按钮，搜索框最后吃掉剩下的宽度。
+        //
+        // 为什么不用「available_width() - 固定值」：按钮要占多宽取决于字号、
+        // 按钮内边距和 DPI，写死的保留值一旦估少了，最后一个按钮就会被挤出
+        // 卡片右边缘（125% 缩放时「全部」正好压到边框上）。让 egui 自己排，
+        // 它知道每个按钮的真实尺寸。
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // 这里不再手让 16px：工具栏和标题现在都在同一张卡片里，
+            // 那圈内边距由 Frame 一次让到位，右边缘自然对上下面的「下载」。
+            let mut clicked = None;
+            for filter in [Filter::All, Filter::Old, Filter::Snapshot, Filter::Release] {
+                let selected = state.filter == filter;
+                if ui.selectable_label(selected, filter.label()).clicked() {
+                    clicked = Some(filter);
                 }
-                let mut resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.query)
-                        .hint_text("搜索版本号…")
-                        .desired_width(ui.available_width().max(120.0)),
-                );
-                theme::input_menu(&mut resp, &mut state.query, false);
-                if let Some(filter) = clicked {
-                    state.filter = filter;
-                }
-            });
+            }
+            let mut resp = ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .hint_text("搜索版本号…")
+                    .desired_width(ui.available_width().max(120.0)),
+            );
+            theme::input_menu(&mut resp, &mut state.query, false);
+            if let Some(filter) = clicked {
+                state.filter = filter;
+            }
         });
     });
-    ui.add_space(10.0);
 
     action
 }
@@ -301,17 +311,17 @@ pub fn list(
     let mut action = None;
     let visible = state.visible();
     if state.fetching && !state.loaded {
-        crate::flow::loading(ui, "正在拉官方版本清单，稍等一下…");
+        crate::flow::loading(ui, "正在获取官方版本清单，请稍候…");
         return action;
     }
 
     if state.loaded && visible.is_empty() {
-        crate::flow::notice_card(ui, "没有匹配的版本", "换个关键词，或者把类型切到「全部」。");
+        crate::flow::notice_card(ui, "没有匹配的版本", "请更换关键词，或将类型切换为「全部」。");
         return action;
     }
 
     if !state.loaded && !state.fetching {
-        crate::flow::notice_card(ui, "还没拿到官方清单", "点标题旁那个小箭头拉一次。");
+        crate::flow::notice_card(ui, "尚未获取官方清单", "请点击标题旁的刷新按钮获取一次。");
         return action;
     }
 
@@ -330,6 +340,7 @@ pub fn list(
         theme::ROW_REVEAL_DELAY,
     );
 
+    theme::scroll_outside(ui);
     let out = egui::ScrollArea::vertical()
         .id_salt("download-page-list")
         .max_height(list_height)

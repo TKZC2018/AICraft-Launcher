@@ -79,7 +79,7 @@ impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.exit_code {
             Some(RATE_LIMITED_EXIT) => write!(f, "{}（被服务器限流）", self.message),
-            Some(code) => write!(f, "{} (curl 退出码 {})", self.message, code),
+            Some(code) => write!(f, "{}（curl 退出码 {}）", self.message, code),
             None => f.write_str(&self.message),
         }
     }
@@ -195,7 +195,7 @@ pub fn download_with_cancel(
     limit_kbps: Option<u32>,
     cancel: &crate::cancel::CancelToken,
 ) -> Result<FetchOutcome, FetchError> {
-    download_with_progress(url, dest, expected_sha1, limit_kbps, cancel, None)
+    download_with_progress(url, dest, expected_sha1, limit_kbps, cancel, None, false)
 }
 
 /// 同 [`download_with_cancel`]，但顺路把「已经落了多少字节」报出去。
@@ -203,6 +203,10 @@ pub fn download_with_cancel(
 /// 报的是 `.part` 文件当下的长度，不是 curl 自己数的数 —— 这样续传也自然
 /// 算得对：接着上次那半截往下写，长度本来就是累计值，不用另外加一个起点。
 /// 采样跟着 `curl` 的 40 ms 心跳走，够画进度条，又不会为了几个字节去开线程。
+///
+/// `replace` 为真时**不**走「已经有了就跳过」那条近路：目标文件还在也照常
+/// 下，下完 rename 覆盖它。玩家点了「替换」就是这个意思 —— 盘上那份可能是
+/// 旧版本、也可能被他改过，替他省下这一次网络往返反而是错的。
 pub fn download_with_progress(
     url: &str,
     dest: &Path,
@@ -210,16 +214,20 @@ pub fn download_with_progress(
     limit_kbps: Option<u32>,
     cancel: &crate::cancel::CancelToken,
     on_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
+    replace: bool,
 ) -> Result<FetchOutcome, FetchError> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| FetchError {
-            message: format!("创建目录 {} 失败: {}", parent.display(), e),
+            message: format!("无法创建目录 {}：{}", parent.display(), e),
             exit_code: None,
         })?;
     }
 
-    // 已存在且校验通过 -> 跳过，省一次网络往返
-    if let Some(outcome) = completed_already(dest, expected_sha1) {
+    // 已存在且校验通过 -> 跳过，省一次网络往返。
+    // 「替换」这一趟不能省：要的就是把盘上那份换掉。
+    if !replace
+        && let Some(outcome) = completed_already(dest, expected_sha1)
+    {
         return Ok(outcome);
     }
 
@@ -235,7 +243,11 @@ pub fn download_with_progress(
     let part_lock = match PartLock::acquire(dest) {
         Ok(lock) => lock,
         Err(e) => {
-            if let Some(outcome) = completed_already(dest, expected_sha1) {
+            // 「替换」这一趟不看这条：隔壁刚写完的正是要被换掉的那一份，
+            // 报「跳过」等于告诉玩家替换成功了，其实一个字都没换。
+            if !replace
+                && let Some(outcome) = completed_already(dest, expected_sha1)
+            {
                 return Ok(outcome);
             }
             return Err(e);
@@ -283,7 +295,7 @@ pub fn download_with_progress(
                             }
                             last_err = Some(FetchError {
                                 message: format!(
-                                    "校验失败: {} 期望 sha1={} 实际={}",
+                                    "校验失败：{}，期望 SHA-1 为 {}，实际为 {}",
                                     dest.display(),
                                     want,
                                     actual
@@ -296,7 +308,7 @@ pub fn download_with_progress(
                         Err(e) => {
                             let _ = std::fs::remove_file(&part);
                             return Err(FetchError {
-                                message: format!("读取下载文件失败: {}", e),
+                                message: format!("无法读取下载文件：{}", e),
                                 exit_code: None,
                             });
                         }
@@ -304,7 +316,7 @@ pub fn download_with_progress(
                 }
 
                 std::fs::rename(&part, dest).map_err(|e| FetchError {
-                    message: format!("重命名到 {} 失败: {}", dest.display(), e),
+                    message: format!("无法重命名到 {}：{}", dest.display(), e),
                     exit_code: None,
                 })?;
 
@@ -519,7 +531,7 @@ impl PartLock {
                         // is_retryable，记成 None 的话「等一会儿就好」会被
                         // 当成「这份文件没救了」，连一次重试都不给。
                         return Err(FetchError {
-                            message: format!("{} 正被另一个下载写入，稍后重试", dest.display()),
+                            message: format!("{} 正被另一个下载任务写入，请稍后重试", dest.display()),
                             exit_code: Some(LOCK_BUSY_EXIT),
                         });
                     }
@@ -527,7 +539,7 @@ impl PartLock {
                 }
                 Err(e) => {
                     return Err(FetchError {
-                        message: format!("创建下载标记 {} 失败: {}", path.display(), e),
+                        message: format!("无法创建下载标记 {}：{}", path.display(), e),
                         exit_code: None,
                     });
                 }
@@ -761,7 +773,7 @@ fn run_curl_cancellable(
     cmd.stdout(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| FetchError {
-        message: format!("无法启动 curl: {}", e),
+        message: format!("无法启动 curl：{}", e),
         exit_code: None,
     })?;
 
@@ -797,7 +809,7 @@ fn run_curl_cancellable(
             Err(e) => {
                 let _ = child.kill();
                 return Err(FetchError {
-                    message: format!("等待 curl 失败: {}", e),
+                    message: format!("等待 curl 结束时出错：{}", e),
                     exit_code: None,
                 });
             }
@@ -843,12 +855,12 @@ fn failure(
 ) -> FetchError {
     if http_status == Some(429) {
         return FetchError {
-            message: format!("下载 {} 失败: 服务器限流（HTTP 429）", url),
+            message: format!("下载 {} 失败：服务器限流（HTTP 429）", url),
             exit_code: Some(RATE_LIMITED_EXIT),
         };
     }
     FetchError {
-        message: format!("下载 {} 失败: {}", url, stderr.trim()),
+        message: format!("下载 {} 失败：{}", url, stderr.trim()),
         exit_code,
     }
 }
@@ -877,20 +889,20 @@ pub fn fetch_text(url: &str) -> Result<String, FetchError> {
         ])
         .output()
         .map_err(|e| FetchError {
-            message: format!("无法启动 curl: {}", e),
+            message: format!("无法启动 curl：{}", e),
             exit_code: None,
         })?;
 
     if output.status.success() {
         return String::from_utf8(output.stdout).map_err(|e| FetchError {
-            message: format!("响应不是合法 UTF-8: {}", e),
+            message: format!("响应不是合法的 UTF-8：{}", e),
             exit_code: None,
         });
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     Err(FetchError {
-        message: format!("下载 {} 失败: {}", url, stderr.trim()),
+        message: format!("下载 {} 失败：{}", url, stderr.trim()),
         exit_code: output.status.code(),
     })
 }
@@ -905,7 +917,7 @@ pub fn fetch_text_within(url: &str, timeout_secs: u32) -> Result<String, FetchEr
         return Ok(resp.body);
     }
     Err(FetchError {
-        message: format!("下载 {} 失败: HTTP {}", url, resp.status),
+        message: format!("下载 {} 失败：HTTP {}", url, resp.status),
         exit_code: Some(22),
     })
 }
@@ -915,8 +927,12 @@ pub fn fetch_text_within(url: &str, timeout_secs: u32) -> Result<String, FetchEr
 /// 与 [`fetch_text`] 的区别只在于不把它当 UTF-8 解读：皮肤是二进制，
 /// 强行转字符串会在第一个非法的字节上失败。
 pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, FetchError> {
+    // 贴图域名的明文地址在这里升到 https：`--proto` 只许 https，
+    // 而 Mojang 档案里给的仍是 http。改写只动 scheme，见
+    // [`https_texture_url`]。
+    let url = https_texture_url(url);
     let output = crate::spawn::silent(curl_path())
-        .args(proto_args(url))
+        .args(proto_args(&url))
         .args([
             "--silent",
             "--show-error",
@@ -928,11 +944,11 @@ pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, FetchError> {
             "0",
             "--user-agent",
             "AICraftLauncher/0.1",
-            url,
+            &url,
         ])
         .output()
         .map_err(|e| FetchError {
-            message: format!("无法启动 curl: {}", e),
+            message: format!("无法启动 curl：{}", e),
             exit_code: None,
         })?;
 
@@ -942,7 +958,7 @@ pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, FetchError> {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     Err(FetchError {
-        message: format!("下载 {} 失败: {}", url, stderr.trim()),
+        message: format!("下载 {} 失败：{}", url, stderr.trim()),
         exit_code: output.status.code(),
     })
 }
@@ -1041,7 +1057,7 @@ pub fn send(
         }
     }
     Err(last_err.unwrap_or_else(|| FetchError {
-        message: format!("{} {} 失败", method, url),
+        message: format!("{} {} 请求失败", method, url),
         exit_code: None,
     }))
 }
@@ -1227,20 +1243,20 @@ fn run_http_with_timeout(
     let mut header_lines = String::new();
     if let Some(ct) = content_type {
         push_header(&mut header_lines, "Content-Type", ct).map_err(|e| FetchError {
-            message: format!("请求头不合法: {}", e),
+            message: format!("请求头不合法：{}", e),
             exit_code: None,
         })?;
     }
     for (k, v) in headers {
         push_header(&mut header_lines, k, v).map_err(|e| FetchError {
-            message: format!("请求头不合法: {}", e),
+            message: format!("请求头不合法：{}", e),
             exit_code: None,
         })?;
     }
     push_header(&mut header_lines, "Accept", "application/json").expect("固定头不会带换行");
 
     let header_file = write_header_file(&header_lines).map_err(|e| FetchError {
-        message: format!("准备请求头失败: {}", e),
+        message: format!("无法准备请求头：{}", e),
         exit_code: None,
     })?;
     cmd.arg("--header")
@@ -1263,7 +1279,7 @@ fn run_http_with_timeout(
     .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| FetchError {
-        message: format!("无法启动 curl: {}", e),
+        message: format!("无法启动 curl：{}", e),
         exit_code: None,
     })?;
 
@@ -1281,7 +1297,7 @@ fn run_http_with_timeout(
     });
 
     let output = child.wait_with_output().map_err(|e| FetchError {
-        message: format!("等待 curl 失败: {}", e),
+        message: format!("等待 curl 结束时出错：{}", e),
         exit_code: None,
     })?;
     if let Some(handle) = writer {
@@ -1297,14 +1313,14 @@ fn run_http_with_timeout(
             Ok(code) if code > 0 => (body.to_string(), code),
             _ => {
                 return Err(FetchError {
-                    message: format!("{} {} 未拿到状态码: {}", method, url, stderr.trim()),
+                    message: format!("{} {} 未获取到状态码：{}", method, url, stderr.trim()),
                     exit_code: output.status.code(),
                 });
             }
         },
         None => {
             return Err(FetchError {
-                message: format!("{} {} 响应格式异常: {}", method, url, stdout.trim()),
+                message: format!("{} {} 响应格式异常：{}", method, url, stdout.trim()),
                 exit_code: output.status.code(),
             });
         }
@@ -1321,7 +1337,7 @@ fn run_http_with_timeout(
     // 状态码拿到了，但 curl 本身报错（多为连接层问题）
     if !output.status.success() && status == 0 {
         return Err(FetchError {
-            message: format!("{} {} 失败: {}", method, url, stderr.trim()),
+            message: format!("{} {} 请求失败：{}", method, url, stderr.trim()),
             exit_code: output.status.code(),
         });
     }
@@ -1360,7 +1376,7 @@ impl Drop for TempFile {
 fn push_header(out: &mut String, name: &str, value: &str) -> Result<(), String> {
     let dirty = |s: &str| s.contains('\r') || s.contains('\n');
     if dirty(name) || dirty(value) {
-        return Err(format!("{} 里带了换行", name));
+        return Err(format!("{} 中含有换行符", name));
     }
     out.push_str(name);
     out.push_str(": ");
@@ -1379,6 +1395,39 @@ fn proto_args(url: &str) -> [&'static str; 4] {
     } else {
         ["--proto", "=https", "--proto-redir", "=https"]
     }
+}
+
+/// Mojang 的贴图主机：`http` 与 `https` 在这里是同一份内容。
+///
+/// 只列确认下发过 `http://` 的主机。`textures.minecraft.net` 是现行地址，
+/// 档案接口至今仍把它写成明文；其余域名一概不碰 —— 少认一个不会漏，
+/// 多认一个却可能把别人的明文请求悄悄改道。
+const TEXTURE_HOSTS: [&str; 1] = ["textures.minecraft.net"];
+
+/// 把 Mojang 贴图地址的 `http://` 换成 `https://`，其余原样返回。
+///
+/// 2026-12-05 那次收紧让 `--proto` 只许 https，而 Mojang 的档案里
+/// `SKIN` / `CAPE` 的 url 仍是 `http://textures.minecraft.net/...`，
+/// 于是贴图下载在连接之前就被 curl 拒掉（`Protocol "http" disabled`）。
+/// 收网的那一侧不该松：同一个域名换到 https 拿到的就是同一张图，
+/// 这里只改 scheme，`--proto` / `--proto-redir` 一个字都不动。
+///
+/// 不做规范化：path、query、fragment 逐字节保留。已 https、回环地址、
+/// 其它域名、以及带端口或用户名的地址一律原样返回 —— 后面几种本就不该
+/// 出现在贴图地址里，认下来反而会把 `http://textures.minecraft.net@evil.com/x`
+/// 当成自家主机。
+pub fn https_texture_url(url: &str) -> String {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return url.to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !TEXTURE_HOSTS
+        .iter()
+        .any(|host| authority.eq_ignore_ascii_case(host))
+    {
+        return url.to_string();
+    }
+    format!("https://{rest}")
 }
 
 /// 把请求头写进一个只有自己能读的临时文件，返回它的句柄。
@@ -1431,7 +1480,7 @@ fn write_header_file(lines: &str) -> Result<TempFile, String> {
         return Ok(TempFile { path });
     }
     Err(format!(
-        "临时文件名连着撞了 64 次（最后一次是 {}），先看看 %TEMP% 里是不是堆了太多 aicraft-headers-*.txt",
+        "临时文件名连续冲突 64 次（最后一次为 {}），请检查 %TEMP% 目录中是否堆积了过多 aicraft-headers-*.txt",
         last
     ))
 }
@@ -1688,6 +1737,46 @@ mod tests {
             assert_eq!(openable_url(bad), None, "这个不该放行：{}", bad);
         }
         assert_eq!(openable_url("https://exa mple.com"), None);
+    }
+
+    /// 「替换」这一趟不能被「盘上已经有了」那条近路吞掉。
+    #[test]
+    fn a_replace_download_rewrites_a_file_that_is_already_there() {
+        let body: &'static [u8] = b"fresh-content";
+        let dir = crate::testutil::fresh_dir("transport-replace");
+        let dest = dir.join("x.jar");
+        std::fs::write(&dest, b"stale").unwrap();
+
+        // 不替换：看见盘上那份就跳过，内容一个字节都不动。
+        let url = spawn_slow_server(body, body.len(), 0);
+        let skip = download_with_progress(
+            &url,
+            &dest,
+            None,
+            None,
+            &crate::cancel::CancelToken::new(),
+            None,
+            false,
+        )
+        .expect("该报跳过");
+        assert!(skip.skipped);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"stale");
+
+        // 替换：真的重新下一遍，把旧的盖掉。
+        let url = spawn_slow_server(body, body.len(), 0);
+        let done = download_with_progress(
+            &url,
+            &dest,
+            None,
+            None,
+            &crate::cancel::CancelToken::new(),
+            None,
+            true,
+        )
+        .expect("该能下完");
+        assert!(!done.skipped, "替换不该报跳过");
+        assert_eq!(std::fs::read(&dest).unwrap(), body, "盘上那份要被换掉");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 没有校验和的半截文件不该永远被当成「可以续」。
@@ -2028,6 +2117,7 @@ mod tests {
             None,
             &crate::cancel::CancelToken::new(),
             Some(&sink),
+            false,
         )
         .expect("该能下完");
 
@@ -2218,6 +2308,64 @@ mod tests {
         assert_eq!(
             proto_args("http://127.0.0.1:8080/callback"),
             ["--proto", "=http,https", "--proto-redir", "=http,https"]
+        );
+    }
+
+    #[test]
+    fn a_plain_texture_url_is_upgraded_to_https() {
+        // Mojang 的档案接口到今天还把贴图地址写成 http；不改这一下，
+        // `--proto =https` 会在连接之前就把它拒掉。
+        assert_eq!(
+            https_texture_url("http://textures.minecraft.net/texture/abc123"),
+            "https://textures.minecraft.net/texture/abc123"
+        );
+        // 主机名大小写不该让改写漏掉。
+        assert_eq!(
+            https_texture_url("http://Textures.Minecraft.NET/texture/abc123"),
+            "https://Textures.Minecraft.NET/texture/abc123"
+        );
+    }
+
+    #[test]
+    fn an_https_texture_url_is_left_alone() {
+        let url = "https://textures.minecraft.net/texture/abc123";
+        assert_eq!(https_texture_url(url), url);
+    }
+
+    #[test]
+    fn other_hosts_are_untouched() {
+        for url in [
+            "http://example.com/texture/abc123",
+            "http://textures.minecraft.net.evil.com/texture/abc123",
+            "http://nottextures.minecraft.net/x",
+            "https://api.minecraftservices.com/minecraft/profile",
+            "http://s3.amazonaws.com/MinecraftSkins/Notch.png",
+        ] {
+            assert_eq!(https_texture_url(url), url, "{} 不该被改写", url);
+        }
+    }
+
+    #[test]
+    fn a_loopback_url_is_never_rewritten() {
+        for url in [
+            "http://127.0.0.1:8080/texture/abc",
+            "http://localhost/texture/abc",
+            "http://[::1]:9000/x",
+        ] {
+            assert_eq!(https_texture_url(url), url, "{} 不该被改写", url);
+        }
+    }
+
+    #[test]
+    fn upgrading_a_texture_url_keeps_its_path_and_query() {
+        // 只换 scheme：查询串与片段逐字节留着，也不做任何规范化。
+        assert_eq!(
+            https_texture_url("http://textures.minecraft.net/texture/abc?v=2&x=%20#frag"),
+            "https://textures.minecraft.net/texture/abc?v=2&x=%20#frag"
+        );
+        assert_eq!(
+            https_texture_url("http://textures.minecraft.net?x=1"),
+            "https://textures.minecraft.net?x=1"
         );
     }
 

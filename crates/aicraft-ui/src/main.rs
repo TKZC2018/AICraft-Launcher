@@ -33,13 +33,17 @@ mod flow;
 mod icons;
 mod launchview;
 mod manage;
+mod offline_skin_ui;
 mod packui;
+mod queue;
 mod resources;
 mod ripple;
 mod serverui;
 mod settings;
 mod theme;
+mod update_task;
 mod versions;
+mod window_choice;
 mod wipe;
 mod wallpaper;
 mod wardrobe;
@@ -113,7 +117,26 @@ fn app_icon() -> Option<egui::IconData> {
     icon_data(APP_ICON, 64)
 }
 
+/// 「这个窗口是被看门狗从游戏结束后拉回来的」。
+///
+/// 只在启动器自己拉起自己的时候带：`spawn_reopen_watcher` 拼在
+/// `-ArgumentList` 里。玩家手点图标启动时不会有这一句，所以正常启动
+/// 永远不会去翻「上一局」的旧账。
+const AFTER_GAME_FLAG: &str = "--after-game";
+
+/// 命令行里有没有那一句。参数列表单独传进来是为了能测。
+fn after_game_flag(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|arg| arg == AFTER_GAME_FLAG)
+}
+
 fn main() -> eframe::Result<()> {
+    // 离线皮肤辅助进程：启动器自己带隐藏参数拉起，只跑本地只读会话服务，
+    // 不建窗口。必须在创建 viewport 之前拦截，否则会闪一下空白窗口。
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = aicraft_core::offline_skin::helper_main(&args) {
+        std::process::exit(code);
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([900.0, 620.0])
         .with_min_inner_size([720.0, 480.0])
@@ -342,16 +365,39 @@ enum TaskMsg {
     Upgraded(Result<aicraft_core::upgrade::UpgradeReport, String>),
     /// 某个版本安装完成，需要刷新本地列表
     Installed,
-    /// 一个模组装完了（Ok 带成功说明，Err 是失败原因）
-    ModInstalled(Result<String, String>),
-    /// 整合包下载完了：Ok 带落到盘上的路径，接下来交给导入流程
-    PackDownloaded(Result<PathBuf, String>),
+    /// 模组更新检查：某个文件的真实进度（`generation` 是任务代号，过期消息丢弃）
+    ModScanProgress {
+        generation: u64,
+        event: aicraft_core::modupdate::FileProgress,
+    },
+    /// 更新下载：开始处理某一行（新文件名与总字节数）
+    ModUpdateFile {
+        generation: u64,
+        index: usize,
+        filename: String,
+        total_bytes: Option<u64>,
+    },
+    /// 更新下载：当前这一行已落盘的字节数（`.part` 长度）
+    ModUpdateBytes { generation: u64, bytes: u64 },
+    /// 更新下载：某一行结束（成功或失败）
+    ModUpdateDone { generation: u64, index: usize, ok: bool },
     /// 模组更新检查的结果（已筛成「确实有新版的那些」）
-    ModUpdates(Vec<aicraft_core::modupdate::Check>),
+    ModUpdates {
+        generation: u64,
+        list: Vec<aicraft_core::modupdate::Check>,
+    },
     /// 一次（或一批）模组更新的结果：(成功几个, 失败几句)
     ModUpdated {
+        generation: u64,
         done: usize,
         failed: Vec<String>,
+    },
+    /// 模组下载（新「模组下载」任务窗口）：当前这一行结束——成功带落盘路径，失败带原因。
+    /// 只从 `App::mod_download_rx` 回来（一次一个文件），不走全局 `rx`。
+    ModDownloadDone {
+        generation: u64,
+        index: usize,
+        result: Result<PathBuf, String>,
     },
     /// 校验跑完了，带上发现的问题数（0 表示全好，不必打扰用户）
     Verified {
@@ -423,6 +469,152 @@ struct JavaPrompt {
     progress: Option<String>,
     /// 装失败了的那句话。Some 的时候不再转圈，让玩家能重试。
     error: Option<String>,
+}
+
+/// 落点上已经有同名文件，等着玩家回答「要不要换掉」。
+///
+/// 存着整份 [`queue::Request`] 而不是几个字段：玩家点「替换」之后要原样把
+/// 它交给队列，中间不该再拼一次。
+struct ReplaceAsk {
+    want: queue::Request,
+    /// 盘上那个同名文件叫什么（可能带 `[中文名]` 前缀，也可能和下载的不完全一样）。
+    existing: String,
+    /// 它的完整路径。新下载的叫另一个名字时，成功之后要把这一份删掉。
+    old_path: PathBuf,
+    /// 它会在哪儿 —— 弹窗里要说清楚「换的是哪个目录里的那一份」。
+    dest: PathBuf,
+}
+
+/// 模组下载（新「模组下载」任务窗口）的一份文件：要下什么、装进哪、要不要替换。
+#[derive(Clone)]
+struct ModDownloadJob {
+    /// 在任务视图 `rows` 里的序号：`begin_download` / `append_download` 时按顺序分配，
+    /// 进度事件的 `index` 与活动行 `active` 都用它。
+    index: usize,
+    file: aicraft_core::modrinth::ModFile,
+    /// 落盘文件名（带中文前缀），窗口里显示的名字。
+    filename: String,
+    /// 落盘时加在文件名前面的中文名。
+    chinese: Option<String>,
+    /// 装进哪个实例。
+    target: String,
+    /// 玩家确认替换盘上那份同名文件。
+    replace: bool,
+    /// 旧文件的完整路径：新的落稳后才删（只在 `old != dest` 时）。
+    obsolete: Option<PathBuf>,
+}
+
+/// 模组下载的排队与派发状态（只在主线程里改；纯状态，不碰线程 / 网络 / 磁盘）。
+///
+/// 旧队列一次最多跑三份；任务窗口里只有一个活动行，所以这里**一次只派发一个文件**：
+/// `pending` 按点击顺序排队，`next_pending` 取出的那一份记在 `active` 上，线程结束后
+/// `take_active` 再取下一份。`generation` / `cancel` 与 `update_tasks` 里的 Download 视图
+/// 一一对应；取消、完成或新一轮开始时整体清空。
+#[derive(Default)]
+struct ModDownloadBoard {
+    pending: std::collections::VecDeque<ModDownloadJob>,
+    active: Option<ModDownloadJob>,
+    generation: Option<u64>,
+    cancel: Option<aicraft_core::cancel::CancelToken>,
+    done: usize,
+    failed: usize,
+}
+
+impl ModDownloadBoard {
+    /// 这一轮里是否已有同一份文件（按 url 认）：正在下或还在排队。
+    fn holds(&self, url: &str) -> bool {
+        self.active.as_ref().is_some_and(|job| job.file.url == url)
+            || self.pending.iter().any(|job| job.file.url == url)
+    }
+
+    fn push(&mut self, job: ModDownloadJob) {
+        self.pending.push_back(job);
+    }
+
+    /// 取出队首并记为活动作业（调用方随后起线程）。没有排队时返回 `None`。
+    fn next_pending(&mut self) -> Option<ModDownloadJob> {
+        let job = self.pending.pop_front()?;
+        self.active = Some(job.clone());
+        Some(job)
+    }
+
+    fn take_active(&mut self) -> Option<ModDownloadJob> {
+        self.active.take()
+    }
+
+    /// 清掉这一轮的全部状态（取消 / 完成 / 被新任务顶替）。
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.active = None;
+        self.generation = None;
+        self.cancel = None;
+        self.done = 0;
+        self.failed = 0;
+    }
+}
+
+/// 新点的一份模组下载该怎样进任务窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModDownloadEntry {
+    /// 并进正在进行的「模组下载」任务：排队，保持窗口当前的最小化 / 展开状态。
+    Append,
+    /// 开一轮新的「模组下载」：没有任务，或旧的下载已在完成停留（先收起它）。
+    Start,
+    /// 当前是检查更新 / 更新下载任务：不覆盖、不合并，提示稍后再下。
+    Blocked,
+}
+
+/// 按任务窗口现状决定一份新模组下载怎么进（纯函数）。
+fn mod_download_entry(kind: Option<update_task::TaskKind>, running: bool) -> ModDownloadEntry {
+    match kind {
+        Some(update_task::TaskKind::Download) if running => ModDownloadEntry::Append,
+        Some(update_task::TaskKind::Download) => ModDownloadEntry::Start,
+        Some(update_task::TaskKind::Check | update_task::TaskKind::Update) => {
+            ModDownloadEntry::Blocked
+        }
+        None => ModDownloadEntry::Start,
+    }
+}
+
+/// 这种资源是否走新的「模组下载」任务窗口：只迁移模组；资源包、光影、数据包、整合包
+/// 继续走原来的下载队列与旧面板。
+fn download_via_task(kind: ProjectKind) -> bool {
+    matches!(kind, ProjectKind::Mod)
+}
+
+/// 把一份模组下载请求整理成（任务行, 待下载作业）。没有安装目标时返回 `None`。
+fn mod_download_job(
+    want: &queue::Request,
+    index: usize,
+) -> Option<(update_task::TaskFile, ModDownloadJob)> {
+    let target = want.target.clone()?;
+    let filename =
+        aicraft_core::modrinth::titled_filename(&want.file.filename, want.chinese.as_deref());
+    let task_file = update_task::TaskFile {
+        filename: filename.clone(),
+        total_bytes: want.file.size,
+    };
+    let job = ModDownloadJob {
+        index,
+        file: want.file.clone(),
+        filename,
+        chinese: want.chinese.clone(),
+        target,
+        replace: want.replace,
+        obsolete: want.obsolete.clone(),
+    };
+    Some((task_file, job))
+}
+
+/// 模组下载这一轮收尾时给资源页的一句提示（第二项：true = 全部顺利，false = 有失败）。
+fn mod_download_notice(done: usize, failed: usize) -> (String, bool) {
+    if failed == 0 {
+        (format!("模组下载完成：{done} 个文件"), true)
+    } else if done == 0 {
+        (format!("{failed} 个模组下载失败（详见日志）"), false)
+    } else {
+        (format!("已下载 {done} 个，{failed} 个失败（详见日志）"), false)
+    }
 }
 
 /// 一次导出整合包的参数：挑好保存位置之后，后台任务照着它打包。
@@ -632,7 +824,7 @@ const BAND_RISE: f32 = 56.0;
 /// 换页过渡的时长（秒）。
 ///
 /// 再长一点就能看出「慢」，再短一点肉眼又分不清是淡入还是直接跳过去。
-const PAGE_FADE_SECS: f32 = 0.2;
+const PAGE_FADE_SECS: f32 = theme::SLOW_SECS;
 
 /// 界面在等的时候，两帧之间隔多久；`None` 表示「现在就要下一帧」。
 ///
@@ -656,17 +848,126 @@ fn fade_alpha_at(progress: f32) -> f32 {
 
 /// 侧栏在「一级 / 二级目录」之间换层时的过渡时长（秒）。
 ///
-/// 比换页短一点：导航栏只是换了几行字，拖太久会显得整栏在抖。
-const NAV_SWITCH_SECS: f32 = 0.16;
+/// 换层不再左右推：宽度不变，旧的一层在前半程淡出、新的一层在后半程淡入。
+/// 和栏宽过渡同一拍（[`theme::MID_SECS`]），整栏的字换得干脆又不生硬。
+const NAV_SWITCH_SECS: f32 = theme::MID_SECS;
 
 /// 左侧导航的宽度（图标 + 文字）。
-const NAV_WIDTH: f32 = 146.0;
+///
+/// 管理页的左栏比它宽（`manage.rs` 的 `NAV_WIDTH` = 178），进管理页时
+/// 用 [`theme::NavTween`] 从这里过渡过去，见 `manage::page`。
+pub(crate) const NAV_WIDTH: f32 = 146.0;
+
+/// 启动器启动时侧栏「弹出来」从哪儿滑进来：整栏先藏在窗口左沿外面，再一路向右回到原位。
+///
+/// 负 x = 起点在最终位置的左边。只在启动器启动那一次播（见 [`SidebarMotion`]）；
+/// 从管理页返回、关闭账户页都改成「宽度收到 146 + 文字淡入」，不再滑入。
+const NAV_ENTER_FROM: egui::Vec2 = egui::vec2(-NAV_WIDTH, 0.0);
 
 /// 左侧导航的左右内边距。
 const NAV_MARGIN: i8 = 10;
 
-/// 账户页左栏的宽度。和主导航一样固定，右边那条线不该被拖动。
+/// 账户页左栏的宽度。和管理页左栏一样是宽侧栏（178），右边那条线不该被拖动。
 const ACCOUNT_NAV_W: f32 = 178.0;
+
+/// 主界面侧栏的动效：启动那一次的弹出滑入，以及被整页盖住后重新出现时的
+/// 宽度 + 文字过渡。两者分开记，绝不互相顶替。
+///
+/// - `pop_at`：整栏从窗口左沿外滑入，只在启动器启动那一次起跑（[`Self::at_startup`]）。
+///   一旦主界面被管理页／账户页整页盖住（[`Self::cover`]）就作废，之后返回不再重播。
+/// - `returning`：宽度从上一块左栏的宽度收到 146、文字同步淡入；从管理页返回
+///   （[`Self::return_from`]）或账户页收完后（[`Self::appear_after_account`]）起跑。
+///   之后换页、换分区都不碰它。
+struct SidebarMotion {
+    pop_at: Option<theme::Clock>,
+    returning: theme::NavTween,
+}
+
+impl SidebarMotion {
+    /// 返回过渡停在站定态（主界面导航宽 146、文字完全可见）。
+    fn settled() -> Self {
+        Self {
+            pop_at: None,
+            returning: theme::NavTween::settled(theme::NavShape::new(NAV_WIDTH, 1.0)),
+        }
+    }
+
+    /// 启动器启动：弹出滑入起跑；返回过渡停在站定态。
+    fn at_startup() -> Self {
+        Self {
+            pop_at: Some(theme::Clock::new()),
+            ..Self::settled()
+        }
+    }
+
+    /// 主界面被整页盖住：启动滑入就此作废，回来不再重播。
+    fn cover(&mut self) {
+        self.pop_at = None;
+    }
+
+    /// 从管理页返回：宽度从 `from`（管理页左栏这一刻的宽度）收到 146，文字淡入。
+    fn return_from(&mut self, from: f32) {
+        self.returning.start(
+            theme::NavShape::new(from, 0.0),
+            theme::NavShape::new(NAV_WIDTH, 1.0),
+        );
+    }
+
+    /// 账户页退场收完后：账户页左栏已经收到 146 并淡出，主界面这一栏从 146
+    /// 把文字淡入（宽度不再变）。
+    fn appear_after_account(&mut self) {
+        self.returning.start(
+            theme::NavShape::new(NAV_WIDTH, 0.0),
+            theme::NavShape::new(NAV_WIDTH, 1.0),
+        );
+    }
+
+    /// 这一帧：启动滑入的进度（同 [`theme::intro_progress`]，None = 不在滑入）与侧栏形态。
+    fn frame(
+        &mut self,
+        animate: bool,
+        ctx: &egui::Context,
+    ) -> (Option<f32>, theme::NavShape) {
+        let pop = theme::intro_progress(&mut self.pop_at, animate, ctx);
+        let shape = self.returning.shape(animate, ctx);
+        (pop, shape)
+    }
+}
+
+/// 推进一步账户页左栏的形变，返回这一帧的形态以及退场是否刚好收完。
+///
+/// 进页：146、文字透明 → 178、文字完全可见；退场：由调用方给的反向 tween
+/// （178→146、文字淡出）收完时 `done` 为真 —— 账户页下一帧开头才真正收起。
+/// 和主界面侧栏共用 [`theme::NavTween`]：同一个时钟、同一条三次缓出、同一个时长。
+fn account_nav_step(
+    tween: &mut theme::NavTween,
+    closing: bool,
+    animate: bool,
+    ctx: &egui::Context,
+) -> (theme::NavShape, bool) {
+    let shape = tween.shape(animate, ctx);
+    let done = closing && !tween.running();
+    (shape, done)
+}
+
+/// 把后台回报的「校验资源」结果分给该看见它的那层界面，返回是否走了成功提示。
+///
+/// - 全部完整（`problems == 0`）：只有校验的正是眼前这份管理页时，才让它在页头
+///   弹出几秒后自动消失的提示；别的实例的结果、或者已经退出管理页的结果都不显示。
+/// - 发现 `problems > 0` 个问题：仍然交给原来的确认弹窗（`verify_prompt`），行为
+///   不变；同时让管理页把同一实例上还没消失的成功提示收掉，免得两层说法并存。
+fn apply_verified(
+    verify_prompt: &mut Option<(String, usize)>,
+    manage: Option<&mut manage::State>,
+    version: &str,
+    problems: usize,
+) -> bool {
+    let noticed = manage.is_some_and(|state| state.notice_verified(version, problems));
+    if problems > 0 {
+        *verify_prompt = Some((version.to_string(), problems));
+    }
+    noticed
+}
 
 /// 退出管理页时该落到哪一页。
 ///
@@ -675,6 +976,79 @@ const ACCOUNT_NAV_W: f32 = 178.0;
 /// 侧栏是藏着的，看不出页号，来路得靠管理页自己记着（`manage::State::from_home`）。
 fn page_after_manage_close(from_home: bool) -> Option<Page> {
     from_home.then_some(Page::Home)
+}
+
+/// 从管理页点「下载模组」绕去资源页之前，先算好管理页关闭后该落回哪一页。
+///
+/// 从首页齿轮进来的仍回首页；从版本列表、目录列表等进来的回进入管理页前的
+/// 那一页（`underlying` 是当时的 `self.page`）。`DownloadMods` 会把 `self.page`
+/// 改成 [`Page::Resources`] 去显示下载页，所以这笔账必须在离开前记下来。
+fn manage_return_page(from_home: bool, underlying: Page) -> Page {
+    if from_home { Page::Home } else { underlying }
+}
+
+/// 从资源页绕回管理页时，重建管理页的 `(落点页, 是否算从首页来)`。
+///
+/// 没有存过落点（调试口子 `AICRAFT_RES_FROM` 直接跳资源页）时退回首页，
+/// 不会停回资源页。从首页齿轮来的落点是 [`Page::Home`]，`from_home` 要一起
+/// 恢复成真，关闭管理页时 `page_after_manage_close(true)` 才会把页号落回首页；
+/// 从版本列表/目录列表来的 `from_home` 为假，关闭管理页时页号保持恢复出的底层页。
+fn restored_manage_origin(return_page: Option<Page>) -> (Page, bool) {
+    let page = return_page.unwrap_or(Page::Home);
+    (page, page == Page::Home)
+}
+
+/// 从管理页点「下载模组」绕道资源页时，暂存管理页关闭后该落回的底层页。
+///
+/// `DownloadMods` 把 `self.page` 改成 [`Page::Resources`]，把进入管理页前的
+/// 页号丢了；这里先记着，资源页点返回时一次性取走。和 `resources.came_from`
+/// 成对：侧栏正常进资源页、直接打开管理页时清掉，避免上一趟的落点影响之后的导航。
+#[derive(Default)]
+struct ResourcesDetour {
+    return_page: Option<Page>,
+}
+
+impl ResourcesDetour {
+    /// 离开管理页去资源页之前记下：从首页齿轮进来的回首页，否则保留底层页。
+    fn remember(&mut self, from_home: bool, underlying: Page) {
+        self.return_page = Some(manage_return_page(from_home, underlying));
+    }
+
+    /// 资源页点返回、重建管理页时取走落点：只用一次。
+    fn take(&mut self) -> Option<Page> {
+        self.return_page.take()
+    }
+
+    /// 正常进资源页或直接打开管理页：上一趟的绕道到此为止。
+    fn clear(&mut self) {
+        self.return_page = None;
+    }
+}
+
+/// 把「一页刚出现」的那几份时间戳一起归零，让整套进场从头播一遍。
+///
+/// 换页时由 [`App::page_fade`] 调用；离开管理页时由 [`App::leave_manage`]
+/// 调用。两处必须播的是同一套：只重设其中几份，页头落位了、列表却直接
+/// 落位，或者反过来，一眼就看出是两截。
+///
+/// 收成一个函数而不是在调用点各写七行，是为了让「重播」这件事有唯一一份
+/// 定义 —— 漏掉一份就是一条只在某种进出路径上才出现的怪相。
+fn restart_entrance(
+    fade: &mut Option<theme::Clock>,
+    head: &mut Option<theme::Clock>,
+    rows: &mut Option<theme::Clock>,
+    dirs: &mut Option<theme::Clock>,
+    settings: &mut Option<theme::Clock>,
+    personalize: &mut Option<theme::Clock>,
+    versions: &mut Option<theme::Clock>,
+) {
+    *fade = Some(theme::Clock::new());
+    *head = Some(theme::Clock::new());
+    *rows = Some(theme::Clock::new());
+    *dirs = Some(theme::Clock::new());
+    *settings = Some(theme::Clock::new());
+    *personalize = Some(theme::Clock::new());
+    *versions = Some(theme::Clock::new());
 }
 
 impl Page {
@@ -812,55 +1186,66 @@ struct App {
     /// 有七八处，漏掉一个，那一页就会突然不淡入了。
     fade_mark: Page,
     /// 本次淡入的起始时刻；播完置回 None。
-    fade_start: Option<std::time::Instant>,
+    fade_start: Option<theme::Clock>,
     /// 这次淡入要不要连侧栏一起淡。
     ///
     /// 换页时只有正文换，侧栏留在原地不动（动了视线会跟着晃）；但
-    /// 从账户页退回主页时整块主界面是「重新出现」，只淡正文的话，
+    /// 从管理页、账户页退回主界面时整块主界面是「重新出现」，只淡正文的话，
     /// 侧栏会「啪」地先站好，看着像两截拼起来的。所以那一次要整块淡。
     fade_whole: bool,
-    /// 这一帧的入场进度（0..1），算一次给三块共用；演完了就是 None。
+    /// 这一帧的启动入场进度（0..1），算一次给首页两块共用；演完了就是 None。
     ///
-    /// 三块分别画在侧栏 Panel 与 CentralPanel 里，跨了不同的 `Ui`；
+    /// 版本卡片与右下按钮都画在首页的同一个 `Ui` 里，但各要一份进度；
     /// 进度得在 `ui()` 开头算一次存在这儿，不然每块各读一次时间戳，
-    /// 第一块算完就把 `intro_at` 清掉了。
+    /// 第一块算完就把 `intro_at` 清掉了。侧栏的启动滑入另记一份，见 `side_nav`。
     intro_now: Option<f32>,
-    /// 启动入场（侧栏 / 版本卡片 / 右下按钮一起弹出）的起始时刻；播完置回 None。
+    /// 启动入场（版本卡片 / 右下按钮一起弹出）的起始时刻；播完置回 None。
     ///
-    /// 只在启动那一次播：换页、刷新都不重来 —— 这三个是窗口的固定骨架，
+    /// 只在启动那一次播：换页、刷新都不重来 —— 这是窗口的固定骨架，
     /// 每次操作都飞一遍会变成干扰。
-    intro_at: Option<std::time::Instant>,
+    intro_at: Option<theme::Clock>,
+    /// 主界面侧栏的动效：启动那一次的弹出滑入（和 `intro_at` 同时起跑），
+    /// 以及被整页盖住后重新出现时的宽度 + 文字过渡。见 [`SidebarMotion`]。
+    side_nav: SidebarMotion,
     /// 版本列表开始「逐行进场」的时刻；播完置回 None。
     ///
     /// 和 fade_start 分开记：换页淡入是整块正文的事，而逐行进场只跟
     /// 「列表什么时候换了一批」有关——刷新列表时页面没换，也要重播。
-    rows_reveal_at: Option<std::time::Instant>,
+    rows_reveal_at: Option<theme::Clock>,
     /// 目录列表页各行开始依次进场的时刻；播完置回 None。
     ///
     /// 单独记一份，不复用 rows_reveal_at：那一个是版本列表的，
     /// 刷新版本时会被 rescan 重设，跟「目录列表换了一批行」不是一件事。
-    dirs_reveal_at: Option<std::time::Instant>,
-    /// 「版本管理」那三页的标题行开始从右侧滑进来的时刻；播完置回 None。
+    dirs_reveal_at: Option<theme::Clock>,
+    /// 页头（标题，或整张页头卡片）开始从上往下落的时刻；播完置回 None。
     ///
-    /// 和 rows_reveal_at 一起起跑：标题先到位，下面的列表再依次跟上。
-    title_slide_at: Option<std::time::Instant>,
+    /// 和 rows_reveal_at 一起起跑：页头先落位，下面的列表再依次跟上。
+    head_drop_at: Option<theme::Clock>,
+    /// 设置页各小节开始依次进场的时刻；播完置回 None。
+    ///
+    /// 和版本管理、资源下载同一套节奏：页头先落位，几节再按队列浮上来。
+    /// 单独记一份，不复用 rows_reveal_at —— 那一个是版本列表的，刷新版本时
+    /// 会被 rescan 重设，跟「换到设置页」不是一件事。
+    settings_reveal_at: Option<theme::Clock>,
+    /// 个性化页各小节开始依次进场的时刻；播完置回 None。
+    ///
+    /// 同样单独记：它和设置页是两个页面，各有各的起跑时刻。
+    personalize_reveal_at: Option<theme::Clock>,
     /// 账户页页头开始从右侧滑进来的时刻；播完置回 None。
     ///
     /// 账户页不是 `Page` 里的一页（它整块盖在正文上），换页那套
     /// 时间戳轮不到它，只好单独记一份。
-    account_slide_at: Option<std::time::Instant>,
+    account_slide_at: Option<theme::Clock>,
     /// 账户页各张卡片开始依次进场的时刻；播完置回 None。
     ///
     /// 和 `account_slide_at` 分开：换分区时页头不动，只重播这一批卡片。
-    account_reveal_at: Option<std::time::Instant>,
-    /// 账户页左栏滑进／滑出的起点；播完置回 None。
+    account_reveal_at: Option<theme::Clock>,
+    /// 账户页左栏的形变：进页 146→178、文字淡入；退场从当前形态收到 146、
+    /// 文字淡出（由 `account_closing` 定方向，见 [`account_nav_step`]）。
+    account_nav: theme::NavTween,
+    /// 账户页正在退场：左栏收到 146、文字淡出，收完才真的收起来。
     ///
-    /// 进页面时它从左沿外面滑进来，点「返回」时原路滑出去 —— 一个是
-    /// 0 → 1、一个是 1 → 0，共用这一个时间戳，由 `account_closing` 定方向。
-    account_nav_at: Option<std::time::Instant>,
-    /// 账户页正在退场：左栏滑完才真的收起来。
-    ///
-    /// 少了这一小段，点「返回」会「啪」一下消失，滑出动画根本没机会播。
+    /// 少了这一小段，点「返回」会「啪」一下消失，宽度与淡出动画根本没机会播。
     account_closing: bool,
     /// 账户页该收了：下一帧开头才真的把 `account_open` 关掉。
     ///
@@ -902,6 +1287,9 @@ struct App {
     /// 正在续期的是哪一个账号。卡片靠它在那儿转圈：`refresh_rx` 只说
     /// 「有一轮在跑」，说不出是列表里哪一张 —— 转圈转错了卡片比不转更糟。
     refresh_uuid: Option<String>,
+    /// 这一轮续期是「令牌过期了，修好它」：续完之后还要把档案重读一遍。
+    /// 平时那颗「刷新登录状态」只续期，不动档案。
+    renew_then_load: bool,
     /// 续期失败的那句话，显示在账号列表顶部
     refresh_error: Option<String>,
     /// 账号文件读不开时的说明（含备份路径），显示在账号列表顶部。
@@ -936,6 +1324,14 @@ struct App {
     /// 和头像那套分开：头像只要 32×32 一张脸，这里要整张皮肤和整份披风表，
     /// 而且只在卡片展开时才去取。
     wardrobe: wardrobe::State,
+    /// 「离线账户」页的离线皮肤面板（草稿、预览、后台取图）。
+    offline_skin: offline_skin_ui::Panel,
+    /// 「已保存账户」页离线卡片展开区里内嵌的离线皮肤面板。
+    ///
+    /// 单独一个实例：和「离线账户」页的草稿各管各的，切页、换卡片都不串台；
+    /// 后台取图结果由 `poll` 每帧一并收回，选图结果由 `pick_offline_skin` 按
+    /// 来源面板喂回。
+    offline_card_skin: offline_skin_ui::Panel,
     /// 通用设置（版本下载源、并发、下载限速、内存、JVM 参数、Java 路径）
     settings: Settings,
     /// 版本页里等待二次确认的删除目标
@@ -945,6 +1341,8 @@ struct App {
     verify_prompt: Option<(String, usize)>,
     /// 「恢复默认设置」的二次确认开关
     reset_confirm: bool,
+    /// 下载落点上已经有同名文件，等玩家回答要不要替换。
+    pending_replace: Option<ReplaceAsk>,
     /// 「管理」页：Some 就说明现在整页盖住了主界面
     manage: Option<manage::State>,
     /// 管理页里模组那一列的图标（从 jar 里挖出来的那张）。
@@ -952,6 +1350,13 @@ struct App {
     /// 和资源下载页的 `resources.icons` 分开存：两边的键域不同（那边是
     /// Modrinth 项目 id，这边是本地路径），混在一起只会互相覆盖。
     manage_icons: icons::Cache,
+    /// 模组「检查更新 / 更新下载」的悬浮任务窗口（检查与下载共用一套外观、
+    /// 最小化徽标与取消）。挂在 App 上而不是管理页上：切分栏不重置状态。
+    update_tasks: update_task::TaskController,
+    /// 模组下载（资源下载页点「下载」→「模组下载」任务窗口）的排队与派发状态。
+    mod_downloads: ModDownloadBoard,
+    /// 模组下载当前这一个文件的线程通道（一次只跑一个文件；进度 / 结束消息从这里回来）。
+    mod_download_rx: Option<Receiver<TaskMsg>>,
     /// 启动/校验时发现父版本不在盘上：(实例名, 缺的那个版本号)。
     ///
     /// 只在界面里问一句「要不要现在装上」，不自动替人下几百 MB。
@@ -960,6 +1365,8 @@ struct App {
     ///
     /// 只在进程已经退出、且日志里确实有话说时才亮；正常退出一直是 None。
     launch_issue: Option<aicraft_core::modissue::Issue>,
+    /// 这一张弹窗的「复制详情」是不是刚按过（按钮上要显示「已复制」）。
+    launch_issue_copied: bool,
     /// 那张弹窗背后磨糊的整屏，和启动弹窗用的是同一套。
     ///
     /// 单开一份而不是共用 `launch_view.veil`：启动失败时 `launch_view` 已经
@@ -973,7 +1380,7 @@ struct App {
     ///
     /// 「演完了」必须留下来：抹成外层 None 的话，下一帧再问就等于重新计时，
     /// 弹窗会被一遍遍重播。
-    issue_pop_at: Option<Option<std::time::Instant>>,
+    issue_pop_at: Option<Option<theme::Clock>>,
     /// 启动时发现缺某个主版本的 Java：Some 就开着那张「要不要下载」的弹窗。
     java_prompt: Option<JavaPrompt>,
     /// 装好的 Java 在等下一次启动时被用上：(实例名, 主版本)
@@ -1002,16 +1409,15 @@ struct App {
     detail_rx: Option<Receiver<DetailMsg>>,
     /// 「资源下载」页的界面状态
     resources: resources::State,
+    /// 从管理页点「下载模组」绕去资源页之前，暂存的「管理页关闭后该回哪一页」。
+    ///
+    /// 与 `resources.came_from` 成对：资源页点返回、重建管理页时一次性取走；
+    /// 正常进资源页、直接打开管理页时清掉。见 [`ResourcesDetour`]。
+    resources_detour: ResourcesDetour,
     /// 整合包拖拽 / 导入确认的界面状态
     pack: packui::State,
     /// 后台读整合包清单的那条通道
     pack_rx: Option<Receiver<(PathBuf, Result<aicraft_core::modpack::PackManifest, String>)>>,
-    /// 刚下完、等着 busy 清空之后自动送去导入的整合包
-    ///
-    /// 下载任务结束时 busy 还没清（Finished 之后才清），而
-    /// take_pack_file 见到 busy 就会拒绝。先在这里放一帧，
-    /// 等 Finished 处理完再接手。
-    pack_download: Option<PathBuf>,
     /// 本机 Java 探测的后台状态（首次进设置页要几秒，不能在绘制里做）
     java_scan: settings::JavaScan,
     /// 「拓展功能 → 服务端管理」的界面状态
@@ -1034,8 +1440,12 @@ struct App {
     ///
     /// 卡片是半透明白，底下压着页面上的按钮和字；不糊一层的话那些字会
     /// 从卡片里透出来，看着像两层字叠在一起。
+    ///
+    /// 资源下载那几张卡片已经改成不透明白底，不再用它；装游戏那条路
+    /// （下版本、加载器）还在用，所以留着。
     frost: crate::launchview::Veil,
-    /// 本次安装的取消令牌：点「取消下载」时点掉它，工作线程会自己收手。
+    /// 装游戏那条路（不是资源下载）的取消令牌：点「取消下载」时点掉它，
+    /// 工作线程会自己收手。资源下载的取消令牌挂在队列每一份文件上。
     cancel_token: Option<aicraft_core::cancel::CancelToken>,
     /// 「确定要取消吗」那一层确认。
     cancel_confirm: bool,
@@ -1043,6 +1453,12 @@ struct App {
     cancel_requested: bool,
     /// 本次安装新建的实例目录名，取消之后要照着删。
     install_created: Vec<String>,
+    /// 资源下载的队列。模组、资源包、光影包、数据包、整合包都从这里走。
+    ///
+    /// 和上面那一串「单一下载」的字段不是一回事：那些跟着全局 `busy` 走，
+    /// 一次只能下一个；队列里每份文件自己一条线程，`busy` 全程是空的，
+    /// 于是玩家可以一边下一边接着逛。
+    downloads: queue::Queue,
     /// 下载速度（字节/秒），由两次进度事件之间的差算出来。
     /// 加载器阶段那句「说不清进度」的说明；为 Some 时进度条改成来回滚动
     loader_phase: Option<String>,
@@ -1130,13 +1546,16 @@ impl App {
             page: Page::Home,
             fade_mark: Page::Home,
             intro_now: None,
-            intro_at: Some(std::time::Instant::now()),
+            intro_at: Some(theme::Clock::new()),
+            side_nav: SidebarMotion::at_startup(),
             rows_reveal_at: None,
             dirs_reveal_at: None,
-            title_slide_at: None,
+            head_drop_at: None,
+            settings_reveal_at: None,
+            personalize_reveal_at: None,
             account_slide_at: None,
             account_reveal_at: None,
-            account_nav_at: None,
+            account_nav: theme::NavTween::settled(theme::NavShape::new(ACCOUNT_NAV_W, 1.0)),
             account_closing: false,
             account_close_due: false,
             fade_start: None,
@@ -1158,6 +1577,7 @@ impl App {
             third_error: None,
             refresh_rx: None,
             refresh_uuid: None,
+            renew_then_load: false,
             refresh_error: None,
             store_warning: None,
             accounts: AccountStore::default(),
@@ -1165,14 +1585,18 @@ impl App {
             skin_rx: None,
             skin_tried: std::collections::HashSet::new(),
             wardrobe: wardrobe::State::new(),
+            offline_skin: offline_skin_ui::Panel::new(),
+            offline_card_skin: offline_skin_ui::Panel::new(),
             icon_rx: None,
             slug_rx: None,
             settings,
             pending_remove: None,
             verify_prompt: None,
             reset_confirm: false,
+            pending_replace: None,
             parent_prompt: None,
             launch_issue: None,
+            launch_issue_copied: false,
             issue_veil: launchview::Veil::new(),
             // 还没弹过任何一张：要等 TaskMsg::LaunchIssue 把它拨回「还没问过」。
             issue_pop_at: Some(None),
@@ -1181,6 +1605,9 @@ impl App {
             java_override: None,
             manage: None,
             manage_icons: icons::Cache::default(),
+            update_tasks: update_task::TaskController::default(),
+            mod_downloads: ModDownloadBoard::default(),
+            mod_download_rx: None,
             manage_switch: None,
             rx: None,
             manifest_rx: None,
@@ -1188,9 +1615,9 @@ impl App {
             upgrade_versions_rx: None,
             detail_rx: None,
             resources: resources::State::default(),
+            resources_detour: ResourcesDetour::default(),
             pack: packui::State::default(),
             pack_rx: None,
-            pack_download: None,
             java_scan,
             servers: serverui::State::default(),
             server_rx: None,
@@ -1205,6 +1632,7 @@ impl App {
             cancel_requested: false,
             upgrade_done: None,
             install_created: Vec::new(),
+            downloads: queue::Queue::new(),
             loader_phase: None,
             launch_phase: None,
             launch_warning: None,
@@ -1231,6 +1659,23 @@ impl App {
             wallpaper_rx: None,
             wallpaper_note: None,
         };
+        // 被看门狗拉回来的这一趟，先看上一局的结局。
+        //
+        // 默认设置是「关掉启动器、游戏结束后拉回来」：窗口出现的那一瞬启动器
+        // 就退场了，游戏之后怎么结束的没人看着。于是启动前把「这一局跑在哪儿」
+        // 写进一张纸条，看门狗重开启动器时带 --after-game 回来，在这里读一次、
+        // 撕掉，崩了就弹那张早就做好的弹窗 —— 玩家看到的才是「游戏崩了，为什么」，
+        // 而不是一个什么都不说的新窗口。
+        if after_game_flag(std::env::args().skip(1))
+            && let Some(pending) = aicraft_core::modissue::take_pending()
+            && pending.is_fresh()
+            && let Some(issue) = aicraft_core::modissue::verdict(&pending.run_dir, pending.started_at())
+        {
+            logging::warn(format!("上一局没走完关停流程：{}", issue.summary()));
+            app.launch_issue = Some(issue);
+            // 从「还没演过」开始计：这一张是要真弹出来的，不是收尾用的。
+            app.issue_pop_at = None;
+        }
         // 调试用：AICRAFT_MANAGE=<实例名> 时启动就直接进那一份的管理页；
         // 再加 AICRAFT_UPGRADE=1 就把版本升级对话框一起摊开（截图/排查方便）。
         if let Ok(instance) = std::env::var("AICRAFT_MANAGE")
@@ -1364,6 +1809,74 @@ impl App {
             app.speed_bps = 1.8 * 1024.0 * 1024.0;
         }
 
+        // 调试用：AICRAFT_QUEUE=<几个> 往下载队列里摆几份假的（前两个假装正在下），
+        // 不开真线程。这台机器点不动鼠标，队列卡片长什么样只能靠它摆出来截。
+        if let Ok(want) = std::env::var("AICRAFT_QUEUE") {
+            let count = want.trim().parse::<usize>().unwrap_or(3);
+            app.downloads.demo(count);
+            if std::env::var("AICRAFT_QUEUE_FOLD").is_ok_and(|v| !v.trim().is_empty()) {
+                app.downloads.collapsed = true;
+            }
+        }
+
+        // 调试用：AICRAFT_REPLACE=1 直接摆出「这个文件已经装过了」那张弹窗，
+        // 不真的去查盘。这台机器点不动鼠标，弹窗长相只能靠它摆出来截。
+        if std::env::var("AICRAFT_REPLACE").is_ok_and(|v| !v.trim().is_empty()) {
+            let target = app
+                .selected_version()
+                .map(|entry| entry.name.clone())
+                .unwrap_or_else(|| "1.20.1-Fabric".to_string());
+            // 落点照真盘算：这样这张截图同时验证了 `existing_file` 真的认得出
+            // 盘上那份 `[钠]…jar`，而不是摆了一个手写的名字。
+            let file = aicraft_core::modrinth::ModFile {
+                version_number: "0.6.13".to_string(),
+                url: "https://example.invalid/sodium.jar".to_string(),
+                filename: "sodium-fabric-0.5.13+mc1.20.1.jar".to_string(),
+                sha1: None,
+                size: Some(3_402_112),
+            };
+            let dir = aicraft_core::modrinth::mods_dir(&PathBuf::from(&app.game_dir), &target);
+            let dest = dir.join(&file.filename);
+            if let Some(existing) = existing_file(&dest) {
+                let old_path = dir.join(&existing);
+                app.pending_replace = Some(ReplaceAsk {
+                    existing,
+                    old_path,
+                    dest,
+                    want: queue::Request::new(file, ProjectKind::Mod).into_instance(&target),
+                });
+            }
+        }
+
+        // 调试用：AICRAFT_WARDROBE=expired 直接把「已保存账户」页摊开，
+        // 给第一张卡摆一句「登录已过期」的红字。这台机器点不动鼠标，
+        // 那颗按钮改名成什么样、错误行还剩几颗键，只能靠它摆出来截。
+        if let Ok(want) = std::env::var("AICRAFT_WARDROBE") {
+            let want = want.trim().to_string();
+            if !want.is_empty() {
+                app.open_account();
+                // 账号列表这会儿还没读盘（正常流程是进页面时才读），先自己读一份。
+                app.accounts = AccountStore::load_or_default(&store::default_path());
+                let pick = app
+                    .accounts
+                    .accounts
+                    .iter()
+                    .find(|a| a.can_refresh())
+                    .cloned();
+                if let Some(picked) = pick {
+                    app.wardrobe.expand(&picked.uuid);
+                    let room = app.wardrobe.room(&picked.uuid);
+                    if want == "failed" {
+                        // 非过期类的失败：这颗按钮该是「重试」（只重读）。
+                        room.error = Some("获取账号资料时连接中断，请点击重试".to_string());
+                    } else if want != "plain" {
+                        room.error = Some("登录已过期，请重新登录。".to_string());
+                        room.expired = true;
+                    }
+                }
+            }
+        }
+
         // 调试用：AICRAFT_RES_VERSION=<版本号> 直接把版本筛选设成某个值；
         // AICRAFT_RES_TYPING=1 再把下拉换成输入框（看「点版本号改字」那一格的样子）。
         // 这台机器点不动鼠标，筛选排面只能靠这两个口子摆出来截。
@@ -1379,6 +1892,20 @@ impl App {
                 .game_version
                 .clone()
                 .unwrap_or_else(|| "1.20.1".to_string());
+        }
+
+        // 调试用：AICRAFT_RES_LOADING=1 让资源页停在「第一批还没回来」的那一刻。
+        // 那句「正在获取模组列表…」只在结果空、又正在加载时出现，几秒钟就过去了，
+        // 这台机器上抢不到那一帧，只能把状态摆好再截。
+        if std::env::var("AICRAFT_RES_LOADING").is_ok_and(|v| !v.trim().is_empty()) {
+            app.page = Page::Resources;
+            app.resources.loading = true;
+            app.resources.loading_at = Some(theme::Clock::new());
+            app.resources.hits.clear();
+            app.resources.total = 0;
+            app.resources.offset = 0;
+            app.resources.error = None;
+            app.resources.notice = None;
         }
 
         app.rescan();
@@ -1399,6 +1926,23 @@ impl App {
             {
                 view.body_open = true;
             }
+        }
+        // 调试用：AICRAFT_RES_FROM=<实例名> 把「从管理页点『下载模组』跳过来」
+        // 这一趟摆出来 —— 侧栏顶上那行返回键会写成「‹ 管理页」。鼠标点不进
+        // 这台机器的窗口，只能开个口子把那一行摆到台面上截。
+        if let Ok(instance) = std::env::var("AICRAFT_RES_FROM")
+            && !instance.trim().is_empty()
+        {
+            let instance = instance.trim().to_string();
+            let game_dir = PathBuf::from(&app.game_dir);
+            let game_version =
+                aicraft_core::install::instance_game_version(&game_dir, &instance)
+                    .unwrap_or_default();
+            let loader = aicraft_core::loader::detect_installed(&game_dir, &instance)
+                .map(|(kind, _)| kind);
+            app.page = Page::Resources;
+            app.resources
+                .aim_at_instance(&instance, &game_version, loader);
         }
         // Java 扫描要挨个起 `java -version`（本机实测 4 秒），趁玩家还在看
         // 主页时就开跑；等他要启动时结果早就在了，点「自动选择」也不会
@@ -1443,7 +1987,11 @@ impl App {
             // 离线名字背后没有皮肤服务器，但原版照样有张脸：按 UUID 在
             // Steve 与 Alex 之间挑一张。这一步不联网，直接就能画出来。
             if account.offline {
-                let head = aicraft_core::skin::default_head(&account.uuid);
+                // 在「离线账户」页配过离线皮肤的，头像改用那张皮肤裁出来；
+                // 没配过或贴图坏了，仍退回按 UUID 挑的 Steve / Alex。
+                let head = aicraft_core::offline_skin::load_png(&data_dir, &account.uuid)
+                    .and_then(|png| aicraft_core::skin::head_from_skin_png(&png).ok())
+                    .unwrap_or_else(|| aicraft_core::skin::default_head(&account.uuid));
                 if let Some(texture) = skin_texture(ctx, &account.uuid, &head) {
                     self.skin_tex.insert(account.uuid.clone(), texture);
                 }
@@ -1691,10 +2239,10 @@ impl App {
         if quarantine.moved {
             self.store_warning = Some(match &quarantine.backup {
                 Some(saved) => format!(
-                    "旧的账号文件已经挪到 {}，现在可以重新登录了。要找回账号，把那份改回原名再打开。",
+                    "旧的账号文件已移至 {}，现在可以重新登录。如需找回账号，请将备份改回原名后重新打开。",
                     saved.display()
                 ),
-                None => "已经把读不开的账号文件挪开，现在可以重新登录了。".to_string(),
+                None => "无法读取的账号文件已移开，现在可以重新登录。".to_string(),
             });
         }
     }
@@ -1717,17 +2265,17 @@ impl App {
                 let quarantine = store::quarantine_unreadable(&path, &message);
                 self.store_warning = Some(match (&quarantine.backup, quarantine.moved) {
                     (Some(saved), true) => format!(
-                        "账号文件读不开（{}）。原件已经挪到 {}，别急着重新登录 —— 先确认那份备份还在。要找回账号，把备份改回 accounts.json 再打开。",
+                        "账号文件无法读取（{}）。原件已移至 {}，请勿急于重新登录，先确认该备份仍然存在。如需找回账号，请将备份改回 accounts.json 后重新打开。",
                         message,
                         saved.display()
                     ),
                     (Some(saved), false) => format!(
-                        "账号文件读不开（{}）。原件已备份到 {}，别急着重新登录 —— 先确认那份备份还在。",
+                        "账号文件无法读取（{}）。原件已备份至 {}，请勿急于重新登录，先确认该备份仍然存在。",
                         message,
                         saved.display()
                     ),
                     (None, _) => format!(
-                        "账号文件读不开（{}），而且备份也没成功。请手动把 {} 复制一份留着。",
+                        "账号文件无法读取（{}），且备份未能完成。请手动复制一份 {} 并妥善保存。",
                         message,
                         path.display()
                     ),
@@ -1784,7 +2332,7 @@ impl App {
                 logging::warn(format!("保存账号列表失败: {}", e));
                 // 写不进去要让人看见：多半是磁盘上那份读不开、被保护着没覆盖。
                 // 只丢进日志的话，玩家会觉得「我刚改的怎么又没了」。
-                self.store_warning = Some(format!("账号没能存下来：{}", e));
+                self.store_warning = Some(format!("账号未能保存：{}", e));
                 false
             }
         }
@@ -1794,10 +2342,10 @@ impl App {
     ///
     /// 正版和皮肤站走的是两条完全不同的路，`StoredAccount::refresh_any`
     /// 在 core 里收口了这件事；这里只负责挑线程、写回文件、清头像缓存。
-    fn start_refresh(&mut self, uuid: &str) {
+    fn start_refresh(&mut self, uuid: &str, then_load: bool) {
         let uuid = uuid.to_string();
         if self.refresh_rx.is_some() {
-            self.refresh_error = Some("上一轮刷新还没结束，等它一下。".to_string());
+            self.refresh_error = Some("上一轮刷新尚未结束，请稍候。".to_string());
             return;
         }
         let Some(target) = self
@@ -1810,11 +2358,12 @@ impl App {
             return;
         };
         if !target.can_refresh() {
-            self.refresh_error = Some("离线账号没有令牌可以续，换名字另存一份就行。".to_string());
+            self.refresh_error = Some("离线账号没有可续期的令牌，请更换名称后另存一份。".to_string());
             return;
         }
         let name = target.name.clone();
         self.refresh_error = None;
+        self.renew_then_load = then_load;
         let client_id = match auth::client_id() {
             Ok(id) => id,
             Err(e) => {
@@ -1857,32 +2406,11 @@ impl App {
         // 一直转着，玩家会以为还在试，其实线程早就结束了。
         loop {
             match rx.try_recv() {
-                Ok((uuid, result)) => match result {
-                    Ok(name) => {
-                        // 名字可能变了（皮肤站改过名），整份重读最省事。
-                        self.accounts = AccountStore::load_or_default(&store::default_path());
-                        if self.account.as_ref().map(|a| a.uuid.clone()).as_deref()
-                            == Some(uuid.as_str())
-                        {
-                            self.username = name.clone();
-                            self.settings.clamp();
-                            if let Err(e) = self.settings.save(&settings_path()) {
-                                logging::warn(format!("保存设置失败: {}", e));
-                            }
-                            if let Some(stored) =
-                                self.accounts.accounts.iter().find(|a| a.uuid == uuid)
-                            {
-                                self.account = Some(stored.to_account());
-                            }
-                        }
-                        self.refresh_error = None;
-                        logging::info(format!("已刷新账号 {}", name));
-                    }
-                    Err(e) => {
-                        logging::warn(format!("刷新账号失败：{}", e));
-                        self.refresh_error = Some(e);
-                    }
-                },
+                Ok((uuid, result)) => {
+                    // 先取走：失败时也得清掉，否则下一次手动刷新会莫名其妙多读一遍档案。
+                    let then_load = std::mem::take(&mut self.renew_then_load);
+                    self.finish_refresh(&uuid, result, then_load);
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.refresh_rx = Some(rx);
                     // 线程还活着：只有在这一刻才算「还在刷新」。
@@ -1895,6 +2423,45 @@ impl App {
         }
         // 走到这儿只有一种可能：发结果那一端没了。收手。
         self.refresh_uuid = None;
+    }
+
+    /// 一轮续期回来了：写回缓存、必要时清头像让人重取。
+    ///
+    /// `then_load` 是「玩家按这颗按钮是为了修好过期」：令牌换到新的之后，
+    /// 顺手拿新令牌把档案重读一遍，别让那句红字在原地多挂一轮。
+    fn finish_refresh(&mut self, uuid: &str, result: Result<String, String>, then_load: bool) {
+        match result {
+            Ok(name) => {
+                // 名字可能变了（皮肤站改过名），整份重读最省事。
+                self.accounts = AccountStore::load_or_default(&store::default_path());
+                if self.account.as_ref().map(|a| a.uuid.clone()).as_deref() == Some(uuid) {
+                    self.username = name.clone();
+                    self.settings.clamp();
+                    if let Err(e) = self.settings.save(&settings_path()) {
+                        logging::warn(format!("保存设置失败: {}", e));
+                    }
+                    if let Some(stored) = self.accounts.accounts.iter().find(|a| a.uuid == uuid) {
+                        self.account = Some(stored.to_account());
+                    }
+                }
+                self.refresh_error = None;
+                logging::info(format!("已刷新账号 {}", name));
+                if then_load
+                    && let Some(fresh) = self
+                        .accounts
+                        .accounts
+                        .iter()
+                        .find(|a| a.uuid == uuid)
+                        .cloned()
+                {
+                    self.wardrobe.load(&fresh);
+                }
+            }
+            Err(e) => {
+                logging::warn(format!("刷新账号失败：{}", e));
+                self.refresh_error = Some(e);
+            }
+        }
     }
 
     /// 切到另一个账号：改当前账号、改界面上的名字与登录态。
@@ -1950,12 +2517,20 @@ impl App {
             return;
         }
         self.wardrobe.forget(uuid);
+        self.offline_skin.forget(uuid);
+        self.offline_card_skin.forget(uuid);
         self.skin_tex.remove(uuid);
         self.skin_tried.remove(uuid);
         // 皮肤库是账号的附属物：账号走了，那一架贴图也就没有主人了。
         // 删失败不挡着把账号删掉 —— 账号已经没了，留个提示比回滚更实在。
         if let Err(e) = aicraft_core::skinlib::purge(uuid) {
             logging::warn(format!("{}（账号已移除，皮肤库还留在原地）", e));
+        }
+        // 离线皮肤是随账号走的附属数据：账号走了就一起清掉。
+        if let Err(e) =
+            aicraft_core::offline_skin::purge(&aicraft_core::settings::accounts_dir(), uuid)
+        {
+            logging::warn(format!("{}（账号已移除，离线皮肤还留在原地）", e));
         }
         logging::info(format!("已移除{}账号 {}", kind, name));
 
@@ -2080,7 +2655,7 @@ impl App {
             .iter()
             .any(|dir| dir.to_lowercase() == key)
         {
-            self.servers.notice = Some(("这个文件夹已经在列表里了。".to_string(), false));
+            self.servers.notice = Some(("这个文件夹已在列表中。".to_string(), false));
             return;
         }
         match aicraft_core::server::probe_any(&path) {
@@ -2105,7 +2680,7 @@ impl App {
             }
             None => {
                 // 连目录都不是（被删掉了？），说清楚就行
-                self.servers.notice = Some((format!("{} 读不了，换个文件夹吧。", picked), true));
+                self.servers.notice = Some((format!("{} 无法读取，请更换文件夹。", picked), true));
             }
         }
     }
@@ -2162,7 +2737,7 @@ impl App {
                     // 而不是等到点「启动游戏」才报「找不到运行时」。
                     match aicraft_core::java::probe_java(&path) {
                         Some(rt) => Ok(rt),
-                        None => Err(format!("这个文件不像是能用的 Java：{}", path.display())),
+                        None => Err(format!("这个文件不是可用的 Java 运行时：{}", path.display())),
                     }
                 })
             });
@@ -2201,7 +2776,7 @@ impl App {
                     // 所以顺手切过去——总比点了半天什么都没发生要好。
                     logging::info(format!("Java {} 已在列表中，切换到它", major));
                     self.java_scan.note =
-                        Some(format!("Java {}（{}）已经在列表里，已切换过去", major, version));
+                        Some(format!("Java {}（{}）已在列表中，已切换至该项", major, version));
                     let picked = std::path::PathBuf::from(&path);
                     if self.settings.java_path.as_ref() != Some(&picked) {
                         self.settings.java_path = Some(picked);
@@ -2220,7 +2795,7 @@ impl App {
             }
             Err(TryRecvError::Empty) => self.java_rx = Some(rx),
             Err(TryRecvError::Disconnected) => {
-                self.java_scan.error = Some("选择 Java 时线程意外结束".to_string());
+                self.java_scan.error = Some("选择 Java 时线程意外终止".to_string());
             }
         }
     }
@@ -2270,7 +2845,7 @@ impl App {
     /// 只重播目录列表，不动版本列表那份时间戳——两个列表在侧栏里是
     /// 两个不同的页，一处改动不该把另一页也重新演一遍。
     fn rows_changed(&mut self) {
-        self.dirs_reveal_at = Some(std::time::Instant::now());
+        self.dirs_reveal_at = Some(theme::Clock::new());
     }
 
     /// 扫描版本目录。界面上唯一碰磁盘的地方，必须快。
@@ -2315,7 +2890,7 @@ impl App {
         self.versions.sort_by_key(|entry| entry.name.to_lowercase());
         self.last_scan_ms = started.elapsed().as_millis();
         // 换了一批行，进场重播一次。刷新按钮和首次扫描都走这里。
-        self.rows_reveal_at = Some(std::time::Instant::now());
+        self.rows_reveal_at = Some(theme::Clock::new());
         if !self.versions.is_empty() {
             // 优先回到上次选中的那个版本；它被删掉了才退回第一个。
             // 每次开启动器都重置成第一个，等于让玩家每天重新点一遍。
@@ -2413,7 +2988,7 @@ impl App {
                         .show(ui, |ui| {
                             egui::Frame::NONE
                                 .fill(theme::BG_BOTTOM)
-                                .corner_radius(egui::CornerRadius::same(10))
+                                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -2529,45 +3104,6 @@ impl App {
         });
     }
 
-    /// 起一个「单个文件下载」的后台任务：进度条按字节走，能中途取消。
-    ///
-    /// 和装游戏那条路不同，这里只有一份文件，没有「第几个/共几个」可数。
-    /// 所以总量靠 Modrinth 版本条目里的 `size`；没有就退化成只报已下载多少。
-    /// 任务本身仍走 [`App::spawn_task`]，收尾（清 busy、清进度）不用另写一份。
-    fn spawn_download<F>(&mut self, label: String, size: Option<u64>, job: F)
-    where
-        F: FnOnce(&Sender<TaskMsg>, aicraft_core::modrinth::Watcher<'_>) -> Result<(), String>
-            + Send
-            + 'static,
-    {
-        let cancel = aicraft_core::cancel::CancelToken::new();
-        self.cancel_token = Some(cancel.clone());
-        self.cancel_confirm = false;
-        self.cancel_requested = false;
-        self.download_progress = Some((0, 0, 0));
-        self.download_bytes = size.filter(|goal| *goal > 0);
-        // 上一回的糊底不能接着用：那是上一屏的画面，贴上去像界面卡住了。
-        self.frost.reset();
-        self.speed_bps = 0.0;
-        self.last_tick_at = None;
-        self.last_tick_bytes = 0;
-        self.spawn_task(label, move |tx| {
-            let tx_bytes = tx.clone();
-            let report = move |bytes: u64| {
-                let _ = tx_bytes.send(TaskMsg::Progress {
-                    done: 0,
-                    total: 0,
-                    bytes,
-                });
-            };
-            let watcher = aicraft_core::modrinth::Watcher {
-                on_bytes: Some(&report),
-                cancel: Some(&cancel),
-            };
-            job(&tx, watcher)
-        });
-    }
-
     /// 打开「账户」页：默认停在微软这一分区 —— 这一页现在的职责就是登录，
     /// 已经有账号的话右上角有那颗绿按钮，直接就能开。
     fn open_account(&mut self) {
@@ -2579,12 +3115,19 @@ impl App {
         self.account_section = AccountSection::List;
         self.account_open = true;
         self.account_closing = false;
-        // 左栏这一趟从窗口左沿外面滑进来。换分区时不再重播（那是内容的事）。
-        self.account_nav_at = Some(std::time::Instant::now());
+        // 账户页整页盖住主界面：启动时那次侧栏滑入到此为止，之后回来不再重播。
+        self.side_nav.cover();
+        // 左栏从主界面导航的宽度（146）起跑，在 0.20 秒内长到本页的 178，
+        // 文字同步淡入。换分区时不再重播（那是内容的事）。
+        self.account_nav.start(
+            theme::NavShape::new(NAV_WIDTH, 0.0),
+            theme::NavShape::new(ACCOUNT_NAV_W, 1.0),
+        );
         self.start_account_anim();
     }
 
-    /// 关账户页：先让左栏滑走，滑完再真的收起来。
+    /// 关账户页：先让左栏从当前形态收到主界面导航的宽度（146）、文字淡出，
+    /// 收完再真的收起来；右栏内容跟着文字一起淡出。
     ///
     /// 顺序反了的话面板当场消失，动画连一帧都播不出来。
     fn close_account(&mut self) {
@@ -2592,50 +3135,36 @@ impl App {
             self.account_close_due = true;
             return;
         }
+        // 从这一刻的形态接着往回收：若进页时长到一半就被叫回，不会先跳回 178。
+        let from = self.account_nav.current();
         self.account_closing = true;
-        self.account_nav_at = Some(std::time::Instant::now());
-        // 这里不能再重播进场：退场时账户页还要在屏上停 0.24 秒让左栏滑走，
+        self.account_nav
+            .start(from, theme::NavShape::new(NAV_WIDTH, 0.0));
+        // 这里不能再重播进场：退场时账户页还要在屏上停 0.20 秒让左栏收窄淡出，
         // 此刻若把页头与卡片的时间戳重置，它们会原地重播一遍进场 —— 页头
-        // 从右边滑进来、卡片从下面浮上来，看起来就是返回主页时「弹了一下」。
+        // 从上面落下来、卡片从下面浮上来，看起来就是返回主页时「弹了一下」。
     }
 
-    /// 账户页左栏这一刻滑到哪了（0 = 整条藏在左沿外，1 = 站定）。
+    /// 账户页左栏这一帧的形态；退场收完时登记 `account_close_due`。
     ///
-    /// 退场时把它倒过来用：进度从 1 掉到 0，左栏就原路滑回去。
-    fn account_nav_progress(&mut self, ctx: &egui::Context) -> f32 {
-        let Some(start) = self.account_nav_at else {
-            return 1.0;
-        };
-        if !self.settings.animate_ui {
-            self.account_nav_at = None;
-            self.account_closing = false;
-            return 1.0;
+    /// 进页时宽度从 146 长到 178、文字淡入；退场时由 [`Self::close_account`] 起的
+    /// 反向 tween 把宽度收到 146、文字淡出。收完的这一帧 `account_closing`
+    /// 仍保持为真（内容按全透明画），下一帧开头才在 `logic` 里真正收起 ——
+    /// 不能当场收：此刻本帧的账户页已经画完，父 `Ui` 的光标还在底部。
+    fn account_nav_shape(&mut self, ctx: &egui::Context) -> theme::NavShape {
+        let (shape, done) = account_nav_step(
+            &mut self.account_nav,
+            self.account_closing,
+            self.settings.animate_ui,
+            ctx,
+        );
+        if done {
+            self.account_close_due = true;
+            // 这一刻已经没有动画在跑了，没人 request_repaint 的话界面会停在这儿
+            // 等鼠标动一下，账户页就一直收不起来。
+            ctx.request_repaint();
         }
-        let elapsed = start.elapsed().as_secs_f32() / theme::ACCOUNT_PAGE_SLIDE_SECS;
-        if elapsed >= 1.0 {
-            self.account_nav_at = None;
-            if self.account_closing {
-                // 左栏滑完了。这一页真要收起来，但要等到下一帧开头 ——
-                // 此刻本帧的账户页已经画完，父 Ui 的光标还在底部。
-                self.account_closing = false;
-                self.account_close_due = true;
-                // 这一帧左栏必须停在「已经完全滑出去」的位置。返回 1.0
-                // （= 站定）会让它在退场的最后一帧突然弹回原位 —— 眼睛看到的
-                // 就是点「返回」之后那一下「弹」。
-                //
-                // 还得自己把下一帧叫醒：这一刻已经没有动画在跑了，没人
-                // request_repaint 的话界面会停在这儿等鼠标动一下。
-                ctx.request_repaint();
-                return 0.0;
-            }
-            return 1.0;
-        }
-        ctx.request_repaint();
-        if self.account_closing {
-            1.0 - elapsed
-        } else {
-            elapsed
-        }
+        shape
     }
 
     /// 账户页整套进场从头播一遍：页头先滑进来，卡片再依次浮上来。
@@ -2643,9 +3172,8 @@ impl App {
     /// 进页面、换分区都走这里 —— 换分区等于换了一批内容，只重播卡片那一段
     /// 会让页头孤零零地留在原地，看着像没换过。
     fn start_account_anim(&mut self) {
-        let now = std::time::Instant::now();
-        self.account_slide_at = Some(now);
-        self.account_reveal_at = Some(now);
+        self.account_slide_at = Some(theme::Clock::new());
+        self.account_reveal_at = Some(theme::Clock::new());
     }
 
     /// 确保登录状态对象在（账号窗口里点「登录」时用）。客户端 ID 用内置常量。
@@ -2722,7 +3250,7 @@ impl App {
             let _ = tx.send(LoginMsg::BrowserUrl(url.clone()));
             if let Err(e) = msa::open_browser(&url) {
                 let _ = tx.send(LoginMsg::Status(format!(
-                    "自动打开浏览器失败：{}。请手动复制上面的链接。",
+                    "自动打开浏览器失败：{}。请手动复制上方链接。",
                     e
                 )));
             }
@@ -2783,14 +3311,14 @@ impl App {
                         login.device_code = Some((uri, code));
                         login.device_message = message;
                         login.status = if login.device_opened {
-                            "浏览器已打开，等你在里面确认…".to_string()
+                            "浏览器已打开，请在页面中确认…".to_string()
                         } else {
-                            "等你在浏览器里完成授权…".to_string()
+                            "请在浏览器中完成授权…".to_string()
                         };
                     }
                     LoginMsg::BrowserUrl(url) => {
                         login.browser_url = Some(url);
-                        login.status = "等你在浏览器里完成授权…".to_string();
+                        login.status = "请在浏览器中完成授权…".to_string();
                     }
                     LoginMsg::Status(text) => login.status = text,
                     LoginMsg::Phase(phase) => {
@@ -2847,10 +3375,10 @@ impl App {
         let mut action: Option<AccountAction> = None;
         let mut copy: Option<String> = None;
 
-        // 页头先滑进来，卡片等它落位之后再依次浮上来 —— 和版本列表、
+        // 页头先落位，卡片等它到位之后再依次浮上来 —— 和版本列表、
         // 目录列表用的是同一套节奏，换页时整块界面的呼吸才对得上。
         let head = theme::head_elapsed(&mut self.account_slide_at, self.settings.animate_ui, ui.ctx());
-        let slide = theme::slide_progress(head, 0.0, theme::TITLE_SLIDE_SECS);
+        let drop = theme::drop_progress(head);
         let reveal = theme::row_reveal_elapsed(
             &mut self.account_reveal_at,
             self.settings.animate_ui,
@@ -2858,39 +3386,30 @@ impl App {
             theme::ROW_REVEAL_DELAY,
         );
 
-        // 整页先铺一层正文底色：左栏滑出去的瞬间，它原来占的那一条会露出来，
-        // 底下若还是主界面，看着就像页面上破了个洞。
+        // 整页先铺一层正文底色：左栏收窄、退场淡出的那几帧，栏外露出的地方
+        // 若还是底下那块界面，看着就像页面上破了个洞。
         //
         // 用 available_rect 而不是 max_rect：max_rect 是整块窗口，连标题栏
         // 一起盖住，顶上那条牌子和窗口按钮会凭空消失。
         let page_rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(page_rect, 0.0, theme::bg_bottom());
 
-        // 左栏不再交给 Panel：Panel 一摆好位置就定死了，没地方塞位移。
-        // 这里自己开一块，整条按进度往左挪（进页面时从外面滑进来，
-        // 点「返回」时原路滑出去），挪出去的那截由裁剪框切掉。
-        let nav_progress = self.account_nav_progress(ui.ctx());
-        let nav_offset = theme::account_nav_offset(nav_progress, ACCOUNT_NAV_W);
-        // 退场时整页跟着左栏一起淡出。只让左栏滑走、正文原地杵着的话，
-        // 左栏滑完那一下整块内容凭空消失，看着就是「弹」了一下。
-        // 底色在上面已经按不透明画过了，这一句只管后面的内容。
-        if self.account_closing {
-            ui.set_opacity(nav_progress);
-        }
+        // 左栏不交给 Panel：它的宽度每帧都可能不同（进页 146→178、退场 178→146），
+        // 这里按这一帧的宽度先占出一条，底板与内容的淡入淡出交给 `account_page_nav`。
+        let nav_shape = self.account_nav_shape(ui.ctx());
 
-        // 左右两块之间不留 item_spacing：左栏挪动时那一线空隙也会跟着抖。
+        // 左右两块之间不留 item_spacing：左栏换宽度时那一线空隙也会跟着抖。
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.horizontal_top(|ui| {
             let (bar, _) = ui.allocate_exact_size(
-                Vec2::new(ACCOUNT_NAV_W, ui.available_height()),
+                Vec2::new(nav_shape.width, ui.available_height()),
                 egui::Sense::hover(),
             );
-            theme::account_page_nav(ui, bar, nav_offset, |ui| {
+            theme::account_page_nav(ui, bar, nav_shape.content_alpha, |ui| {
                 if ui
                     .add(egui::Button::new(
                         RichText::new("‹ 返回").size(12.5).color(theme::TEXT_WEAK),
                     ))
-                    .on_hover_text("回到主界面")
                     .clicked()
                 {
                     aicraft_core::audit::action("账户：返回主界面");
@@ -2945,9 +3464,14 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(22, 20)),
             )
             .show(ui, |ui| {
+                // 退场时右栏跟着左栏文字一起淡出：底色已经在上面按不透明铺过，
+                // 这一句只管右栏内容（左栏底板自己保持实心，只淡内容，见 `account_page_nav`）。
+                if self.account_closing {
+                    ui.set_opacity(nav_shape.content_alpha);
+                }
                 match self.account_section {
                     AccountSection::List => {
-                        theme::title_slide(ui, slide, |ui| {
+                        theme::title_drop(ui, drop, |ui| {
                             ui.label(RichText::new("已保存账户").size(17.0).strong());
                             if let Some(err) = self.refresh_error.clone() {
                                 ui.add_space(6.0);
@@ -2973,11 +3497,11 @@ impl App {
                             theme::reveal_row(ui, 0, reveal, |ui| {
                                 theme::card().show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.label(RichText::new("还没有账号").size(13.0).strong());
+                                    ui.label(RichText::new("暂无账号").size(13.0).strong());
                                     ui.add_space(4.0);
                                     ui.label(
                                         RichText::new(
-                                            "左边「离线账户」起个名字就能玩；有微软或皮肤站账号的话，那边也能登录。",
+                                            "在左侧「离线账户」中输入名称即可开始游戏；如有微软或皮肤站账号，也可在该页登录。",
                                         )
                                         .size(11.0)
                                         .color(theme::TEXT_WEAK),
@@ -2996,6 +3520,9 @@ impl App {
                                 .collect();
                             let current_uuid = self.account.as_ref().map(|a| a.uuid.clone());
                             let ctx = ui.ctx().clone();
+                            // 离线卡片展开区内嵌的皮肤面板按磁盘上的配置回填，
+                            // 与「离线账户」页的面板是同一个目录、不同的面板实例。
+                            let offline_skin_dir = aicraft_core::settings::accounts_dir();
                             // 卡片上按下的每一颗按钮都先记下来，出了滚动区再动
                             // self —— 闭包里拿不到第二份可变的 self。
                             let mut wanted: Vec<(wardrobe::Action, StoredAccount)> = Vec::new();
@@ -3031,6 +3558,10 @@ impl App {
                                                     offline: account.offline,
                                                 },
                                                 busy,
+                                                Some((
+                                                    &mut self.offline_card_skin,
+                                                    offline_skin_dir.as_path(),
+                                                )),
                                             )
                                         });
                                         if let Some(picked) = picked {
@@ -3076,7 +3607,13 @@ impl App {
                                         self.pick_skin_for(&account);
                                     }
                                     wardrobe::Action::Retry => {
+                                        // 只重读：没有令牌可续的账号，能做的就这一件。
                                         self.wardrobe.load(&account);
+                                    }
+                                    wardrobe::Action::RenewAndLoad => {
+                                        // 令牌过期了：同一份旧令牌再送一遍没用，
+                                        // 先换一张新的，换到了再拿它重读档案。
+                                        self.start_refresh(&uuid, true);
                                     }
                                     wardrobe::Action::ResetSkin => {
                                         aicraft_core::audit::action(format!(
@@ -3100,7 +3637,7 @@ impl App {
                                                     account.name
                                                 ));
                                                 self.wardrobe.room(&uuid).note = Some((
-                                                    "已经存进皮肤库了，点一下就能换回来。"
+                                                    "已存入皮肤库，点击即可换回。"
                                                         .to_string(),
                                                     false,
                                                 ));
@@ -3130,12 +3667,17 @@ impl App {
                                             self.wardrobe.room(&uuid).note = Some((e, true));
                                         }
                                     }
+                                    wardrobe::Action::OfflineSkin(outcome) => {
+                                        // 卡片展开区内嵌的离线皮肤面板：结果落回卡片
+                                        // 专用的面板实例，草稿与「离线账户」页互不串台。
+                                        self.apply_offline_skin_outcome(Some(outcome), &ctx, true);
+                                    }
                                 }
                             }
                         }
                     }
                     AccountSection::Offline => {
-                        theme::title_slide(ui, slide, |ui| {
+                        theme::title_drop(ui, drop, |ui| {
                             ui.label(RichText::new("离线账户").size(17.0).strong());
                         });
                         ui.add_space(12.0);
@@ -3147,7 +3689,7 @@ impl App {
                                 ui.add_space(4.0);
                                 let mut resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.account_draft)
-                                        .hint_text("起个名字，进游戏就用它")
+                                        .hint_text("输入玩家名，游戏中将使用此名称")
                                         .desired_width(f32::INFINITY),
                                 );
                                 theme::input_menu(&mut resp, &mut self.account_draft, false);
@@ -3172,13 +3714,13 @@ impl App {
                                 {
                                     // 现在用的就是这个离线名字：不用再点一次。
                                     ui.label(
-                                        RichText::new("正在用这个名字，启动游戏就以它进游戏。")
+                                        RichText::new("当前使用此名称，启动游戏时将以此身份进入。")
                                             .size(11.0)
                                             .color(theme::accent_strong()),
                                     );
                                 } else {
                                     ui.label(
-                                        RichText::new("点「使用」之后，启动游戏就以这个名字进去。")
+                                        RichText::new("点击「使用」后，启动游戏时将以此名称进入。")
                                             .size(11.0)
                                             .color(theme::TEXT_FAINT),
                                     );
@@ -3197,9 +3739,38 @@ impl App {
                                 }
                             });
                         });
+                        ui.add_space(12.0);
+
+                        // 离线皮肤：来源、预览与保存。面板按草稿里的玩家名派生
+                        // 离线 UUID，和点「使用」后落盘的账号是同一个。
+                        let accounts_dir = aicraft_core::settings::accounts_dir();
+                        let target = {
+                            let name = self.account_draft.trim();
+                            if name.is_empty() {
+                                None
+                            } else {
+                                Some((aicraft_core::launch::offline_uuid(name), name.to_string()))
+                            }
+                        };
+                        let ctx = ui.ctx().clone();
+                        let mut offline_outcome: Option<offline_skin_ui::Outcome> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("offline-skin-scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                theme::reveal_row(ui, 1, reveal, |ui| {
+                                    offline_outcome = self.offline_skin.ui(
+                                        ui,
+                                        &ctx,
+                                        &accounts_dir,
+                                        target.as_ref().map(|(u, n)| (u.as_str(), n.as_str())),
+                                    );
+                                });
+                            });
+                        self.apply_offline_skin_outcome(offline_outcome, &ctx, false);
                     }
                     AccountSection::ThirdParty => {
-                        theme::title_slide(ui, slide, |ui| {
+                        theme::title_drop(ui, drop, |ui| {
                             ui.label(RichText::new("第三方登录").size(17.0).strong());
                         });
                         ui.add_space(12.0);
@@ -3222,7 +3793,7 @@ impl App {
                                             .color(theme::TEXT),
                                         );
                                         ui.label(
-                                            RichText::new("这次会用它启动")
+                                            RichText::new("本次将使用它启动")
                                                 .size(11.0)
                                                 .color(theme::TEXT_FAINT),
                                         );
@@ -3270,7 +3841,7 @@ impl App {
                                 let mut resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.third_pass)
                                         .password(true)
-                                        .hint_text("只用于这一次登录，不会存下来")
+                                        .hint_text("仅用于本次登录，不会保存")
                                         .desired_width(f32::INFINITY),
                                 );
                                 // 密码框不给剪切/复制，和 egui 自己按键处理时的做法一致。
@@ -3296,7 +3867,7 @@ impl App {
                         });
                     }
                     AccountSection::Official => {
-                        theme::title_slide(ui, slide, |ui| {
+                        theme::title_drop(ui, drop, |ui| {
                             ui.label(RichText::new("微软账户").size(17.0).strong());
                         });
                         ui.add_space(12.0);
@@ -3309,7 +3880,7 @@ impl App {
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new(format!(
-                                    "现在用的是第三方账号（{}）。登录正版只是把它留在列表里、切过去，随时能切回来。",
+                                    "当前使用的是第三方账号（{}）。登录正版仅将其保存在列表中并切换过去，可随时切回。",
                                     root
                                 ))
                                 .size(11.0)
@@ -3389,7 +3960,7 @@ impl App {
                                                         }
                                                         if login.device_copied {
                                                             ui.label(
-                                                                RichText::new("已复制，直接粘贴")
+                                                                RichText::new("已复制，可直接粘贴")
                                                                     .size(10.5)
                                                                     .color(theme::TEXT_FAINT),
                                                             );
@@ -3407,7 +3978,7 @@ impl App {
                                         }
                                     }
                                     if login.browser_url.is_some()
-                                        && ui.link("浏览器未自动打开，点此重新打开").clicked()
+                                        && ui.link("浏览器未自动打开，点击此处重新打开").clicked()
                                     {
                                         action = Some(AccountAction::ReopenBrowser);
                                     }
@@ -3483,7 +4054,7 @@ impl App {
                 }
             }
             Some(AccountAction::Refresh(uuid)) => {
-                self.start_refresh(&uuid);
+                self.start_refresh(&uuid, false);
             }
             Some(AccountAction::SaveName) => {
                 let name = self.account_draft.trim().to_string();
@@ -3572,7 +4143,7 @@ impl App {
                 }
             }
             Some(AccountAction::Close) => {
-                // 左栏先滑出去，滑完才真的收起来（滑出途中这一页还画着）。
+                // 左栏先收到 146、文字淡出，收完才真的收起来（退场途中这一页还画着）。
                 self.close_account();
             }
             None => {}
@@ -3709,7 +4280,7 @@ impl App {
             Ok(None) => return,
             Err(e) => {
                 logging::warn(format!("打开背景图选择框失败：{}", e));
-                self.wallpaper_note = Some(format!("打不开选择框：{}", e));
+                self.wallpaper_note = Some(format!("无法打开选择框：{}", e));
                 return;
             }
         };
@@ -3718,12 +4289,12 @@ impl App {
             && let Err(e) = std::fs::create_dir_all(parent)
         {
             logging::warn(format!("建数据目录失败：{}", e));
-            self.wallpaper_note = Some(format!("存不进数据目录：{}", e));
+            self.wallpaper_note = Some(format!("无法写入数据目录：{}", e));
             return;
         }
         if let Err(e) = std::fs::copy(&picked, &target) {
             logging::warn(format!("拷贝背景图失败：{}", e));
-            self.wallpaper_note = Some(format!("这张图拷不过来：{}", e));
+            self.wallpaper_note = Some(format!("无法复制这张图片：{}", e));
             return;
         }
         let name = picked
@@ -3810,7 +4381,7 @@ impl App {
                 if self.export_pack.take().is_some()
                     && let Some(state) = self.manage.as_mut() {
                     state.exporting = None;
-                    state.export_notice = Some((format!("导出失败: {}", message), false));
+                    state.export_notice = Some((format!("导出失败：{}", message), false));
                 }
                 logging::warn(format!("保存对话框失败: {}", message));
             }
@@ -3839,7 +4410,7 @@ impl App {
         let instance = state.version.clone();
         if let Some(state) = self.manage.as_mut() {
             state.export = None;
-            state.exporting = Some("选个地方存…".to_string());
+            state.exporting = Some("请选择保存位置…".to_string());
             state.export_notice = None;
         }
 
@@ -3982,7 +4553,7 @@ impl App {
             let picked = self.selected_timeout();
             let current = picked
                 .map(|i| self.versions[i].name.clone())
-                .unwrap_or_else(|| "（还没有选择版本）".to_string());
+                .unwrap_or_else(|| "（尚未选择版本）".to_string());
 
             // 卡片是**一条定高的横条**：高度始终等于 VERSION_CARD_HEIGHT，
             // 只有宽度跟着名字走。
@@ -4052,7 +4623,6 @@ impl App {
                     aicraft_core::audit::action(format!("首页：打开 {} 的管理页", name));
                     self.open_manage_from(&name, true);
                 }
-                gear.on_hover_text("管理这个版本");
             }
 
             // 名字横向居中，纵向**在标签下方那块剩余空间里居中**。
@@ -4165,7 +4735,7 @@ impl App {
                 egui::Frame::NONE
                     .fill(theme::card_fill())
                     .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(egui::CornerRadius::same(10))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
                     .inner_margin(egui::Margin::symmetric(8, 8))
                     .shadow(egui::epaint::Shadow {
                         offset: [0, 2],
@@ -4184,7 +4754,7 @@ impl App {
                         ui.add_space(4.0);
                         if self.versions.is_empty() {
                             ui.label(
-                                RichText::new("这个目录里还没有版本")
+                                RichText::new("这个目录中暂无版本")
                                     .size(12.0)
                                     .color(theme::TEXT_WEAK),
                             );
@@ -4192,6 +4762,8 @@ impl App {
                         }
                         // 循环里正借着 self.versions，不能顺手改 self 的别的字段，
                         // 先记下点的是第几行，退出闭包再统一处理。
+                        // 浮层右侧只有 8px 内边距，条子外展会越出卡片边框；这里保持内展。
+                        ui.spacing_mut().scroll.bar_outer_margin = 0.0;
                         egui::ScrollArea::vertical()
                             .id_salt("home-version-menu")
                             .max_height(280.0)
@@ -4242,15 +4814,19 @@ impl App {
 
     /// 版本页：本地列表 + 选中详情 + 校验 / 补全 / 删除。
     fn versions_page(&mut self, ui: &mut egui::Ui, busy: bool) {
-        // 标题行从右侧滑进来；下面列表的逐行进场由 reveal_row 各自管。
-        let head = theme::head_elapsed(&mut self.title_slide_at, self.settings.animate_ui, ui.ctx());
-        let slide = theme::slide_progress(head, 0.0, theme::TITLE_SLIDE_SECS);
-        theme::title_slide(ui, slide, |ui| {
+        // 页头整张卡片从上往下落；下面列表的逐行进场由 reveal_row 各自管。
+        let head = theme::head_elapsed(&mut self.head_drop_at, self.settings.animate_ui, ui.ctx());
+        // 标题行和下面那一列版本行是同一页的开头，包进同一套卡片里，
+        // 才不会像一行字浮在页面底色上。卡片自带一圈 16px 内边距，
+        // 行尾那句「N 个 · M ms」于是和版本行的正文落在同一条左边线上。
+        //
+        // 落位动画包在卡片这一层，不包在字上：卡和字同一条位移，
+        // 读起来才是「一张卡带着上面的字落下来」。
+        theme::card_drop(ui, theme::drop_progress(head), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("版本列表").size(17.0).strong());
                 ui.add_space(4.0);
                 if theme::refresh_button(ui, !busy)
-                    .on_hover_text("点击刷新列表")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
@@ -4274,13 +4850,13 @@ impl App {
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("这个游戏目录里没有找到版本")
+                    RichText::new("这个游戏目录中未找到版本")
                         .size(13.0)
                         .color(theme::TEXT_WEAK),
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("点左边「版本管理 → 下载版本」装一个，或者去「版本管理 → 目录列表」换个游戏目录。")
+                    RichText::new("请在左侧「版本管理 → 下载版本」中安装一个版本，或前往「版本管理 → 目录列表」更换游戏目录。")
                         .size(11.5)
                         .color(theme::TEXT_WEAK),
                 );
@@ -4301,6 +4877,7 @@ impl App {
         let mut managing: Option<usize> = None;
         let mut deleting: Option<usize> = None;
         let page_rect = ui.available_rect_before_wrap();
+        theme::scroll_outside(ui);
         let list_out = egui::ScrollArea::vertical()
             .id_salt("versions-page-list")
             .auto_shrink([false, false])
@@ -4343,8 +4920,7 @@ impl App {
                             theme::NavGlyph::Settings,
                             !busy,
                             false,
-                        )
-                        .on_hover_text("管理");
+                        );
                         let delete = theme::row_icon_button(
                             ui,
                             delete_rect,
@@ -4352,8 +4928,7 @@ impl App {
                             theme::NavGlyph::Trash,
                             !busy,
                             true,
-                        )
-                        .on_hover_text("删除版本");
+                        );
                         (row.clicked(), manage.clicked(), delete.clicked())
                     });
                     if row {
@@ -4519,7 +5094,7 @@ impl App {
                 {
                     self.servers.managing = None;
                 }
-                self.servers.notice = Some(("已从列表移除，磁盘上的文件没动。".to_string(), false));
+                self.servers.notice = Some(("已从列表中移除，磁盘上的文件未作改动。".to_string(), false));
             }
             Action::LoadLoaders { core, mc_version } => {
                 aicraft_core::audit::action(format!(
@@ -4724,7 +5299,7 @@ impl App {
                     .and_then(|env| env.python.as_ref())
                     .map(|python| python.path.clone());
                 let Some(python) = python else {
-                    self.servers.notice = Some(("先把 MCDR 环境备齐".to_string(), true));
+                    self.servers.notice = Some(("请先准备好 MCDR 环境".to_string(), true));
                     return;
                 };
                 let memory = self.settings.memory_mb();
@@ -4885,9 +5460,9 @@ impl App {
                             }
                             .unwrap_or_default();
                             let text = if current == latest {
-                                format!("MCDReforged {} 就是最新的", latest)
+                                format!("MCDReforged {} 已是最新版本", latest)
                             } else {
-                                format!("新版是 {}（这里是 {}）", latest, current)
+                                format!("最新版本为 {}（当前为 {}）", latest, current)
                             };
                             logging::info(&text);
                             self.servers.notice = Some((text, false));
@@ -4902,7 +5477,7 @@ impl App {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if self.servers.installing.is_some() {
-                        self.servers.failed("安装线程意外结束了".to_string());
+                        self.servers.failed("安装线程意外终止".to_string());
                     }
                     keep = false;
                     break;
@@ -4929,20 +5504,26 @@ impl App {
 
         if self.fade_mark != self.page {
             self.fade_mark = self.page;
-            self.fade_start = Some(std::time::Instant::now());
             self.fade_whole = false;
-            // 换到一页就等于换了一批内容：标题滑入与列表的逐行进场一起重播。
-            let now = std::time::Instant::now();
-            self.rows_reveal_at = Some(now);
-            self.dirs_reveal_at = Some(now);
-            self.title_slide_at = Some(now);
-            // 下载版本页的清单也要跟着重播：它自己那份时间戳平时停在 None
-            // （上一批早播完了），不重设的话换页回来会直接跳出来。
-            self.version_mgr.reveal_at = Some(now);
+            // 换到一页就等于换了一批内容：淡入、页头落位与列表的逐行进场
+            // 一起重播。下载版本页的清单也在这个函数里 —— 它自己那份时间戳
+            // 平时停在 None（上一批早播完了），不重设的话换页回来会直接跳出来。
+            restart_entrance(
+                &mut self.fade_start,
+                &mut self.head_drop_at,
+                &mut self.rows_reveal_at,
+                &mut self.dirs_reveal_at,
+                &mut self.settings_reveal_at,
+                &mut self.personalize_reveal_at,
+                &mut self.version_mgr.reveal_at,
+            );
         }
 
-        let start = self.fade_start?;
-        let elapsed = start.elapsed().as_secs_f32();
+        // `Clock` 是 Copy 的：先取出来推进一格再放回去，省得为一个字段
+        // 借住整个 `self`。
+        let mut start = self.fade_start?;
+        let elapsed = start.tick(ctx);
+        self.fade_start = Some(start);
         if elapsed >= PAGE_FADE_SECS {
             self.fade_start = None;
             self.fade_whole = false;
@@ -4992,20 +5573,29 @@ impl App {
     fn personalize_page(&mut self, ui: &mut egui::Ui, _busy: bool) {
         let before = self.settings.clone();
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("个性化").size(17.0).strong());
+        // 和设置页同一套：页头先落位，三节再按队列浮上来。
+        let head = theme::head_elapsed(&mut self.head_drop_at, self.settings.animate_ui, ui.ctx());
+        theme::title_drop(ui, theme::drop_progress(head), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("个性化").size(17.0).strong());
+            });
         });
         ui.add_space(8.0);
 
         // 和设置页同一套宽度算法：右让 24px，滚动条才不压着卡片边。
         let card_width = (ui.available_width() - 32.0 - 24.0).max(320.0);
+        let reveal = theme::row_reveal_elapsed(
+            &mut self.personalize_reveal_at,
+            self.settings.animate_ui,
+            ui.ctx(),
+            theme::ROW_REVEAL_DELAY,
+        );
 
         egui::ScrollArea::vertical()
             .id_salt("personalize-page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                settings::section(ui, "界面动画");
-                theme::card().show(ui, |ui| {
+                settings::section_card(ui, 0, reveal, "界面动画", |ui| {
                     ui.set_width(card_width);
                     if theme::switch(ui, "界面切换时播放过渡动画", self.settings.animate_ui, true)
                         .clicked()
@@ -5015,7 +5605,7 @@ impl App {
                         theme::set_animations(self.settings.animate_ui);
                         // 刚打开就当场播一次，不用再换一页才知道效果。
                         self.fade_start = if self.settings.animate_ui {
-                            Some(std::time::Instant::now())
+                            Some(theme::Clock::new())
                         } else {
                             None
                         };
@@ -5031,8 +5621,7 @@ impl App {
                 });
 
                 ui.add_space(6.0);
-                settings::section(ui, "背景图与透明度");
-                theme::card().show(ui, |ui| {
+                settings::section_card(ui, 1, reveal, "背景图与透明度", |ui| {
                     ui.set_width(card_width);
                     self.wallpaper_card(ui);
                     settings::divider(ui);
@@ -5042,8 +5631,7 @@ impl App {
                 });
 
                 ui.add_space(6.0);
-                settings::section(ui, "界面主题色");
-                theme::card().show(ui, |ui| {
+                settings::section_card(ui, 2, reveal, "界面主题色", |ui| {
                     ui.set_width(card_width);
                     // 记下「点的是哪个颜色、点在哪儿」：颜色要换，起点要用它当水花的圆心。
                     let mut picked: Option<(aicraft_core::settings::ThemeColor, egui::Pos2)> = None;
@@ -5069,7 +5657,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
-                            "当前：{}。取自游戏里的十六种染料色，改的是按钮、选中项与强调文字的颜色。",
+                            "当前：{}。取自游戏中的十六种染料色，用于按钮、选中项与强调文字的颜色。",
                             self.settings.theme_color.label()
                         ))
                         .size(10.5)
@@ -5125,7 +5713,7 @@ impl App {
             let name = self.settings.background_image.trim();
             if name.is_empty() {
                 ui.label(
-                    RichText::new("没有背景图，整块界面回到不透明的浅色底。")
+                    RichText::new("未设置背景图，界面使用不透明的浅色底。")
                         .size(10.5)
                         .color(theme::TEXT_WEAK),
                 );
@@ -5188,21 +5776,33 @@ impl App {
     fn settings_page(&mut self, ui: &mut egui::Ui, busy: bool) {
         let before = self.settings.clone();
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("设置").size(17.0).strong());
-            ui.add_space(4.0);
-            // 和「下载版本」页的刷新键长得一样、位置也一样：标题右边那个小图标。
-            // 恢复默认会丢掉一整套偏好，所以点它不是立刻生效，而是先问一句。
-            if theme::reset_button(ui, !busy)
-                .on_hover_text("恢复默认设置")
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                self.reset_confirm = true;
-            }
+        // 页头先从上往下落，各小节等它落位之后再依次浮上来 —— 和版本管理、
+        // 资源下载是同一条时间轴（同一个 0.20 秒落位、同一个 0.30 秒进场、
+        // 同一个 0.04 秒错峰）。少了这一层，这两页只有整块淡入，一眼就看得出
+        // 和别的页面不是一个风格。
+        let head = theme::head_elapsed(&mut self.head_drop_at, self.settings.animate_ui, ui.ctx());
+        theme::title_drop(ui, theme::drop_progress(head), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("设置").size(17.0).strong());
+                ui.add_space(4.0);
+                // 和「下载版本」页的刷新键长得一样、位置也一样：标题右边那个小图标。
+                // 恢复默认会丢掉一整套偏好，所以点它不是立刻生效，而是先问一句。
+                if theme::reset_button(ui, !busy)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.reset_confirm = true;
+                }
+            });
         });
         ui.add_space(8.0);
 
+        let reveal = theme::row_reveal_elapsed(
+            &mut self.settings_reveal_at,
+            self.settings.animate_ui,
+            ui.ctx(),
+            theme::ROW_REVEAL_DELAY,
+        );
         let action = {
             // 按「显示」那一档筛过再交给设置页：`entries` 的 `min` 是
             // 「至少这么严重」，选「错误」就只剩错误行，选「详细」才是全部。
@@ -5218,6 +5818,7 @@ impl App {
                         &entries,
                         &mut self.java_scan,
                         busy,
+                        reveal,
                     )
                 })
                 .inner
@@ -5253,8 +5854,7 @@ impl App {
         let current = self.game_dir.clone();
         let extra = self.settings.game_dirs.clone();
         let show_official = !self.settings.hide_official_dir;
-        let head = theme::head_elapsed(&mut self.title_slide_at, self.settings.animate_ui, ui.ctx());
-        let slide = theme::slide_progress(head, 0.0, theme::TITLE_SLIDE_SECS);
+        let head = theme::head_elapsed(&mut self.head_drop_at, self.settings.animate_ui, ui.ctx());
         // 各行等标题落位之后再依次浮上来，和版本列表、下载版本用的是同一套节奏。
         let elapsed = theme::row_reveal_elapsed(
             &mut self.dirs_reveal_at,
@@ -5262,7 +5862,15 @@ impl App {
             ui.ctx(),
             theme::ROW_REVEAL_DELAY,
         );
-        let action = dirs::page(ui, &current, &extra, show_official, busy, slide, elapsed);
+        let action = dirs::page(
+            ui,
+            &current,
+            &extra,
+            show_official,
+            busy,
+            theme::drop_progress(head),
+            elapsed,
+        );
 
         if let Some(action) = &action {
             aicraft_core::audit::action(action.describe());
@@ -5326,7 +5934,7 @@ impl App {
 
         // 标题和筛选永远都在：哪怕是选加载器那一步，玩家也该看得见
         // 自己挑的是哪个版本、还能换个关键词找别的。
-        let head = theme::head_elapsed(&mut self.title_slide_at, self.settings.animate_ui, ui.ctx());
+        let head = theme::head_elapsed(&mut self.head_drop_at, self.settings.animate_ui, ui.ctx());
         let mut action = versions::header(ui, &mut self.version_mgr, busy_arg, head);
 
         // 第二步（选加载器）整块顶掉版本清单。不是接在清单底下——那样两边
@@ -5397,7 +6005,7 @@ impl App {
                     logging::warn(format!("读皮肤图失败：{}", e));
                     self.wardrobe
                         .room(&account.uuid)
-                        .note = Some((format!("读不了这张图：{}", e), true));
+                        .note = Some((format!("无法读取这张图片：{}", e), true));
                 }
             },
             Ok(None) => {}
@@ -5405,7 +6013,7 @@ impl App {
                 logging::warn(format!("打开皮肤选择框失败：{}", e));
                 self.wardrobe
                     .room(&account.uuid)
-                    .note = Some((format!("打不开选择框：{}", e), true));
+                    .note = Some((format!("无法打开选择框：{}", e), true));
             }
         }
     }
@@ -5441,6 +6049,58 @@ impl App {
             Ok(None) => {}
             Err(e) => {
                 logging::warn(format!("打开皮肤选择框失败：{}", e));
+            }
+        }
+    }
+
+    /// 处理离线皮肤面板这一帧的结果。`inline` 为真时是「已保存账户」页离线卡片
+    /// 展开区里内嵌的面板，否则是「离线账户」页的独立面板；两处各用一个
+    /// `Panel` 实例，草稿互不串台。保存成功都清掉该 UUID 的头像缓存，让卡片头
+    /// 与账号列表下一帧按新贴图重画。
+    fn apply_offline_skin_outcome(
+        &mut self,
+        outcome: Option<offline_skin_ui::Outcome>,
+        ctx: &egui::Context,
+        inline: bool,
+    ) {
+        match outcome {
+            Some(offline_skin_ui::Outcome::PickImage) => self.pick_offline_skin(ctx, inline),
+            Some(offline_skin_ui::Outcome::Saved(uuid)) => {
+                aicraft_core::audit::action("账户：保存离线皮肤");
+                logging::info(format!("离线皮肤已保存（{}）", uuid));
+                self.skin_tex.remove(&uuid);
+                self.skin_tried.remove(&uuid);
+            }
+            None => {}
+        }
+    }
+
+    /// 给离线皮肤面板挑一张本地 PNG。挑完只放进草稿，点「保存皮肤」才落盘。
+    /// `inline` 决定喂回哪个面板：卡片展开区专用的实例，还是「离线账户」页的实例。
+    fn pick_offline_skin(&mut self, _ctx: &egui::Context, inline: bool) {
+        let start = PathBuf::from(&self.game_dir);
+        let start = if start.is_dir() {
+            start
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        let panel = if inline {
+            &mut self.offline_card_skin
+        } else {
+            &mut self.offline_skin
+        };
+        match pick_skin_blocking(&start) {
+            Ok(Some(path)) => match std::fs::read(&path) {
+                Ok(bytes) => panel.set_custom(&path, bytes),
+                Err(e) => {
+                    logging::warn(format!("读离线皮肤图失败：{}", e));
+                    panel.set_error(format!("无法读取这张图片：{}", e));
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                logging::warn(format!("打开皮肤选择框失败：{}", e));
+                panel.set_error(format!("无法打开选择框：{}", e));
             }
         }
     }
@@ -5536,25 +6196,39 @@ impl App {
             return;
         }
         let game_dir = PathBuf::from(&self.game_dir);
-        let (window_width, window_height) = window_size(&self.settings);
-        if is_fullscreen(&self.settings) {
+        let own = aicraft_core::instancecfg::load(&game_dir, &entry.name);
+        let (window_width, window_height) = window_size_for(&own, &self.settings);
+        let fullscreen = is_fullscreen_for(&own, &self.settings);
+        if fullscreen {
             logging::info("游戏窗口：全屏");
         } else if let (Some(width), Some(height)) = (window_width, window_height) {
             // 「最大化」是拿屏幕工作区尺寸冒充的窗口大小，量歪了会开出一个
             // 比桌面还大的窗口 —— 记一行，出问题时能对上号。
             logging::info(format!("游戏窗口：{} × {}", width, height));
         }
-        let own = aicraft_core::instancecfg::load(&game_dir, &entry.name);
         let (max_memory_mb, extra_jvm_args, java_path) =
             launch_config_for(&own, &self.settings);
         if !own.follow_global {
+            // 日志要能对上「界面上写的是什么、实际传了什么」，所以窗口报的是
+            // 算完的尺寸（最大化已经把工作区量进去了），调优报的是开关状态。
+            let window = match (fullscreen, window_width, window_height) {
+                (true, _, _) => "全屏".to_string(),
+                (false, Some(width), Some(height)) => format!("{} × {}", width, height),
+                (false, _, _) => "自动".to_string(),
+            };
             logging::info(format!(
-                "{} 用的是它自己的游戏设置：内存 {} MiB，Java {}",
+                "{} 使用独立的游戏设置：内存 {} MiB，窗口 {}，Java {}，JVM 调优{}",
                 entry.name,
                 max_memory_mb,
+                window,
                 match &java_path {
                     Some(path) => path.display().to_string(),
                     None => "自动选择".to_string(),
+                },
+                if tune_jvm_for(&own, &self.settings) {
+                    "开启"
+                } else {
+                    "关闭"
                 }
             ));
         }
@@ -5576,10 +6250,12 @@ impl App {
                 .collect(),
             window_width,
             window_height,
-            fullscreen: is_fullscreen(&self.settings),
+            fullscreen,
+            // 实例级显卡偏好待定（注册表按 exe 而非实例记录，两份实例会互相覆盖），
+            // 这一项继续听全局。
             high_performance_gpu: self.settings.high_performance_gpu,
             allow_java_mismatch,
-            tune_jvm: self.settings.tune_jvm,
+            tune_jvm: tune_jvm_for(&own, &self.settings),
         };
         let current = self.account.clone();
         let fallback_name = self.username.clone();
@@ -5604,7 +6280,7 @@ impl App {
                 // 这个版本以前是共享的。隔离之后它看不到根目录的存档——
                 // 东西没被删，只是换了个地方找，得说一声。
                 logging::info(format!(
-                    "{} 这次按隔离模式启动：以前共享的存档还在 {}/saves 里，需要的话手动搬进 versions/{}/",
+                    "{} 本次按隔离模式启动：原先共享的存档仍位于 {}/saves，如需使用请手动移入 versions/{}/",
                     entry.name,
                     game_dir.display(),
                     entry.name
@@ -5680,7 +6356,7 @@ impl App {
             return false;
         };
         logging::warn(format!(
-            "{} 挂在 {} 上，但 {} 没装：先装上父版本才能启动",
+            "{} 依赖 {}，但 {} 未安装：请先安装父版本后再启动",
             instance, parent, parent
         ));
         self.parent_prompt = Some((instance.to_string(), parent));
@@ -5741,14 +6417,14 @@ impl App {
                         )
                     } else {
                         format!(
-                            "此版本要求 Java {}，设置中指定的是 {}。较高的版本通常仍可运行，\
+                            "此版本要求 Java {}，设置中指定的是 {}。较高的版本通常仍可运行；\
                              但部分模组与运行环境可能因此出现问题。",
                             major, pinned_text
                         )
                     }
                 } else if can_install {
                     format!(
-                        "本机未找到可用的 Java {}。可由启动器下载 Eclipse Temurin JRE 并安装至\
+                        "本机未找到可用的 Java {}。启动器可下载 Eclipse Temurin JRE 并安装至\
                          数据目录，下次启动时自动使用。",
                         major
                     )
@@ -5766,7 +6442,7 @@ impl App {
                 ui.add_space(4.0);
                 let foot = if !can_install {
                     format!(
-                        "启动器仅支持自动安装 Java {}。Java {} 请自行从 Eclipse Temurin 或 \
+                        "启动器仅支持自动安装 Java {}。Java {} 需自行从 Eclipse Temurin 或 \
                          Oracle 下载安装，完成后在「设置 → 游戏 → Java 路径」中指定。",
                         aicraft_core::javadl::SUPPORTED
                             .iter()
@@ -5962,7 +6638,7 @@ impl App {
             // `do_install` 末尾自己会发 `Installed`，这里补一句人话：
             // 刚才是为了修「缺底座」才装的，装完该说一声现在能启动了。
             let _ = tx.send(TaskMsg::Log(format!(
-                "{} 装好了，回到主页再点一次「启动游戏」就能进。",
+                "{} 已安装完成，返回主页再次点击「启动游戏」即可进入。",
                 parent
             )));
             Ok(())
@@ -5997,6 +6673,7 @@ impl App {
         let mut open_logs = false;
         let mut open_report = false;
         let mut open_crash_log = false;
+        let mut copied = false;
 
         let response = egui::Modal::new(egui::Id::unique("aicraft-launch-issue"))
             .frame(theme::dialog_frame())
@@ -6007,11 +6684,28 @@ impl App {
                 ui.set_width(440.0);
                 ui.label(RichText::new(issue.kind.title()).size(15.0).strong());
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(issue.kind.hint())
-                        .size(11.5)
-                        .color(theme::TEXT_WEAK),
-                );
+                // 认出来的毛病顶替掉那句通用提示：它说的是「这一次到底怎么了」，
+                // 而 hint 说的是「这一类问题一般怎么查」—— 有了前者，后者是啰嗦。
+                // 认不出来就没有这一块，那句 hint 照常撑场。
+                if let Some(said) = &issue.diagnosis {
+                    ui.label(RichText::new(said).size(11.5).color(theme::TEXT));
+                    // 报告里点名的那个模组 / 实体：玩家真正要动的就是它。
+                    if let Some(blamed) = &issue.blamed {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!("报告中点名：{}", blamed))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_WEAK),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(issue.kind.hint())
+                            .size(11.5)
+                            .color(theme::TEXT_WEAK),
+                    );
+                }
                 ui.add_space(10.0);
                 // 两类行给两种样式：`·` 开头的是明细，缩进、弱一档；
                 // 其余是分组标题（「缺前置「sodium」，2 个模组都在等它」），
@@ -6031,8 +6725,30 @@ impl App {
                         ui.label(RichText::new(line).size(12.0).color(theme::TEXT).strong());
                     }
                 }
+
+                if !issue.advice.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("建议的处理方式")
+                            .size(11.0)
+                            .color(theme::TEXT_FAINT),
+                    );
+                    ui.add_space(4.0);
+                    for line in &issue.advice {
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(format!("· {}", line))
+                                    .size(11.5)
+                                    .color(theme::TEXT_WEAK),
+                            );
+                        });
+                    }
+                }
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.add_space(14.0);
+                // 两排：上面一排是「去哪儿看」，右下一排是「拿走 / 知道了」。
+                // 五个按钮挤一排会让 440 宽的弹窗溢出，而按钮被截掉比少一个更糟。
                 ui.horizontal(|ui| {
                     if issue.log_dir.is_some()
                         && theme::dialog_button(ui, "打开日志目录", true, 108.0).clicked()
@@ -6052,9 +6768,22 @@ impl App {
                     {
                         open_report = true;
                     }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::dialog_primary_button(ui, "知道了", true, 92.0).clicked() {
                             dismissed = true;
+                        }
+                        // 「复制」把整张弹窗的内容拼成一段纯文本丢进剪贴板：
+                        // 玩家要贴去别处问人的时候，不该让他一行一行手抄。
+                        let label = if self.launch_issue_copied {
+                            "已复制"
+                        } else {
+                            "复制详情"
+                        };
+                        if theme::dialog_button(ui, label, true, 92.0).clicked() && !copied {
+                            copied = true;
                         }
                     });
                 });
@@ -6084,8 +6813,13 @@ impl App {
         if open_crash_log && let Some(log) = &issue.log_file {
             open_in_explorer(log);
         }
+        if copied {
+            // 复制失败也不弹错：这一段本来就是给人看的，复制不了他还能自己选。
+            self.launch_issue_copied = aicraft_core::clipboard::copy(&issue_report_text(&issue)).is_ok();
+        }
         if dismissed {
             self.launch_issue = None;
+            self.launch_issue_copied = false;
             self.issue_pop_at = Some(None);
             // 底图用完就扔：下一次启动失败要抓的是那一刻的界面，
             // 贴着上一次那张旧图只会看着像界面卡住了。
@@ -6273,6 +7007,9 @@ impl App {
             return;
         }
         self.resources.loading = true;
+        // 占位卡从这一刻开始进场：每搜一次都重播一遍，
+        // 玩家改完筛选能看见「确实重新问了」，而不是一张一直挂着的空卡。
+        self.resources.loading_at = Some(theme::Clock::new());
         self.resources.error = None;
         let spec = self.resources.query_spec();
         self.resources.searching = Some(spec.kind);
@@ -6363,7 +7100,7 @@ impl App {
                 self.resources.searched = self.resources.searching;
                 self.resources.hits = hits;
                 // 新的一批结果到了，逐行进场从头播一次。
-                self.resources.reveal_at = Some(std::time::Instant::now());
+                self.resources.reveal_at = Some(theme::Clock::new());
                 self.resources.total = total;
                 self.resources.error = None;
             }
@@ -6380,7 +7117,7 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 logging::warn("搜索模组的后台线程意外结束");
                 self.resources.loading = false;
-                self.resources.error = Some("搜索中断了，点刷新再试一次".to_string());
+                self.resources.error = Some("搜索中断，请点击刷新重试".to_string());
             }
         }
     }
@@ -6400,6 +7137,9 @@ impl App {
             None => resources::DetailView::new(project.clone(), title),
         };
         self.resources.detail = Some(view);
+        // 抬头那张卡片从这一刻开始往下落。详情是子页，换页时重置的
+        // `head_drop_at` 只跟着页面走，点进模组不会动它，所以另记一份。
+        self.resources.detail_head_at = Some(theme::Clock::new());
         let (tx, rx) = mpsc::channel();
         self.detail_rx = Some(rx);
         // 版本列表要按「现在看的是哪一类」过扩展名：模组收 jar，
@@ -6500,64 +7240,37 @@ impl App {
             // 线程没了还没送到，别让详情页永远转圈
             if let Some(view) = self.resources.detail.as_mut()
                 && view.detail.is_none() {
-                view.error = Some("取模组详情时连接断了，返回再进一次".to_string());
+                view.error = Some("获取模组详情时连接中断，请返回后重新进入".to_string());
             }
         }
     }
 
-    /// 装详情页里选中的那一版（版本由玩家指定，不再按加载器猜）。
+    /// 把详情页里选中的那一版排进下载队列（版本由玩家指定，不再按加载器猜）。
     /// `chinese` 非空时，盘上那个 jar 会叫 `[中文名]原名.jar`。
+    ///
+    /// 这里不再检查 `busy`：队列里每份文件自己一条线程，排进来就完事，
+    /// 剩下的事每帧由 `pump_downloads` 按上限放行。
     fn start_install_file(
         &mut self,
         file: aicraft_core::modrinth::ModFile,
         chinese: Option<String>,
     ) {
-        if self.busy.is_some() {
-            return;
-        }
         let Some(target) = self.resources.target.clone() else {
-            self.resources.notice = Some(("还没有可用的实例，先把游戏版本装好".to_string(), false));
+            self.resources.notice = Some(("尚无可用实例，请先安装游戏版本".to_string(), false));
             return;
         };
-        let game_dir = PathBuf::from(&self.game_dir);
-        let filename = file.filename.clone();
         let kind = self.resources.kind;
-        let label = format!("正在下载{} {}", kind.unit(), filename);
-        aicraft_core::audit::action(format!(
-            "资源下载：把 {} 装进 {} 的 {}",
-            filename,
-            target,
-            kind.dir().unwrap_or("")
+        let game_dir = PathBuf::from(&self.game_dir);
+        let dir =
+            aicraft_core::modrinth::content_dir(&game_dir, &target, kind.dir().unwrap_or("mods"));
+        let dest = dir.join(aicraft_core::modrinth::titled_filename(
+            &file.filename,
+            chinese.as_deref(),
         ));
-        self.spawn_download(label, file.size, move |tx, watcher| {
-            let _ = tx.send(TaskMsg::Log(format!(
-                "从 Modrinth 下载 {} 到 {}…",
-                filename, target
-            )));
-            match aicraft_core::modrinth::install_file(
-                &game_dir,
-                &target,
-                kind,
-                &file,
-                chinese.as_deref(),
-                watcher,
-            ) {
-                Ok(dest) => {
-                    let _ = tx.send(TaskMsg::Log(format!("已放进 {}", dest.display())));
-                    let _ = tx.send(TaskMsg::ModInstalled(Ok(format!(
-                        "{} 装好了",
-                        dest.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("mod.jar")
-                    ))));
-                }
-                Err(e) => {
-                    let _ = tx.send(TaskMsg::Log(e.clone()));
-                    let _ = tx.send(TaskMsg::ModInstalled(Err(e)));
-                }
-            }
-            Ok(())
-        });
+        let want = queue::Request::new(file, kind)
+            .into_instance(&target)
+            .titled(chinese);
+        self.enqueue_or_ask(want, dest);
     }
 
     /// 把详情页里选中的数据包装进当前存档。
@@ -6565,47 +7278,21 @@ impl App {
     /// 数据包和模组的落点不一样：它进的是 <实例>/saves/<存档>/datapacks/，
     /// 所以这里除了实例还要再拿一次存档名。
     fn start_install_datapack(&mut self, file: aicraft_core::modrinth::ModFile) {
-        if self.busy.is_some() {
-            return;
-        }
         let Some(target) = self.resources.target.clone() else {
-            self.resources.notice = Some(("还没有可用的实例，先把游戏版本装好".to_string(), false));
+            self.resources.notice = Some(("尚无可用实例，请先安装游戏版本".to_string(), false));
             return;
         };
         let Some(world) = self.resources.world.clone() else {
-            self.resources.notice = Some(("还没有存档，先把游戏开一次让它生成".to_string(), false));
+            self.resources.notice = Some(("尚无存档，请先启动一次游戏以生成".to_string(), false));
             return;
         };
         let game_dir = PathBuf::from(&self.game_dir);
-        let filename = file.filename.clone();
-        let label = format!("正在下载数据包 {}", filename);
-        aicraft_core::audit::action(format!(
-            "资源下载：把数据包 {} 装进 {} 的存档 {}",
-            filename, target, world
-        ));
-        self.spawn_download(label, file.size, move |tx, watcher| {
-            let _ = tx.send(TaskMsg::Log(format!(
-                "从 Modrinth 下载数据包 {} 到 {} 的存档 {}…",
-                filename, target, world
-            )));
-            match aicraft_core::modrinth::install_datapack(&game_dir, &target, &world, &file, watcher)
-            {
-                Ok(dest) => {
-                    let _ = tx.send(TaskMsg::Log(format!("已放进 {}", dest.display())));
-                    let _ = tx.send(TaskMsg::ModInstalled(Ok(format!(
-                        "{} 装好了",
-                        dest.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("datapack.zip")
-                    ))));
-                }
-                Err(e) => {
-                    let _ = tx.send(TaskMsg::Log(e.clone()));
-                    let _ = tx.send(TaskMsg::ModInstalled(Err(e)));
-                }
-            }
-            Ok(())
-        });
+        let dest =
+            aicraft_core::modrinth::datapack_dir(&game_dir, &target, &world).join(&file.filename);
+        let want = queue::Request::new(file, aicraft_core::modrinth::ProjectKind::Datapack)
+            .into_instance(&target)
+            .into_world(&world);
+        self.enqueue_or_ask(want, dest);
     }
     /// 下载详情页里选中的那一版整合包，下完自动送去导入。
     ///
@@ -6613,30 +7300,295 @@ impl App {
     /// 所以先落到暂存目录，再由 Finished 之后的那一步交给 take_pack_file，
     /// 读清单、让玩家确认实例名，然后才真正开铺。
     fn start_download_pack(&mut self, file: aicraft_core::modrinth::ModFile) {
-        if self.busy.is_some() {
+        let staging = aicraft_core::settings::data_dir().join("downloads");
+        let dest = staging.join("整合包").join(&file.filename);
+        let want = queue::Request::new(file, aicraft_core::modrinth::ProjectKind::Modpack);
+        self.enqueue_or_ask(want, dest);
+    }
+
+    /// 落点上已经躺着一个同名文件时，先问一句要不要换掉，再决定排不排队。
+    ///
+    /// 不问直接排的话，下载器会把「文件已经在、校验也对」当成成功并跳过，
+    /// 界面上就是「点了下载，什么都没发生」—— 玩家点的那一下被静悄悄吞了。
+    fn enqueue_or_ask(&mut self, want: queue::Request, dest: PathBuf) {
+        if !want.replace
+            && let Some(existing) = existing_file(&dest)
+        {
+            self.pending_replace = Some(ReplaceAsk {
+                old_path: dest.parent().map(|dir| dir.join(&existing)).unwrap_or_default(),
+                want,
+                existing,
+                dest,
+            });
             return;
         }
-        let staging = aicraft_core::settings::data_dir().join("downloads");
-        let filename = file.filename.clone();
-        let label = format!("正在下载整合包 {}", filename);
-        aicraft_core::audit::action(format!(
-            "资源下载：下载整合包 {} 到暂存目录",
-            filename
-        ));
-        self.spawn_download(label, file.size, move |tx, watcher| {
-            let _ = tx.send(TaskMsg::Log(format!("从 Modrinth 下载 {}…", filename)));
-            match aicraft_core::modrinth::download_pack(&staging, &file, watcher) {
-                Ok(dest) => {
-                    let _ = tx.send(TaskMsg::Log(format!("已存到 {}", dest.display())));
-                    let _ = tx.send(TaskMsg::PackDownloaded(Ok(dest)));
-                }
-                Err(e) => {
-                    let _ = tx.send(TaskMsg::Log(e.clone()));
-                    let _ = tx.send(TaskMsg::PackDownloaded(Err(e)));
+        self.push_download(want);
+    }
+
+    /// 真正把一份文件交给下载，顺手记一行日志。
+    ///
+    /// 模组（[`download_via_task`]）改走新的「模组下载」任务窗口：默认缩在左下角徽标、
+    /// 点开是统一的任务窗口（真实字节进度 / 速度 / 取消）；其余资源仍进旧队列与旧面板。
+    fn push_download(&mut self, want: queue::Request) {
+        let filename = want.file.filename.clone();
+        let where_to = match (&want.target, &want.world) {
+            (Some(target), Some(world)) => format!("（装进 {} 的存档 {}）", target, world),
+            (Some(target), None) => format!("（装进 {}）", target),
+            _ => String::new(),
+        };
+        aicraft_core::audit::action(format!("资源下载：下载 {}{}", filename, where_to));
+        if download_via_task(want.kind) {
+            self.push_mod_download(want);
+            return;
+        }
+        match self.downloads.push(want) {
+            Ok(_) => {
+                logging::info(format!("下载队列：收下 {}{}", filename, where_to));
+                self.resources.notice = None;
+            }
+            Err(why) => self.resources.notice = Some((why, false)),
+        }
+    }
+
+    /// 把一份模组下载交给「模组下载」任务窗口（默认缩在左下角徽标）。
+    ///
+    /// - 已有模组下载在跑：并进同一份列表排队，保持当前最小化 / 展开状态（不弹大窗口）；
+    /// - 当前是检查更新 / 更新下载：不覆盖、不合并，只给一句提示；
+    /// - 旧的下载已在完成停留：先收起，再开新的一轮；
+    /// - 同一 url 已在本轮里排队或正在下：不重复入队。
+    fn push_mod_download(&mut self, want: queue::Request) {
+        if self.mod_downloads.holds(&want.file.url) {
+            self.resources.notice = Some(("该文件已在下载队列中".to_string(), false));
+            return;
+        }
+        let entry = mod_download_entry(self.update_tasks.kind(), self.update_tasks.is_running());
+        if entry == ModDownloadEntry::Blocked {
+            self.resources.notice = Some((
+                "当前有模组更新任务正在进行，请等待完成或取消后再下载".to_string(),
+                false,
+            ));
+            return;
+        }
+        let Some((task_file, job)) = mod_download_job(&want, 0) else {
+            self.resources.notice =
+                Some(("尚无可用的实例，请先安装游戏版本".to_string(), false));
+            return;
+        };
+        match entry {
+            ModDownloadEntry::Append => {
+                // 只收运行中的 Download 视图：上面的 entry 刚判过。
+                if let Some(first) = self.update_tasks.append_download(vec![task_file]) {
+                    let job = ModDownloadJob { index: first, ..job };
+                    logging::info(format!(
+                        "下载队列：收下 {}（装进 {}）",
+                        job.filename, job.target
+                    ));
+                    self.mod_downloads.push(job);
+                    self.resources.notice = None;
                 }
             }
-            Ok(())
+            ModDownloadEntry::Start => self.start_mod_download_task(task_file, job),
+            ModDownloadEntry::Blocked => {}
+        }
+    }
+
+    /// 开一轮新的「模组下载」任务：收掉可能还在完成停留的旧任务，新窗口默认最小化。
+    fn start_mod_download_task(&mut self, task_file: update_task::TaskFile, job: ModDownloadJob) {
+        // 旧任务若还在完成停留：先收起（推进代号，旧消息作废）。
+        self.update_tasks.close();
+        self.mod_download_rx = None;
+        self.mod_downloads.clear();
+        let (generation, cancel) = self.update_tasks.begin_download(vec![task_file]);
+        self.mod_downloads.generation = Some(generation);
+        self.mod_downloads.cancel = Some(cancel);
+        let job = ModDownloadJob { index: 0, ..job };
+        logging::info(format!(
+            "下载队列：收下 {}（装进 {}）",
+            job.filename, job.target
+        ));
+        self.mod_downloads.push(job);
+        self.resources.notice = None;
+    }
+
+    /// 模组下载：没有文件线程在跑时，从排队里取下一份起线程（一次只跑一份，对应窗口里的单活动行）。
+    ///
+    /// 起线程前先把这一行标成活动行（`on_update_file`），窗口同一帧就能对上号；
+    /// 每个文件用独立的通道（`mod_download_rx`），不走全局 `rx`、不占 `busy`——
+    /// 下载期间玩家仍可四处浏览、继续点下载（追加）或取消。
+    fn pump_mod_downloads(&mut self) {
+        if self.mod_downloads.active.is_some() {
+            return;
+        }
+        let (Some(generation), Some(cancel)) = (
+            self.mod_downloads.generation,
+            self.mod_downloads.cancel.clone(),
+        ) else {
+            return;
+        };
+        let Some(job) = self.mod_downloads.next_pending() else {
+            return;
+        };
+        self.update_tasks
+            .on_update_file(generation, job.index, &job.filename, job.file.size);
+        let (tx, rx) = mpsc::channel();
+        self.mod_download_rx = Some(rx);
+        let game_dir = PathBuf::from(&self.game_dir);
+        let index = job.index;
+        let target = job.target.clone();
+        let file = job.file.clone();
+        let chinese = job.chinese.clone();
+        let replace = job.replace;
+        std::thread::spawn(move || {
+            let bytes_tx = tx.clone();
+            let report = move |bytes: u64| {
+                let _ = bytes_tx.send(TaskMsg::ModUpdateBytes { generation, bytes });
+            };
+            let watcher = aicraft_core::modrinth::Watcher {
+                on_bytes: Some(&report),
+                cancel: Some(&cancel),
+                replace,
+            };
+            let result = aicraft_core::modrinth::install_file(
+                &game_dir,
+                &target,
+                aicraft_core::modrinth::ProjectKind::Mod,
+                &file,
+                chinese.as_deref(),
+                watcher,
+            );
+            let _ = tx.send(TaskMsg::ModDownloadDone {
+                generation,
+                index,
+                result,
+            });
         });
+    }
+
+    /// 收模组下载当前文件的线程消息：字节喂给任务窗口，结束消息做落盘后的收尾。
+    fn poll_mod_download(&mut self, now: f64) {
+        let Some(rx) = self.mod_download_rx.take() else {
+            return;
+        };
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => messages.push(msg),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if !disconnected {
+            self.mod_download_rx = Some(rx);
+        }
+        let mut done_seen = false;
+        for msg in messages {
+            match msg {
+                TaskMsg::ModUpdateBytes { generation, bytes } => {
+                    self.update_tasks.on_update_bytes(generation, bytes, now);
+                }
+                TaskMsg::ModDownloadDone {
+                    generation,
+                    index,
+                    result,
+                } => {
+                    done_seen = true;
+                    self.finish_mod_download_file(generation, index, result);
+                }
+                _ => {}
+            }
+        }
+        if disconnected && !done_seen {
+            // 线程没发结束消息就退了：把当前这一行当失败收尾，别让徽标一直转。
+            if let (Some(generation), Some(index)) = (
+                self.mod_downloads.generation,
+                self.mod_downloads.active.as_ref().map(|job| job.index),
+            ) {
+                self.finish_mod_download_file(
+                    generation,
+                    index,
+                    Err("下载线程意外终止".to_string()),
+                );
+            }
+        }
+    }
+
+    /// 当前这一份模组下载结束：成功则清旧文件、刷新管理页、记日志；失败保留失败行并记日志。
+    /// 还有排队的由下一帧 `pump_mod_downloads` 派发；都结束了就收尾。
+    fn finish_mod_download_file(
+        &mut self,
+        generation: u64,
+        index: usize,
+        result: Result<PathBuf, String>,
+    ) {
+        let current = self.mod_downloads.generation == Some(generation)
+            && self
+                .mod_downloads
+                .active
+                .as_ref()
+                .is_some_and(|job| job.index == index);
+        if !current {
+            // 取消 / 过期消息：不认，也不碰新任务的状态。
+            return;
+        }
+        let Some(job) = self.mod_downloads.take_active() else {
+            return;
+        };
+        match result {
+            Ok(dest) => {
+                if !self.update_tasks.on_update_done(generation, index, true) {
+                    return;
+                }
+                self.mod_downloads.done += 1;
+                // 新的已经落地，才轮到删旧的：先删的话下载一失败玩家就白丢一个模组。
+                // 删不掉不算下载失败（可能被游戏占着），只记一行警告。
+                if let Some(old) = job.obsolete.as_deref()
+                    && old != dest
+                {
+                    let old_name = old.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                    match std::fs::remove_file(old) {
+                        Ok(()) => logging::info(format!("替换完成，旧的那份 {old_name} 已经删掉")),
+                        Err(error) => logging::warn(format!("旧文件 {old_name} 删除失败：{error}")),
+                    }
+                }
+                logging::info(format!(
+                    "模组下载完成：{} → {}",
+                    job.file.filename,
+                    dest.display()
+                ));
+                // 装进实例的模组要马上在「管理」页看得见。
+                if let Some(state) = self.manage.as_mut() {
+                    state.reload(Path::new(&self.game_dir));
+                }
+            }
+            Err(error) => {
+                if !self.update_tasks.on_update_done(generation, index, false) {
+                    return;
+                }
+                self.mod_downloads.failed += 1;
+                logging::warn(format!("模组下载失败：{}：{error}", job.filename));
+            }
+        }
+        if self.mod_downloads.pending.is_empty() {
+            self.finish_mod_download_task(generation);
+        }
+    }
+
+    /// 一轮模组下载的所有文件都结束了：收下结果（最小化时徽标直接消失；展开时进入
+    /// 0.75s 完成停留），清掉排队状态并给资源页一句完成提示。
+    fn finish_mod_download_task(&mut self, generation: u64) {
+        let accepted = self.update_tasks.accept_downloaded(generation);
+        self.mod_download_rx = None;
+        let (done, failed) = (self.mod_downloads.done, self.mod_downloads.failed);
+        self.mod_downloads.clear();
+        if !accepted {
+            return;
+        }
+        logging::info(format!("模组下载结束：完成 {done} 个，失败 {failed} 个"));
+        self.resources.notice = Some(mod_download_notice(done, failed));
     }
 
     /// 收整合包清单的读取结果。
@@ -6657,7 +7609,7 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 logging::warn("读整合包的线程意外结束");
                 if let Some(path) = self.pack.reading.clone() {
-                    self.pack.fail(path, "读整合包时后台线程退出了".to_string());
+                    self.pack.fail(path, "读取整合包时后台线程退出".to_string());
                 }
             }
         }
@@ -6670,13 +7622,13 @@ impl App {
     fn take_pack_file(&mut self, path: PathBuf) {
         if self.busy.is_some() {
             self.pack
-                .fail(path, "现在有别的事在做，等它跑完再导入".to_string());
+                .fail(path, "当前有其他任务正在执行，请等待完成后再导入".to_string());
             return;
         }
         if !packui::looks_like_pack(&path) {
             self.pack.fail(
                 path,
-                "只认 .mrpack 和 .zip。别的文件即使改了后缀也装不了。".to_string(),
+                "仅支持 .mrpack 与 .zip。其他文件即使更改后缀也无法安装。".to_string(),
             );
             return;
         }
@@ -6790,7 +7742,7 @@ impl App {
                 report.overrides, report.downloaded
             ));
             for (path, reason) in &report.failures {
-                send(&format!("没下成 {}：{}", path, reason));
+                send(&format!("未能下载 {}：{}", path, reason));
             }
             // 记下「这一份是从包里来的」：整合包自己写着游戏版本与加载器，
             // 那套组合是打包的人验过的，管理页据此把这两项锁住。
@@ -6799,7 +7751,7 @@ impl App {
             if !config.from_pack {
                 config.from_pack = true;
                 if let Err(e) = aicraft_core::instancecfg::save(&game_dir, &instance, &config) {
-                    send(&format!("没能记下这份实例的来历（不影响玩）：{}", e));
+                    send(&format!("未能记录此实例的来源（不影响游戏）：{}", e));
                 }
             }
             // 装好了，暂存的那份包就没用了：它动辄几百兆，留着白占地方。
@@ -6838,40 +7790,20 @@ impl App {
         // 而它只在启动、安装完、手动刷新时才跑。唯一的差别是清单读不出来的实例会少一个，
         // 那种实例本来也装不进东西。
         let instances: Vec<String> = self.versions.iter().map(|e| e.name.clone()).collect();
-        // 详情页要知道「要装进去的那个实例是什么游戏版本」，好把能装的版本
-        // 排到前面打上标记。target 要到第一次 `pick_target` 之后才定下来，
-        // 所以在这里补，而不是开详情页那一刻。
-        if let Some(detail) = self.resources.detail.as_mut()
-            && detail.game_hint.is_none()
-            && let Some(target) = self.resources.target.clone() {
-            detail.game_hint =
-                aicraft_core::install::instance_game_version(&game_dir, &target);
-            // 置顶要「游戏版本 + 加载器」都对得上：Fabric 实例别把
-            // Forge 版顶到最上面。原版实例没有加载器，留 `None`
-            // 让 `matches_loader` 一视同仁。
-            //
-            // 资源包与光影包不挂加载器——它们不是「给哪个加载器用的」，
-            // 把实例的加载器套上去会把所有版本都筛掉，一条也置顶不了。
-            detail.loader_hint = if self.resources.kind.has_loader() {
-                aicraft_core::loader::detect_installed(&game_dir, &target)
-                    .map(|(kind, _)| kind)
-            } else {
-                None
-            };
-        }
+        // 详情页要知道「要装进去的那个实例是什么游戏版本、什么加载器」，
+        // 好把能装的版本排到前面打上标记。target 要到第一次 `pick_target`
+        // 之后才定下来，所以在这里补，而不是开详情页那一刻；`hint_target`
+        // 记着这份提示属于哪一份实例，换了目标才重读盘（详情页里自己换的、
+        // 主页换的、旧实例被删了都算），认不出版本也不会每帧重读。
+        self.resources.sync_detail_hints(&game_dir);
         let busy_hint = self.busy.clone();
         let busy_arg = if busy { busy_hint.as_deref() } else { None };
         // 主页选中的那个版本就是「我常玩的那个」，第一次进资源下载时
         // 默认装到它里面，省得每次都要在下拉里再点一遍。
         let preferred = self.selected_version().map(|entry| entry.name.clone());
-        // 页头三层（标题 / 第一排筛选 / 第二排筛选）依次从右侧滑进来，
-        // 和「下载版本」同一套手法，只是多一拍。
-        let head = theme::head_elapsed_with(
-            &mut self.title_slide_at,
-            self.settings.animate_ui,
-            ui.ctx(),
-            theme::RES_HEAD_TOTAL_SECS,
-        );
+        // 页头那张卡（标题 + 两排筛选）整块从上往下落，
+        // 和「下载版本」「版本列表」是同一套节奏。
+        let head = theme::head_elapsed(&mut self.head_drop_at, self.settings.animate_ui, ui.ctx());
         // 数据包要挑存档：列表跟着当前安装目标那个实例的 saves/ 走。
         let worlds = match self.resources.target.as_ref() {
             Some(target) if self.resources.kind.installs_into_world() => {
@@ -6915,6 +7847,18 @@ impl App {
             Some(resources::Action::RetryDetail(project, title, from)) => {
                 self.open_mod_detail_from(project, title, from)
             }
+            Some(resources::Action::PickTarget(name)) => {
+                // 详情页里换了安装目标：钉住新实例，版本提示按它重算，
+                // 详情页里手选的筛选与分组开合一并清掉，推荐跟着新实例走。
+                // `choose_target` 还会把存档清空，下一帧按新实例的 saves/ 重挑。
+                self.resources.choose_target(&name);
+                self.resources.sync_detail_hints(&game_dir);
+                // 前置那几行「实例里已经有」是按旧实例的 mods/ 标的，顺手换过来。
+                if let Some(view) = self.resources.detail.as_mut() {
+                    let installed = installed_mod_names(&game_dir, &name);
+                    view.refresh_required_installed(&installed);
+                }
+            }
             Some(resources::Action::InstallFile(file, chinese)) => {
                 self.start_install_file(file, chinese)
             }
@@ -6950,6 +7894,16 @@ impl App {
         let concurrency = self.settings.concurrency;
         let limit_kbps = self.settings.download_limit_kbps;
         let loader_mirror = loader.as_ref().map(|c| self.loader_mirror(c.kind));
+
+        // 选了加载器时，原版必须以官方名占住 `versions/<官方版本号>/`。
+        // 玩家要是把实例名也留成官方版本号（默认就是），加载器清单就会写进
+        // 同一个目录，把原版那一百多个库换掉。让加载器那一层自动换个名字，
+        // 与盘上现成的 `26.3-Fabric`、`1.21-Fabric` 保持同一套写法。
+        let asked_name = instance.clone();
+        let instance =
+            Self::loader_instance_name(&official_id, &instance, loader.as_ref().map(|c| c.kind));
+        let renamed = instance != asked_name;
+
         aicraft_core::audit::action(match &loader {
             Some(c) => format!(
                 "安装：{} 装成 {}（{} {}）",
@@ -7019,6 +7973,15 @@ impl App {
             let mut send_line = |line: &str| {
                 let _ = tx.send(TaskMsg::Log(line.to_string()));
             };
+
+            // 换了名字得说一声：玩家在弹窗里写的是「26.4」，盘上却冒出
+            // 「26.4-Fabric」，不解释一句就成了「它怎么没听我的」。
+            if renamed {
+                send(format!(
+                    "实例名「{}」与官方版本号相同，已改用「{}」：原版清单留在 versions/{}",
+                    asked_name, instance, official_id
+                ));
+            }
 
             // 第一步：原版。选了加载器时它已经装过就不必再下 600 MB。
             if needs_base {
@@ -7106,7 +8069,7 @@ impl App {
                         Ok(Some(path)) => send(format!("Fabric API 也放好了：{}", path.display())),
                         Ok(None) => {}
                         Err(e) => send(format!(
-                            "Fabric API 没装上，不影响启动，之后可以手动放进 mods/：{}",
+                            "Fabric API 未能安装，不影响启动，之后可手动放入 mods/：{}",
                             e
                         )),
                     }
@@ -7116,6 +8079,25 @@ impl App {
             let _ = tx.send(TaskMsg::Installed);
             Ok(())
         });
+    }
+
+    /// 加载器该装进哪个目录。
+    ///
+    /// 原版必须留在 `versions/<官方版本号>/`，加载器清单要是也写进去，
+    /// 原版那一百多个库就会被换成加载器自己的几条（`load_chain` 会把
+    /// 「父版本就是自己」的那一层过滤掉，压平之后不可逆）。所以撞名时
+    /// 自动加后缀，跟盘上现成的 `26.3-Fabric`、`1.21-Fabric` 同一套写法。
+    ///
+    /// 没选加载器时不改名：原版本来就该叫官方版本号。
+    fn loader_instance_name(
+        official_id: &str,
+        asked: &str,
+        kind: Option<aicraft_core::loader::LoaderKind>,
+    ) -> String {
+        match kind {
+            Some(kind) if asked == official_id => format!("{}-{}", official_id, kind.label()),
+            _ => asked.to_string(),
+        }
     }
 
     /// 某个加载器该用哪个源。
@@ -7199,7 +8181,7 @@ impl App {
             Ok(()) => {
                 if isolated {
                     logging::warn(format!(
-                        "已删除 {}（隔离实例，versions/{}/ 里的存档、模组、配置也一起删了）",
+                        "已删除 {}（隔离实例，versions/{}/ 中的存档、模组与配置一并删除）",
                         version_id, version_id
                     ));
                 } else {
@@ -7247,6 +8229,9 @@ impl App {
         if self.busy.is_some() {
             return;
         }
+        // 真正打开管理页了：上一趟「下载模组」留下的待用落点到此为止。
+        // 资源页绕回来时由 `open_manage_back_to_mods` 先把落点读出来再调这里。
+        self.resources_detour.clear();
         // 这一次修复之前装出来的版本手里没有实例标记，管理页会把它们当成
         // 共享实例，模组就装到 `.minecraft/mods` 去了。开关开着就顺手补上。
         isolate_on_install(
@@ -7256,8 +8241,77 @@ impl App {
         );
         let mut state = manage::State::new(Path::new(&self.game_dir), version);
         state.from_home = from_home;
+        // 管理页整页盖住主界面：启动时那次侧栏滑入到此为止，之后返回不再重播。
+        self.side_nav.cover();
         self.manage = Some(state);
         logging::info(format!("打开 {} 的管理页", version));
+    }
+
+    /// 从「资源下载」退回管理页：落到刚才离开的那一栏，并恢复来时的底层页。
+    ///
+    /// 玩家是从模组列表点「下载模组」过去的，回来还该看见那一列 ——
+    /// 落在「概览」上会让人以为模组列表没了，还得再点一次。
+    ///
+    /// `return_page` 是离开管理页前存下的落点（见 [`ResourcesDetour`]）；
+    /// 从首页齿轮来的落点是 [`Page::Home`]，`from_home` 要一起恢复成真，
+    /// 否则关闭管理页时 `page_after_manage_close(false)` 不会把页号改回首页，
+    /// 而 `self.page` 还停在 `DownloadMods` 改成的资源页上。
+    fn open_manage_back_to_mods(&mut self, version: &str, return_page: Option<Page>) {
+        let (return_page, from_home) = restored_manage_origin(return_page);
+        self.open_manage_from(version, from_home);
+        // 忙的时候 `open_manage_from` 不会打开管理页：页号留在原地，别把
+        // 资源页提前换掉（待用落点也还留着）。
+        if self.manage.is_none() {
+            return;
+        }
+        self.page = return_page;
+        if let Some(state) = self.manage.as_mut() {
+            state.section = manage::Section::Mods;
+        }
+    }
+
+    /// 离开管理页：收起那一层，落到 `target`（`None` 表示页号不动），
+    /// 并让主界面的整套进场从头播一遍。
+    ///
+    /// 这里必须手动起一次，不能指望 `page_fade` 的换页判断：管理页盖住
+    /// 整个窗口时那一支根本不会跑（它住在「主界面才画」的分支里），
+    /// 而进出管理页又从不改 `self.page` —— 于是 `fade_mark` 一直等于
+    /// `page`，点「返回」时淡入、页头落位、逐项进场一条都不重播，
+    /// 主界面是「啪」地整块换回来的。
+    ///
+    /// `fade_whole` 置真：管理页开着时正文也一起藏着，回来时它和侧栏
+    /// 都是「重新出现」的那一块，只淡侧栏会让正文硬生生跳出来。
+    ///
+    /// 侧栏不播启动时那次从左沿外滑入：主界面导航从管理页左栏这一刻的宽度
+    /// 收到 146、文字同步淡入（[`SidebarMotion::return_from`]）。底板保持实心，
+    /// 淡的只是字与控件，收窄的过程才看得清。
+    fn leave_manage(&mut self, target: Option<Page>) {
+        // 管理页左栏此刻的宽度：正常是 178；若刚进来还在长途中就是当时的值，
+        // 返程从这里接着收，不从 178 重起。
+        let from = self
+            .manage
+            .as_ref()
+            .map_or(ACCOUNT_NAV_W, manage::nav_width_now);
+        self.manage = None;
+        if let Some(page) = target {
+            self.page = page;
+        }
+        // 这一趟转场由本函数全权负责：把 `fade_mark` 对齐，`page_fade` 的
+        // 换页分支就不会再插手 —— 它一插手就会把 `fade_whole` 抹回 false，
+        // 侧栏于是硬跳出来，正是这里要避免的那一截。
+        self.fade_mark = self.page;
+        self.fade_whole = true;
+        // 侧栏重新出现：宽度从上一块左栏的宽度收到 146，文字同步淡入。
+        self.side_nav.return_from(from);
+        restart_entrance(
+            &mut self.fade_start,
+            &mut self.head_drop_at,
+            &mut self.rows_reveal_at,
+            &mut self.dirs_reveal_at,
+            &mut self.settings_reveal_at,
+            &mut self.personalize_reveal_at,
+            &mut self.version_mgr.reveal_at,
+        );
     }
 
     /// 管理页交回来的动作。
@@ -7272,17 +8326,38 @@ impl App {
         if self.busy.is_some() {
             return;
         }
+        // 任务窗口里已经有任务（比如正在下载模组）：不覆盖，提示稍后再试。
+        if let Some(kind) = self.update_tasks.kind() {
+            let text = match kind {
+                update_task::TaskKind::Download => {
+                    "当前有模组下载任务正在进行，请等待完成或取消后再试"
+                }
+                _ => "当前有模组任务正在进行，请稍候再试",
+            };
+            state.update_notice = Some((text.to_string(), true));
+            return;
+        }
         // 停用的模组不问：它这一趟不加载，问了也是白问一遍 Modrinth，
         // 而且列表里那一行本来就不该冒出「更新」。
-        let files: Vec<PathBuf> = state
+        let targets: Vec<(PathBuf, String)> = state
             .mods
             .iter()
             .filter(|m| !aicraft_core::instance::is_disabled(&m.path))
-            .map(|m| m.path.clone())
+            .map(|m| {
+                let name = m
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                (m.path.clone(), name)
+            })
             .collect();
-        if files.is_empty() {
+        if targets.is_empty() {
             return;
         }
+        let names: Vec<String> = targets.iter().map(|(_, name)| name.clone()).collect();
+        let files: Vec<PathBuf> = targets.into_iter().map(|(path, _)| path).collect();
         // 只问「这份实例能装的那些」：Fabric 实例不该被建议装 Forge 版
         let loaders: Vec<String> = state
             .loader
@@ -7292,6 +8367,7 @@ impl App {
         let game_version = state.mc_version.clone();
         state.update_busy = Some("正在检查更新…".to_string());
         state.update_notice = None;
+        let (generation, cancel) = self.update_tasks.begin_check(names);
         logging::info(format!(
             "检查 {} 个模组的更新（{} / {}）",
             files.len(),
@@ -7299,9 +8375,25 @@ impl App {
             loaders.join(",")
         ));
         self.spawn_task("检查模组更新".to_string(), move |tx| {
-            let checks =
-                aicraft_core::modupdate::scan(&files, &loaders, &game_version, |_, _, _| {});
-            let _ = tx.send(TaskMsg::ModUpdates(checks));
+            let progress_tx = tx.clone();
+            let outcome = aicraft_core::modupdate::scan_with_progress(
+                &files,
+                &loaders,
+                &game_version,
+                &cancel,
+                |_, _, _| {},
+                move |event| {
+                    let _ = progress_tx.send(TaskMsg::ModScanProgress { generation, event });
+                },
+            );
+            if outcome.cancelled || cancel.is_cancelled() {
+                // 用户取消：半截结果不送回界面，也不写进 updates。
+                return Ok(());
+            }
+            let _ = tx.send(TaskMsg::ModUpdates {
+                generation,
+                list: outcome.checks,
+            });
             Ok(())
         });
     }
@@ -7330,16 +8422,45 @@ impl App {
         if self.busy.is_some() {
             return;
         }
+        // 任务窗口里已经有任务（比如正在下载模组）：不覆盖，提示稍后再试。
+        if let Some(kind) = self.update_tasks.kind() {
+            let text = match kind {
+                update_task::TaskKind::Download => {
+                    "当前有模组下载任务正在进行，请等待完成或取消后再试"
+                }
+                _ => "当前有模组任务正在进行，请稍候再试",
+            };
+            state.update_notice = Some((text.to_string(), true));
+            return;
+        }
         let picks: Vec<aicraft_core::modupdate::Check> = state
             .updates
             .iter()
-            .filter(|c| paths.iter().any(|p| p == &c.path))
+            .filter(|c| paths.iter().any(|p| p == &c.path) && c.latest.is_some())
             .cloned()
             .collect();
         if picks.is_empty() {
             return;
         }
         let total = picks.len();
+        // 窗口里显示新文件名（带中文前缀）与文件大小：下载进度按真实字节 / 大小画。
+        let files: Vec<update_task::TaskFile> = picks
+            .iter()
+            .filter_map(|check| {
+                let latest = check.latest.as_ref()?;
+                let chinese = check
+                    .slug
+                    .as_deref()
+                    .and_then(aicraft_core::modzh::file_label);
+                Some(update_task::TaskFile {
+                    filename: aicraft_core::modrinth::titled_filename(
+                        &latest.file.filename,
+                        chinese.as_deref(),
+                    ),
+                    total_bytes: latest.file.size,
+                })
+            })
+            .collect();
         state.update_pick = None;
         state.update_busy = Some(if total == 1 {
             "正在更新 1 个模组…".to_string()
@@ -7347,10 +8468,14 @@ impl App {
             format!("正在更新 {} 个模组…", total)
         });
         state.update_notice = None;
+        let (generation, cancel) = self.update_tasks.begin_update(files.clone());
         self.spawn_task(format!("更新 {} 个模组", total), move |tx| {
             let mut done = 0usize;
             let mut failed: Vec<String> = Vec::new();
-            for check in picks {
+            for (index, check) in picks.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
                 let Some(latest) = check.latest.as_ref() else {
                     continue;
                 };
@@ -7360,21 +8485,97 @@ impl App {
                     .slug
                     .as_deref()
                     .and_then(aicraft_core::modzh::file_label);
-                match aicraft_core::modupdate::replace(&check.path, latest, chinese.as_deref()) {
+                let filename = files
+                    .get(index)
+                    .map(|file| file.filename.clone())
+                    .unwrap_or_else(|| check.filename.clone());
+                let _ = tx.send(TaskMsg::ModUpdateFile {
+                    generation,
+                    index,
+                    filename,
+                    total_bytes: latest.file.size,
+                });
+                let bytes_tx = tx.clone();
+                let on_bytes = move |bytes: u64| {
+                    let _ = bytes_tx.send(TaskMsg::ModUpdateBytes { generation, bytes });
+                };
+                match aicraft_core::modupdate::replace_with_progress(
+                    &check.path,
+                    latest,
+                    chinese.as_deref(),
+                    &cancel,
+                    Some(&on_bytes),
+                ) {
                     Ok(dest) => {
                         done += 1;
+                        let _ = tx.send(TaskMsg::ModUpdateDone {
+                            generation,
+                            index,
+                            ok: true,
+                        });
                         let _ = tx.send(TaskMsg::Log(format!(
                             "{} → {}",
                             check.filename,
                             dest.file_name().and_then(|n| n.to_str()).unwrap_or("?")
                         )));
                     }
-                    Err(e) => failed.push(format!("{}: {}", check.filename, e)),
+                    // 用户取消：当前文件不算失败，也不发送把取消当成功的完成态。
+                    Err(e) if e.is_cancelled() || cancel.is_cancelled() => return Ok(()),
+                    Err(e) => {
+                        failed.push(format!("{}: {}", check.filename, e));
+                        let _ = tx.send(TaskMsg::ModUpdateDone {
+                            generation,
+                            index,
+                            ok: false,
+                        });
+                    }
                 }
             }
-            let _ = tx.send(TaskMsg::ModUpdated { done, failed });
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let _ = tx.send(TaskMsg::ModUpdated { generation, done, failed });
             Ok(())
         });
+    }
+
+    /// 用户点了任务窗口的「取消 / 关闭」。
+    ///
+    /// 还在跑：令牌置位、丢弃旧接收端、清掉全局 `busy` 与 `update_busy`、写中性提示；
+    /// 不碰 `state.updates` —— 取消更新后原有待更新列表还在，可直接重试或重新勾选。
+    /// 完成停留期间：只收起窗口，后台已经结束，没有令牌可置位。
+    fn cancel_update_task(&mut self) {
+        match self.update_tasks.cancel() {
+            update_task::CancelOutcome::Cancelled(kind) => {
+                // 旧线程的 Finished 可能还在路上：丢掉旧接收端，免得它清掉新一轮的 busy。
+                self.rx = None;
+                self.busy = None;
+                match kind {
+                    update_task::TaskKind::Download => {
+                        // 模组下载：不再派发排队的文件，丢掉当前线程的接收端（迟到消息按代号丢弃）。
+                        // 已经落盘的文件保留；正在下的一半留在 .part 里，不会当成正式 jar。
+                        // 不碰管理页的 update_notice：取消下载与更新检查是两件事。
+                        self.mod_download_rx = None;
+                        self.mod_downloads.clear();
+                        self.resources.notice = Some(("已取消下载".to_string(), true));
+                        logging::info("已取消下载");
+                    }
+                    update_task::TaskKind::Check | update_task::TaskKind::Update => {
+                        let text = match kind {
+                            update_task::TaskKind::Check => "已取消检查更新",
+                            _ => "已取消更新",
+                        };
+                        if let Some(state) = self.manage.as_mut() {
+                            state.update_busy = None;
+                            state.update_notice = Some((text.to_string(), true));
+                        }
+                        logging::info(text);
+                    }
+                }
+            }
+            // 完成停留期间收起窗口：后台已经结束（下载的排队状态在收尾时已清空），没有令牌可置位。
+            update_task::CancelOutcome::Dismissed | update_task::CancelOutcome::None => {}
+        }
     }
 
     fn handle_manage(&mut self, action: manage::Action) {
@@ -7383,10 +8584,7 @@ impl App {
             manage::Action::Close => {
                 // 从哪儿进来就回哪儿去。
                 let from_home = self.manage.as_ref().is_some_and(|state| state.from_home);
-                self.manage = None;
-                if let Some(page) = page_after_manage_close(from_home) {
-                    self.page = page;
-                }
+                self.leave_manage(page_after_manage_close(from_home));
             }
             manage::Action::Reload => {
                 if let Some(state) = self.manage.as_mut() {
@@ -7423,10 +8621,9 @@ impl App {
                 if let Some(i) = self.versions.iter().position(|v| v.name == instance) {
                     self.select_version(i);
                 }
-                self.manage = None;
                 // 落在版本列表上：删完那一眼要看见它已经不在列表里了，
                 // 回首页只会看到「当前版本」被换成了别的，反而莫名其妙。
-                self.page = Page::Versions;
+                self.leave_manage(Some(Page::Versions));
                 self.pending_remove = Some(instance);
             }
             manage::Action::VerifyResources => {
@@ -7493,6 +8690,26 @@ impl App {
                 version,
                 include,
             } => self.choose_export_path(format, &name, &version, &include),
+            manage::Action::DownloadMods {
+                instance,
+                game_version,
+                loader,
+            } => {
+                // 离开管理页之前先记下：管理页关闭后该落回哪一页。下面
+                // `leave_manage(Some(Page::Resources))` 会把 `self.page` 改成
+                // 资源页，不先存的话从版本列表/目录列表进来的底层页就丢了；
+                // 从首页齿轮进来的则仍该回首页。
+                let from_home = self.manage.as_ref().is_some_and(|state| state.from_home);
+                self.resources_detour.remember(from_home, self.page);
+                // 跳出管理页，落到资源下载页：装到哪一份、筛哪个版本和加载器
+                // 都由 `aim_at_instance` 一次定好，列表那一帧就会按新条件去搜。
+                self.leave_manage(Some(Page::Resources));
+                self.resources
+                    .aim_at_instance(&instance, &game_version, loader);
+                if self.resources.needs_fetch() {
+                    self.start_search_mods();
+                }
+            }
             manage::Action::CheckUpdates => self.start_check_updates(),
             manage::Action::UpdateMod(path) => self.start_update_mods(Some(path)),
             manage::Action::UpdatePicked(paths) => self.start_update_picked(&paths),
@@ -7536,7 +8753,7 @@ impl App {
                 // 26.3-Fabric 当初就是换完之后才发现底座没了。
                 if !aicraft_core::install::is_installed(&game_dir, &mc_version) {
                     logging::warn(format!(
-                        "{} 的家底在 {} 里，但 {} 没装：先装上它再换加载器",
+                        "{} 的基础文件位于 {}，但 {} 未安装：请先安装后再更换加载器",
                         instance, mc_version, mc_version
                     ));
                     self.parent_prompt = Some((instance.clone(), mc_version.clone()));
@@ -7830,7 +9047,7 @@ impl App {
         }
         let lines: &[&str] = &[
             "下载源、并发、限速、内存、JVM 参数和界面偏好都会回到出厂状态。",
-            "游戏目录、账号和已装好的版本不受影响。",
+            "游戏目录、账号和已安装的版本不受影响。",
         ];
         let ask = theme::Confirm {
             id: "aicraft-reset-settings",
@@ -7903,6 +9120,48 @@ impl App {
         }
     }
 
+    /// 落点上已经有同名文件时问一句：换掉，还是算了。
+    ///
+    /// 不弹这个框的话，下载器会把「文件已经在、校验也对」当成成功直接跳过，
+    /// 界面上什么都不发生 —— 玩家会以为按钮坏了。
+    fn replace_confirm_modal(&mut self, ctx: &egui::Context, busy: bool) {
+        let Some(ask) = self.pending_replace.as_ref() else {
+            return;
+        };
+        let folder = ask
+            .dest
+            .parent()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default();
+        let existing = ask.existing.clone();
+        let detail = format!("它会替换掉 {} 里那一份。", folder);
+        let lines: &[&str] = &[
+            &detail,
+            "替换会重新下载一遍，把盘上那份覆盖掉；存档和设置不受影响。",
+        ];
+        let ask = theme::Confirm {
+            id: "aicraft-replace-file",
+            title: "这个文件已经装过了",
+            subject: Some(&existing),
+            lines,
+            danger: false,
+            warn: false,
+            confirm: "替换",
+            width: 400.0,
+        };
+        match theme::confirm_dialog(ctx, busy, ask) {
+            theme::Answer::Confirmed => {
+                let Some(ask) = self.pending_replace.take() else {
+                    return;
+                };
+                aicraft_core::audit::action(format!("资源下载：替换 {}", ask.existing));
+                self.push_download(ask.want.replacing_file(&ask.old_path));
+            }
+            theme::Answer::Dismissed => self.pending_replace = None,
+            theme::Answer::Pending => {}
+        }
+    }
+
     /// 下载时贴在窗口底部的进度条：进度、速度、取消。
     ///
     /// 用 `Area` 而不是 `Modal`：它要浮在正文之上、贴着底边，
@@ -7954,6 +9213,277 @@ impl App {
             if let Some(view) = self.launch_view.as_mut() {
                 view.cancel();
             }
+        }
+    }
+
+    /// 每帧推一把队列：收线程回来的话、按上限放新的出去。
+    ///
+    /// 放在 `logic` 里而不是画界面的那一帧：`pump` 会起线程，而绘制里
+    /// 起线程会让这一帧的布局和下一帧对不上（刚起的那份还没排到行里）。
+    fn pump_downloads(&mut self) {
+        let game_dir = PathBuf::from(&self.game_dir);
+        let staging = aicraft_core::settings::data_dir().join("downloads");
+        self.downloads.pump(&game_dir, &staging);
+    }
+
+    /// 收队列里各条线程的回话。
+    fn poll_downloads(&mut self) {
+        let lines = self.downloads.poll();
+        let mut installed = false;
+        for (line, ok) in lines {
+            if ok {
+                logging::info(line);
+                installed = true;
+            } else {
+                logging::warn(line);
+            }
+        }
+        // 装进实例的东西要马上在「管理」页看得见，否则玩家下完切过去
+        // 还是一片旧列表，以为没装上。
+        if installed
+            && let Some(state) = self.manage.as_mut()
+        {
+            state.reload(Path::new(&self.game_dir));
+        }
+        // 下好的整合包交给导入流程。导入要玩家确认实例名，所以一次只交一份；
+        // `take_pack_file` 见到全局 `busy` 会拒收，那就留着下一帧再交。
+        if self.busy.is_none()
+            && !self.pack.busy()
+            && let Some(path) = self.downloads.take_next_pack()
+        {
+            self.take_pack_file(path);
+        }
+    }
+
+    /// 下载队列那张卡片：几个文件一起下的时候，一行一份，摊在屏幕底部。
+    ///
+    /// 和 [`App::progress_panel`] 分工：那条跟的是「装游戏 / 装加载器」这一整件事，
+    /// 一次只能有一件；这里跟的是资源下载，几份文件各自跑各自的线程。
+    /// 两者同时出现时队列排在下面，互不遮挡。
+    ///
+    /// 收起之后只剩左下角一枚小胶囊，一行「箭头 + 百分比」——
+    /// 玩家想接着逛页面时，这块不该一直占着视线；完整信息在悬停提示里。
+    fn downloads_panel(&mut self, ctx: &egui::Context) {
+        if self.downloads.is_empty() || self.launch_view.is_some() {
+            return;
+        }
+        let collapsed = self.downloads.collapsed;
+        // 不透明白底，不走 `card_fill()`：那张卡片后面常常压着壁纸和按钮，
+        // 半透明时底下的字会从行缝里透出来，和队列里的文件名叠成两层。
+        // 磨砂那一套是给「启动 / 装游戏」那种整屏遮罩用的，这里不需要。
+        let fill = theme::CARD;
+        let mut cancel_id: Option<u64> = None;
+        let mut clear_clicked = false;
+        let mut toggle_clicked = false;
+
+        if collapsed {
+            // 收起之后只剩左下角一枚小胶囊，宽度稳稳压在侧边栏以内。
+            //
+            // 以前是横着一行「1 个下载中 · 8% 35.6 KB/s」，字一多就比侧边栏还宽，
+            // 从导航栏底下探出去一截，看着像贴错了地方。拆成两行之后还是不放心 ——
+            // 速度那一行再长也是白占地方。现在只留**一行**：箭头加百分比，
+            // 有多个文件时前面挂个数量。速度、文件数这些细节全放进悬停提示，
+            // 想看清楚就把鼠标停上去，或者点一下把卡片重新摊开。
+            //
+            // 这样最长的文案是「已完成」（三字）和「2 · 100%」，离 `NAV_WIDTH`
+            // 还留着大半截余量，换字号、换语言都不会再探出去。
+            let active = self.downloads.active();
+            let frac = self.downloads.overall_frac();
+            let speed = self.downloads.overall_speed();
+            let head = if active > 0 {
+                match frac {
+                    Some(frac) if active > 1 => format!("{active} · {:.0}%", frac * 100.0),
+                    Some(frac) => format!("{:.0}%", frac * 100.0),
+                    None => format!("{active} 个"),
+                }
+            } else {
+                "已完成".to_string()
+            };
+            let tip = if active > 0 {
+                let speed = if speed >= 1.0 {
+                    format!("{}/s", human_size(speed))
+                } else {
+                    "速度待测".to_string()
+                };
+                match frac {
+                    Some(frac) => {
+                        format!("{active} 个下载中 · {:.0}% · {speed}，点击展开", frac * 100.0)
+                    }
+                    None => format!("{active} 个下载中 · {speed}，点击展开"),
+                }
+            } else {
+                format!("{} 个已完成，点击展开", self.downloads.finished())
+            };
+            egui::Area::new(egui::Id::unique("aicraft-downloads-pill"))
+                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -16.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let frame = egui::Frame::NONE
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(theme::RADIUS_CARD)
+                        .inner_margin(egui::Margin::symmetric(9, 6))
+                        .shadow(egui::Shadow {
+                            offset: [0, 4],
+                            blur: 16,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(26),
+                        })
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                            ui.horizontal(|ui| {
+                                // 箭头指向上方：点一下把卡片重新摊开。
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(13.0, 13.0),
+                                    egui::Sense::click(),
+                                );
+                                theme::chevron_glyph(
+                                    ui.painter(),
+                                    rect.center(),
+                                    1.0,
+                                    theme::hover_fill(
+                                        theme::TEXT_WEAK,
+                                        theme::accent_strong(),
+                                        theme::hover_t(
+                                            ui.ctx(),
+                                            response.id.with("hover"),
+                                            response.hovered(),
+                                        ),
+                                    ),
+                                );
+                                if theme::hand(response).clicked() {
+                                    toggle_clicked = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(head)
+                                        .size(12.0)
+                                        .color(theme::TEXT_WEAK),
+                                );
+                            });
+                        });
+                    frame.response.on_hover_text(tip);
+                });
+            if toggle_clicked {
+                self.downloads.collapsed = false;
+            }
+            return;
+        }
+
+        let (rows, rest) = self.downloads.views(queue::VISIBLE_ROWS);
+        let active = self.downloads.active();
+        let finished = self.downloads.finished();
+        let speed = self.downloads.overall_speed();
+        let waiting = self.downloads.waiting();
+        let head = if active > 0 {
+            if waiting > 0 {
+                format!("正在下载 {} 个文件 · {} 个排队", active, waiting)
+            } else {
+                format!("正在下载 {} 个文件", active)
+            }
+        } else {
+            "下载完成".to_string()
+        };
+
+        egui::Area::new(egui::Id::unique("aicraft-downloads-panel"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -16.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(26),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(560.0);
+                        ui.horizontal(|ui| {
+                            // 左侧那枚箭头：点一下把卡片收成小胶囊。
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(18.0, 18.0),
+                                egui::Sense::click(),
+                            );
+                            theme::chevron_glyph(
+                                ui.painter(),
+                                rect.center(),
+                                0.0,
+                                theme::hover_fill(
+                                    theme::TEXT_FAINT,
+                                    theme::accent_strong(),
+                                    theme::hover_t(
+                                        ui.ctx(),
+                                        response.id.with("hover"),
+                                        response.hovered(),
+                                    ),
+                                ),
+                            );
+                            if theme::hand(response).clicked()
+                            {
+                                toggle_clicked = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(head)
+                                    .size(12.5)
+                                    .color(theme::TEXT_WEAK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if finished > 0
+                                        && theme::small_ghost_button(
+                                            ui,
+                                            "清除已完成",
+                                            true,
+                                            84.0,
+                                        )
+                                        .clicked()
+                                    {
+                                        clear_clicked = true;
+                                    }
+                                    if speed >= 1.0 {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}/s",
+                                                human_size(speed)
+                                            ))
+                                            .size(12.0)
+                                            .color(theme::accent_strong()),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        for row in &rows {
+                            let hit = download_row(ui, row);
+                            if hit {
+                                cancel_id = Some(row.id);
+                            }
+                        }
+                        if rest > 0 {
+                            ui.label(
+                                egui::RichText::new(format!("还有 {} 个未列出", rest))
+                                    .size(11.5)
+                                    .color(theme::TEXT_FAINT),
+                            );
+                        }
+                    });
+            });
+
+        if toggle_clicked {
+            self.downloads.collapsed = true;
+        }
+        if clear_clicked {
+            self.downloads.clear_finished();
+        }
+        if let Some(id) = cancel_id {
+            aicraft_core::audit::action("下载队列：取消一个下载");
+            self.downloads.cancel(id);
         }
     }
 
@@ -8159,7 +9689,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(if phase.is_some() {
-                                        "这一步没有百分比".to_string()
+                                        "此步骤没有百分比进度".to_string()
                                     } else if let Some(goal) = bytes_total {
                                         format!(
                                             "已下载 {} / {}",
@@ -8222,8 +9752,8 @@ impl App {
         }
     }
 
-    /// 轮询后台消息。
-    fn poll(&mut self) {
+    /// 轮询后台消息。`now` 是 egui 时间（秒），用来算下载速度与停留计时。
+    fn poll(&mut self, now: f64) {
         let Some(rx) = &self.rx else { return };
         let mut logs = Vec::new();
         let mut finished = false;
@@ -8282,7 +9812,7 @@ impl App {
                 // 这个分支只记旗标：真正关窗口得在 ui() 里发 ViewportCommand。
                 TaskMsg::GameRunning(pid) => {
                     self.launch_phase =
-                        Some((LAUNCH_STEPS, LAUNCH_STEPS, "等游戏窗口出现…".to_string()));
+                        Some((LAUNCH_STEPS, LAUNCH_STEPS, "等待游戏窗口出现…".to_string()));
                     // 记下 pid：「等窗口」回来的时候要拿它安排重开。
                     self.launching_pid = Some(pid);
                 }
@@ -8305,14 +9835,14 @@ impl App {
                 }
                 TaskMsg::LaunchIssue(issue) => {
                     self.launch_issue = Some(issue);
+                    // 上一张弹窗复制过，不代表这一张也复制过。
+                    self.launch_issue_copied = false;
                     // 新一轮失败是另一张弹窗，值得再弹一次：把「演完了」
                     // 抹回「还没开始」，动画从这一帧重新计时。
                     self.issue_pop_at = None;
                 }
                 TaskMsg::Verified { version, problems } => {
-                    if problems > 0 {
-                        self.verify_prompt = Some((version, problems));
-                    }
+                    apply_verified(&mut self.verify_prompt, self.manage.as_mut(), &version, problems);
                 }
                 TaskMsg::Installed => {
                     installed = true;
@@ -8338,23 +9868,6 @@ impl App {
                     }
                     self.version_mgr.installing = None;
                 }
-                TaskMsg::ModInstalled(result) => match result {
-                    Ok(text) => self.resources.notice = Some((text, true)),
-                    Err(e) => self.resources.notice = Some((e, false)),
-                },
-                TaskMsg::PackDownloaded(result) => match result {
-                    Ok(path) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("整合包")
-                            .to_string();
-                        self.resources.notice = Some((format!("{} 下好了，接着装", name), true));
-                        // busy 要到 Finished 才清，先搁一帧，等那边收尾再读清单
-                        self.pack_download = Some(path);
-                    }
-                    Err(e) => self.resources.notice = Some((e, false)),
-                },
                 TaskMsg::Exported(result) => {
                     if let Some(state) = self.manage.as_mut() {
                         state.exporting = None;
@@ -8362,13 +9875,13 @@ impl App {
                             Ok(report) if report.cancelled => ("导出已取消".to_string(), false),
                             Ok(report) => (
                                 format!(
-                                    "导出好了：{} 个文件，{}",
+                                    "导出完成：{} 个文件，{}",
                                     report.files,
                                     human_size(report.bytes as f64)
                                 ),
                                 true,
                             ),
-                            Err(e) => (format!("导出失败: {}", e), false),
+                            Err(e) => (format!("导出失败：{}", e), false),
                         });
                     }
                     if let Ok(report) = result
@@ -8387,8 +9900,30 @@ impl App {
                         }
                     }
                 }
-                TaskMsg::ModUpdates(list) => {
-                    if let Some(state) = self.manage.as_mut() {
+                TaskMsg::ModScanProgress { generation, event } => {
+                    self.update_tasks.on_scan_progress(generation, &event);
+                }
+                TaskMsg::ModUpdateFile {
+                    generation,
+                    index,
+                    filename,
+                    total_bytes,
+                } => {
+                    self.update_tasks
+                        .on_update_file(generation, index, &filename, total_bytes);
+                }
+                TaskMsg::ModUpdateBytes { generation, bytes } => {
+                    self.update_tasks.on_update_bytes(generation, bytes, now);
+                }
+                TaskMsg::ModUpdateDone { generation, index, ok } => {
+                    self.update_tasks.on_update_done(generation, index, ok);
+                }
+                TaskMsg::ModUpdates { generation, list } => {
+                    // 只有「当前这一轮、没被取消」的结果才写进 updates；
+                    // 取消后迟到的半截/整份结果一律不认。
+                    if self.update_tasks.accept_updates(generation)
+                        && let Some(state) = self.manage.as_mut()
+                    {
                         state.set_updates(list);
                         // AICRAFT_UPDATE_PICK=1：检查完直接把「全部更新」那张表摊开，
                         // 截图用。真点一次留给人自己做。
@@ -8400,14 +9935,16 @@ impl App {
                         }
                     }
                 }
-                TaskMsg::ModUpdated { done, failed } => {
-                    if let Some(state) = self.manage.as_mut() {
+                TaskMsg::ModUpdated { generation, done, failed } => {
+                    if self.update_tasks.accept_updated(generation)
+                        && let Some(state) = self.manage.as_mut()
+                    {
                         state.update_busy = None;
                         state.update_notice = Some(if failed.is_empty() {
                             (format!("更新了 {} 个模组", done), true)
                         } else {
                             (
-                                format!("更新了 {} 个，{} 个失败（看日志）", done, failed.len()),
+                                format!("已更新 {} 个，{} 个失败（详见日志）", done, failed.len()),
                                 false,
                             )
                         });
@@ -8418,6 +9955,9 @@ impl App {
                         logging::warn(line);
                     }
                 }
+                // 模组下载的结束消息走 `mod_download_rx`（一次一个文件的独立通道），
+                // 不会出现在全局 `rx` 里；这里只是让匹配保持穷尽。
+                TaskMsg::ModDownloadDone { .. } => {}
                 TaskMsg::Account(account) => {
                     // 正版登录成功：账号文件已经被 finish_login 写好，
                     // 这里重新读一遍是为了让左栏列表立刻多出这一条。
@@ -8690,13 +10230,6 @@ impl App {
         if installed {
             self.rescan();
         }
-        // 刚下完的整合包：等 busy 真的清空了再读清单。
-        // 上面那段只在 finished 时清 busy，中途别的消息进来时它还在，
-        // 这时候交出去会被 take_pack_file 的守卫挡回来，包就白下了。
-        if self.busy.is_none()
-            && let Some(path) = self.pack_download.take() {
-            self.take_pack_file(path);
-        }
         if relaunch.is_some() {
             self.start_launch();
         }
@@ -8808,6 +10341,42 @@ fn has_crash_files(dir: &Path) -> bool {
     })
 }
 
+/// 这个实例的游戏目录本身（游戏把 `logs/`、`config/`、`screenshots/` 写在这里）。
+///
+/// 和上面两条日志路径一样，只认「盘上真有这个目录」：实例刚建、游戏还没
+/// 跑过一次时版本目录可能并不存在，这时「浏览更多」里那一行该灰着，
+/// 而不是点了弹一个空的资源管理器。
+pub(crate) fn game_root_dir(run_dir: &Path) -> Option<PathBuf> {
+    if run_dir.is_dir() {
+        return Some(run_dir.to_path_buf());
+    }
+    None
+}
+
+/// 这个实例的 `config/` 目录（游戏与模组的配置文件）。
+pub(crate) fn game_config_dir(run_dir: &Path) -> Option<PathBuf> {
+    sub_dir(run_dir, "config")
+}
+
+/// 这个实例的 `screenshots/` 目录（游戏里按 F2 截的图）。
+pub(crate) fn game_screens_dir(run_dir: &Path) -> Option<PathBuf> {
+    sub_dir(run_dir, "screenshots")
+}
+
+/// `run_dir` 底下那个子目录；不存在、或者同名的是个文件，都算没有。
+///
+/// 只问不建：「浏览更多」是个入口，不是安装步骤。为了让人点一下就凭空
+/// 在玩家盘上多出 `config/`、`screenshots/`，那是改盘的事，该由游戏自己
+/// 或者安装流程决定。`is_dir()` 顺带把同名的普通文件挡掉 —— 那种路径交给
+/// 资源管理器，只会弹一句「找不到」。
+fn sub_dir(run_dir: &Path, name: &str) -> Option<PathBuf> {
+    let dir = run_dir.join(name);
+    if dir.is_dir() {
+        return Some(dir);
+    }
+    None
+}
+
 fn open_in_explorer(path: &Path) {
     let mut cmd = aicraft_core::spawn::silent(aicraft_core::sysbin::windows_exe("explorer"));
     if path.is_dir() {
@@ -8873,6 +10442,28 @@ fn installed_mod_names(game_dir: &Path, instance: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// 落点旁边是不是已经躺着一个同名文件。
+///
+/// 只认「装好了的那一份」：`.part` 是没下完的半截，`.part.lock` 是抢锁的
+/// 标记，把它们当成「已经装了」会让玩家在断网续传时被问一句莫名其妙的
+/// 「要替换吗」。
+///
+/// 比对走 [`crate::resources::same_mod`]：我们自己落盘时会加 `[中文名]` 前缀，
+/// 玩家也可能把 `sodium.jar` 改成 `sodium-fabric-0.6.jar`，字面相等太窄。
+fn existing_file(dest: &Path) -> Option<String> {
+    let dir = dest.parent()?;
+    let want = dest.file_name()?.to_str()?;
+    for item in aicraft_core::instance::list_files(dir, &[]) {
+        if item.name.ends_with(".part") || item.name.ends_with(".part.lock") {
+            continue;
+        }
+        if crate::resources::same_mod(&item.name, want) {
+            return Some(item.name);
+        }
+    }
+    None
 }
 
 /// 新装的版本要不要当场隔出来。
@@ -9013,8 +10604,8 @@ fn spawn_reopen_watcher(pid: u32) {
     let path = exe.display().to_string().replace('\'', "''");
     let script = format!(
         "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; \
-         Start-Process -FilePath '{}'",
-        pid, path
+         Start-Process -FilePath '{}' -ArgumentList '{}'",
+        pid, path, AFTER_GAME_FLAG
     );
     let mut cmd = aicraft_core::spawn::silent(aicraft_core::sysbin::powershell());
     cmd.arg("-NoProfile")
@@ -9025,6 +10616,177 @@ fn spawn_reopen_watcher(pid: u32) {
     if let Err(e) = cmd.spawn() {
         logging::warn(format!("无法安排游戏结束后重启启动器：{}", e));
     }
+}
+
+/// 选的是「关闭启动器」这一档：游戏结束后启动器不回来了，可崩了还是得有人说一声。
+///
+/// 这一档不能把窗口拉回来 —— 玩家选的就是「别再回来」。但「游戏一闪就没了、
+/// 屏幕上什么都没有」正是这次要修的那种沉默，所以让看门狗自己弹一个系统消息框：
+/// 一句话说清出了事，再给他一条通往日志的路。
+///
+/// 为什么判断正常退出不用退出码：`WaitForExit()` 的 `ExitCode` 在
+/// 「另起一个进程去等」这种情形下读不出来（实测是空的）。日志里那句
+/// `Stopping!` 反而是 Minecraft 自己关停时一定会写的，比退出码可靠。
+fn spawn_crash_watcher(pid: u32, log_path: &Path) {
+    let script = crash_watcher_script(pid, log_path);
+    let mut cmd = aicraft_core::spawn::silent(aicraft_core::sysbin::powershell());
+    // 跟 `spawn_reopen_watcher` 一样：`spawn::silent` 已经带了 CREATE_NO_WINDOW，
+    // 再叠 `-WindowStyle Hidden` 会把退出码搅坏，而且那样连消息框都出不来。
+    cmd.arg("-NoProfile").arg("-Command").arg(script);
+    if let Err(e) = cmd.spawn() {
+        logging::warn(format!("无法安排游戏结束后的提示：{}", e));
+    }
+}
+
+/// 看门狗要跑的那段 PowerShell。单独拎出来是为了能直接钉住它说了什么。
+fn crash_watcher_script(pid: u32, log_path: &Path) -> String {
+    // PowerShell 单引号字符串里，单引号要写两遍
+    let log = log_path.display().to_string().replace(char::from(39), "''");
+    // 三段判断，顺序有讲究：先等进程、再判「正常关停」、最后才弹。
+    // 缺日志也照弹 —— 磁盘上没有这一份，恰恰是最需要有人开口的那种，
+    // 只是话不一样（那时按「是」也不该去开一个不存在的文件）。
+    format!(
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; \
+         $have = Test-Path -LiteralPath '{log}'; \
+         if ($have) {{ \
+             $t = Get-Content -Raw -LiteralPath '{log}' -ErrorAction SilentlyContinue; \
+             if ($t -and $t.Contains('Stopping!')) {{ exit 0 }} \
+         }}; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $why = '游戏异常退出，未走完正常的关停流程。'; \
+         $btns = [System.Windows.Forms.MessageBoxButtons]::YesNo; \
+         if (-not $have) {{ $why = '游戏意外退出，且未留下日志。'; \
+             $btns = [System.Windows.Forms.MessageBoxButtons]::OK }}; \
+         $msg = $why + [Environment]::NewLine + [Environment]::NewLine + \
+                '日志：' + '{log}'; \
+         if ($have) {{ $msg = $msg + [Environment]::NewLine + [Environment]::NewLine + \
+                '是否现在打开这份日志？' }}; \
+         $r = [System.Windows.Forms.MessageBox]::Show($msg, 'AICraft Launcher', $btns, \
+              [System.Windows.Forms.MessageBoxIcon]::Warning); \
+         if ($have -and $r -eq [System.Windows.Forms.DialogResult]::Yes) {{ \
+             Start-Process -FilePath 'notepad.exe' -ArgumentList '{log}' }}"
+    )
+}
+
+/// 队列一行的左右两块各占哪儿。
+///
+/// 分开算而不是交给同一个横向布局去挤：右边那一串（进度 / 速度 / 取消键）
+/// 是右往左排的，宽度不够时它会从**左边**溢出，正好压到文件名上 ——
+/// 长名字那一行看着就像两段字叠在一起。给右边留死宽度，左边就再也
+/// 越不过去，名字太长只会自己截断。
+fn download_row_columns(text: egui::Rect) -> (egui::Rect, egui::Rect) {
+    // 272 = 取消键 56 + 速度 56 + 进度 150 + 两道间距与一点余量。
+    // 进度那句最长是「9.9 MB / 99.9 MB（100%）」，量下来约 150。
+    let split = (text.max.x - 272.0).max(text.min.x + 80.0);
+    let left = egui::Rect::from_min_max(text.min, egui::pos2(split - 12.0, text.max.y));
+    let right = egui::Rect::from_min_max(egui::pos2(split, text.min.y), text.max);
+    (left, right)
+}
+
+/// 队列卡片上的一行：左边文件名，右边进度与「取消」。
+///
+/// 左右两块各占一条**算好的**矩形：交给同一个横向布局去挤，长文件名会把
+/// 右边那串数字顶出去，最后两边叠在一起（截图里 carpet 那一行就是这么糊的）。
+///
+/// 返回 true 表示玩家点了取消 —— 真正的取消动作留给调用方做，
+/// 这里不碰队列（借着一整份 `Queue` 画界面时再改它就是借两次）。
+fn download_row(ui: &mut egui::Ui, row: &queue::RowView) -> bool {
+    let mut cancel = false;
+    // 行高 34：上面 22 是字，下面 3 是细进度条，中间留 9 的空。
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 34.0),
+        egui::Sense::hover(),
+    );
+    let text_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.max.x, rect.max.y - 9.0),
+    );
+
+    // ---- 右边：进度、速度、取消键（从右往左排） ----
+    let (left, right) = download_row_columns(text_rect);
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right_ui.spacing_mut().item_spacing.x = 8.0;
+    // 已经结束的那几行不摆取消键：它点下去什么都不会发生。
+    if !matches!(
+        row.state,
+        queue::JobState::Done | queue::JobState::Failed | queue::JobState::Cancelled
+    ) {
+        let label = if row.cancelling { "停止中…" } else { "取消" };
+        if theme::small_ghost_button(&mut right_ui, label, !row.cancelling, 56.0).clicked() {
+            cancel = true;
+        }
+    }
+    if !row.speed.is_empty() {
+        right_ui.label(
+            egui::RichText::new(row.speed.clone())
+                .size(11.0)
+                .color(theme::accent_strong()),
+        );
+    }
+    right_ui.add(
+        egui::Label::new(
+            egui::RichText::new(row.detail.clone())
+                .size(11.0)
+                .color(if row.state == queue::JobState::Failed {
+                    theme::DANGER
+                } else {
+                    theme::TEXT_FAINT
+                }),
+        )
+        .truncate(),
+    );
+
+    // ---- 左边：文件名。放不下就截断，绝不越过右边那块 ----
+    let color = match row.state {
+        queue::JobState::Failed => theme::DANGER,
+        queue::JobState::Cancelled => theme::TEXT_FAINT,
+        queue::JobState::Done => theme::TEXT_WEAK,
+        _ => theme::TEXT,
+    };
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    left_ui.add(
+        egui::Label::new(egui::RichText::new(row.label.clone()).size(12.0).color(color))
+            .truncate(),
+    );
+
+    // ---- 底下那条细进度：不占额外高度，扫一眼就知道谁快下完了 ----
+    let track = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.max.y - 3.0),
+        egui::vec2(rect.width(), 3.0),
+    );
+    match row.frac {
+        Some(frac) => {
+            ui.painter()
+                .rect_filled(track, egui::CornerRadius::same(2), theme::TRACK);
+            let filled = egui::Rect::from_min_size(
+                track.min,
+                egui::vec2(track.width() * frac, track.height()),
+            );
+            ui.painter().rect_filled(
+                filled,
+                egui::CornerRadius::same(2),
+                theme::accent_fill(),
+            );
+        }
+        None => {
+            // 没有总量：一条灰轨就够，别假装知道进度。
+            ui.painter()
+                .rect_filled(track, egui::CornerRadius::same(2), theme::TRACK);
+            if row.state == queue::JobState::Running {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    cancel
 }
 
 /// 不知道百分比时的进度条：一条来回扫的光带。
@@ -9038,8 +10800,10 @@ pub(crate) fn indeterminate_bar(ui: &mut egui::Ui, height: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter();
 
-    // 轨道
-    painter.rect_filled(rect, egui::CornerRadius::same(9), theme::BG_BOTTOM);
+    // 轨道是胶囊：圆角取高度的一半，跟开关轨道同一条规则 —— 这条不是「一块面
+    // 的圆角」，是按形状算出来的，所以不套那三档。
+    let pill = egui::CornerRadius::same((rect.height() / 2.0) as u8);
+    painter.rect_filled(rect, pill, theme::BG_BOTTOM);
 
     // 光带：宽度是轨道的 34%，位置用时间的正弦来回摆，周期约 1.6 秒。
     let time = ui.input(|i| i.time);
@@ -9052,10 +10816,14 @@ pub(crate) fn indeterminate_bar(ui: &mut egui::Ui, height: f32) {
         egui::vec2(band_w, rect.height()),
     );
     let clipped = painter.with_clip_rect(rect.intersect(ui.clip_rect()));
-    clipped.rect_filled(band, egui::CornerRadius::same(9), theme::accent_soft());
+    clipped.rect_filled(
+        band,
+        egui::CornerRadius::same(theme::RADIUS_CARD),
+        theme::accent_soft(),
+    );
     clipped.rect_filled(
         band.shrink2(egui::vec2(0.0, 3.0)),
-        egui::CornerRadius::same(6),
+        egui::CornerRadius::same(theme::RADIUS_CHIP),
         theme::accent_fill(),
     );
 
@@ -9196,14 +10964,14 @@ fn do_install(
     };
 
     if !aicraft_core::transport::curl_available() {
-        return Err("找不到 curl.exe，无法下载".to_string());
+        return Err("未找到 curl.exe，无法下载".to_string());
     }
 
     // 先探一下游戏目录能不能写。不探的话要等清单、资源索引、几百 MB 都走完
     // 才会在「创建版本目录」那一步失败，白等一场。
     if !aicraft_core::settings::is_writable_dir(game_dir) {
         return Err(format!(
-            "游戏目录写不进去：{}\n原因可能是：这个启动器所在的文件夹带了低完整性标记（沙箱或安全策略），进程被降权，写不进别的位置。\n可以试试：把启动器换个文件夹再启动、用「以管理员身份运行」、或在「版本管理 → 目录列表」里换一个能写的游戏目录。",
+            "游戏目录无法写入：{}\n可能原因：启动器所在文件夹带有低完整性标记（沙箱或安全策略），进程被降权，无法写入其他位置。\n可尝试：将启动器移至其他文件夹后重新启动、以管理员身份运行，或在「版本管理 → 目录列表」中更换为可写入的游戏目录。",
             game_dir.display()
         ));
     }
@@ -9287,7 +11055,7 @@ fn do_install(
     )?;
 
     if report.cancelled {
-        send("已取消，剩下的文件不下了".to_string());
+        send("已取消，剩余文件不再下载".to_string());
         return Ok(());
     }
 
@@ -9439,21 +11207,30 @@ struct LaunchOptions {
 
 /// 按设置算出这次该给游戏多大的窗口。
 ///
+/// 实例自己带了一套就用它的，否则跟全局——和内存、Java、JVM 参数同一套口径。
+///
 /// 四种情况：
 /// - 自动：不传，让游戏记住上次的大小；
 /// - 指定宽高：照 `window_width/window_height` 传；
 /// - 最大化：拿屏幕工作区尺寸当窗口尺寸。Minecraft 没有「最大化」参数，
 ///   铺满可用桌面就是这个意思（不是独占全屏）；
-/// - 全屏：尺寸交给游戏，另由 [`is_fullscreen`] 决定要不要加 `--fullscreen`。
+/// - 全屏：尺寸交给游戏，另由 [`is_fullscreen_for`] 决定要不要加 `--fullscreen`。
 ///
 /// 工作区尺寸由 `screen::prefetch()` 在启动时后台量好；真走到这里还没量到
 /// 就当场量一次（约 0.3 秒），宁可等一下也别让「最大化」无声失效。
-fn window_size(settings: &Settings) -> (Option<u32>, Option<u32>) {
-    match settings.window_mode {
+fn window_size_for(
+    own: &aicraft_core::instancecfg::InstanceConfig,
+    settings: &Settings,
+) -> (Option<u32>, Option<u32>) {
+    // 实例自己有一套就听它的，否则跟全局。
+    let (mode, width, height) = if own.follow_global {
+        (settings.window_mode, settings.window_width, settings.window_height)
+    } else {
+        (own.window_mode, own.window_width, own.window_height)
+    };
+    match mode {
         aicraft_core::WindowMode::Auto | aicraft_core::WindowMode::Fullscreen => (None, None),
-        aicraft_core::WindowMode::Fixed => {
-            (Some(settings.window_width), Some(settings.window_height))
-        }
+        aicraft_core::WindowMode::Fixed => (Some(width), Some(height)),
         aicraft_core::WindowMode::Maximized => match aicraft_core::screen::cached()
             .or_else(aicraft_core::screen::detect)
         {
@@ -9466,9 +11243,9 @@ fn window_size(settings: &Settings) -> (Option<u32>, Option<u32>) {
 
 /// 这一份实例这次启动该用的内存 / JVM 参数 / Java。
 ///
-/// 实例自己带了一套就用它的，否则跟全局。**只在这三项上分叉**：最小内存、
-/// 窗口大小这些仍然听全局——玩家只是想让这一份多吃点内存，不该顺手把
-/// 窗口也变成另一个样子。
+/// 实例自己带了一套就用它的，否则跟全局。**只在这三项上分叉**：最小内存
+/// 仍听全局（它是高级选项，实例页没有这一栏）。窗口与 JVM 调优各有自己的
+/// 入口（[`window_size_for`] / [`tune_jvm_for`]），不从这里出去。
 fn launch_config_for(
     own: &aicraft_core::instancecfg::InstanceConfig,
     settings: &Settings,
@@ -9486,9 +11263,29 @@ fn launch_config_for(
     (own.memory_mb(), own.extra_jvm_args(), own.java_path.clone())
 }
 
-/// 这次要不要以独占全屏启动。
-fn is_fullscreen(settings: &Settings) -> bool {
-    settings.window_mode == aicraft_core::WindowMode::Fullscreen
+/// 这次要不要以独占全屏启动。实例自己有一套就听它的，否则跟全局。
+fn is_fullscreen_for(
+    own: &aicraft_core::instancecfg::InstanceConfig,
+    settings: &Settings,
+) -> bool {
+    let mode = if own.follow_global {
+        settings.window_mode
+    } else {
+        own.window_mode
+    };
+    mode == aicraft_core::WindowMode::Fullscreen
+}
+
+/// 这次要不要按挑中的 Java 版本自动补一套 GC 调优参数。
+///
+/// 实例自己有一套就听它的，否则跟全局。老配置文件里没有这一项，读出来是
+/// `true`——与全局默认一致，升级之后行为不变。
+fn tune_jvm_for(own: &aicraft_core::instancecfg::InstanceConfig, settings: &Settings) -> bool {
+    if own.follow_global {
+        settings.tune_jvm
+    } else {
+        own.tune_jvm
+    }
 }
 
 /// 启动前校准账号：返回 (要用的账号, 面板上那句提示, 续期后的账号)。
@@ -9536,7 +11333,7 @@ fn prepare_launch_account(
                 return (
                     current.clone(),
                     Some(format!(
-                        "没能向 {} 确认登录是否还有效（{}），这次照原样启动。",
+                        "未能向 {} 确认登录状态（{}），本次按原状态启动。",
                         root, e.detail
                     )),
                     None,
@@ -9557,7 +11354,7 @@ fn prepare_launch_account(
         return (
             Account::offline(fallback_name),
             Some(format!(
-                "{} 的登录已经过期，又没有能续期的凭据，这次只能以离线身份进去。",
+                "{} 的登录已过期，且没有可续期的凭据，本次只能以离线身份进入。",
                 stored.name
             )),
             None,
@@ -9570,13 +11367,13 @@ fn prepare_launch_account(
     match store::renew_in_place(&path, &current.uuid, &auth::CurlHttp, client_id, false, |_| {}) {
         Ok(stored) => {
             let account = stored.to_account();
-            let note = format!("登录快要过期，已经提前续好了（{}）。", account.username);
+            let note = format!("登录即将过期，已提前完成续期（{}）。", account.username);
             (account.clone(), Some(note), Some(account))
         }
         Err(store::RenewError::Auth(e)) => (
             Account::offline(fallback_name),
             Some(format!(
-                "续期没成功（{}），这次以离线身份启动，正版服务器会进不去。",
+                "续期未能完成（{}），本次以离线身份启动，将无法进入正版服务器。",
                 describe_auth_error(e)
             )),
             None,
@@ -9584,7 +11381,7 @@ fn prepare_launch_account(
         Err(store::RenewError::Store(e)) => (
             Account::offline(fallback_name),
             Some(format!(
-                "续期没成功（{}），这次以离线身份启动，正版服务器会进不去。",
+                "续期未能完成（{}），本次以离线身份启动，将无法进入正版服务器。",
                 e
             )),
             None,
@@ -9611,6 +11408,29 @@ fn report_launch_step(tx: &Sender<TaskMsg>, step: usize, label: &str) {
 /// 界面按它把日志写成「已取消启动」而不是红色的「失败」——玩家自己停的事，
 /// 不该看起来像出了故障。
 const CANCELLED: &str = "已取消启动";
+
+/// 版本不在支持范围时的启动日志。范围文案取自 core，与面板提示同源，避免两处口径漂移。
+fn offline_skin_unsupported_log(base_version: &str) -> String {
+    format!(
+        "离线皮肤：版本 {} 不受支持（仅支持 {}），本次使用原版默认皮肤",
+        base_version,
+        aicraft_core::offline_skin::SUPPORTED_VERSIONS
+    )
+}
+
+/// 这次启动要不要给账户注入离线皮肤的系统属性。
+///
+/// 三个条件缺一不可：纯离线账户（`user_type == "legacy"` 且没挂第三方
+/// 皮肤站）、原版版本在受支持范围内、磁盘上确实存着这个 UUID 的皮肤配置
+/// 与贴图。正版（`msa`）与第三方（`mojang` + `api_root`）在这里直接
+/// 返回 false，启动参数不会多出任何一个字。
+fn offline_skin_applies(account: &Account, base_version: &str, accounts_dir: &Path) -> bool {
+    account.user_type == "legacy"
+        && account.api_root.is_none()
+        && aicraft_core::offline_skin::api_hosts_for(base_version).is_some()
+        && aicraft_core::offline_skin::load(accounts_dir, &account.uuid).is_some()
+        && aicraft_core::offline_skin::png_path(accounts_dir, &account.uuid).is_file()
+}
 
 /// 执行启动。返回游戏是否正常退出。
 ///
@@ -9763,7 +11583,7 @@ fn do_launch(
             aicraft_core::auth::yggdrasil::injector_path(&aicraft_core::settings::accounts_dir());
         if !injector.is_file() {
             return Err(format!(
-                "缺失 authlib-injector：{}。去「账户 → 第三方登录」重新登录一次会自动下好。",
+                "缺少 authlib-injector：{}。前往「账户 → 第三方登录」重新登录一次即可自动下载。",
                 injector.display()
             ));
         }
@@ -9782,6 +11602,63 @@ fn do_launch(
         log(aicraft_core::describe_tuning(major, opts.max_memory_mb));
     }
     cfg.extra_jvm_args = opts.extra_jvm_args.clone();
+
+    // 离线皮肤：只有「纯离线账户（legacy + 无第三方皮肤站）＋ 保存过皮肤 ＋
+    // 版本在支持范围内」才拉起本地只读会话服务，并往 JVM 参数里加成套的
+    // `-Dminecraft.api.*.host`。正版、第三方账户与未配置的离线账户一律
+    // 不碰这段，启动参数逐字不变。服务起不来也只记一条日志，照原路径启动。
+    // 这组属性放进 `override_jvm_args`（排在玩家手写的 `extra_jvm_args`
+    // 之后）：玩家设置里可能残留 MSP 等代理的 `-Dminecraft.api.*.host`，
+    // JVM 对同名 `-D` 取后出现的那个，排在前面会被它们盖掉。
+    let mut offline_skin_helper: Option<aicraft_core::offline_skin::SkinHelper> = None;
+    if account.user_type == "legacy" && account.api_root.is_none() {
+        let accounts_dir = aicraft_core::settings::accounts_dir();
+        // 原版版本号取继承链的根：子实例名（比如「生存整合包」）不是游戏版本。
+        let base_version = chain
+            .first()
+            .map(|raw| raw.id.as_str())
+            .unwrap_or(entry.name.as_str());
+        let saved = aicraft_core::offline_skin::load(&accounts_dir, &account.uuid);
+        if saved.is_some() && aicraft_core::offline_skin::api_hosts_for(base_version).is_none() {
+            log(offline_skin_unsupported_log(base_version));
+        } else if let Some(skin) = saved
+            && offline_skin_applies(account, base_version, &accounts_dir)
+        {
+            match aicraft_core::offline_skin::SkinHelper::start(
+                &accounts_dir,
+                &account.uuid,
+                &account.username,
+                skin.variant,
+            ) {
+                Ok(helper) => {
+                    match aicraft_core::offline_skin::api_host_args(
+                        base_version,
+                        helper.base_url(),
+                    ) {
+                        Some(args) => {
+                            cfg.override_jvm_args.extend(args);
+                            log(format!(
+                                "离线皮肤：已为 {} 启用本地皮肤服务（{}）",
+                                account.username,
+                                helper.base_url()
+                            ));
+                            offline_skin_helper = Some(helper);
+                        }
+                        None => {
+                            log("离线皮肤：该版本没有可用的系统属性，本次使用原版默认皮肤"
+                                .to_string());
+                        }
+                    }
+                }
+                Err(e) => {
+                    log(format!(
+                        "离线皮肤服务启动失败，本次按原版默认皮肤启动：{}",
+                        e
+                    ));
+                }
+            }
+        }
+    }
     cfg.window_width = opts.window_width;
     cfg.window_height = opts.window_height;
     cfg.fullscreen = opts.fullscreen;
@@ -9832,8 +11709,33 @@ fn do_launch(
     // 进程工作目录跟着实例走，避免模组里的相对路径写到根目录
     cmd.current_dir(&cfg.game_dir);
 
+    // 启动器是 GUI 子系统，没有控制台可写。不把游戏的 stdout/stderr 接住，
+    // 它在窗口出现之前说的话就随进程一起消失了 —— 而加载器拒绝启动时，
+    // 说的正是那几句话。接进文件，`modissue::diagnose` 会把它当成候选日志读。
+    let capture = aicraft_core::modissue::capture_path(&cfg.game_dir);
+    if let Some(parent) = capture.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::File::create(&capture) {
+        Ok(file) => {
+            // 两个句柄指向同一个文件、共用同一个写位置，stdout 与 stderr
+            // 交错落盘时不会互相盖掉。
+            let stderr = file.try_clone().ok();
+            cmd.stdout(std::process::Stdio::from(file));
+            if let Some(stderr) = stderr {
+                cmd.stderr(std::process::Stdio::from(stderr));
+            }
+        }
+        Err(e) => log(format!("未能建立启动日志 {}：{}", capture.display(), e)),
+    }
+
     let mut child = cmd.spawn().map_err(|e| format!("启动失败: {}", e))?;
     let pid = child.id();
+    // 把游戏 PID 交给辅助进程：它每半秒看一眼，游戏退出就自己收工。
+    // 启动器随后按设置退出（Reopen / 关闭）也不影响它继续守着这一局。
+    if let Some(helper) = offline_skin_helper.as_mut() {
+        helper.watch_game(pid);
+    }
 
     // 先把 pid 交出去：按设置，启动器可能马上就要退出，
     // 而「等游戏结束再回来」得靠这个 pid 交给别的进程去做。
@@ -9860,13 +11762,28 @@ fn do_launch(
         }
         if shown {
             log("游戏窗口已出现，启动器将按设置退出".to_string());
+            // 「游戏结束后拉回来」这一档：启动器马上就要退出了，得先留下话，
+            // 告诉下一个窗口「这一局跑在哪儿、从几点开始」。不写这张纸条，
+            // 被拉回来的启动器什么都不知道 —— 游戏崩了它也只会安静地坐着。
+            match launcher_mode {
+                aicraft_core::LauncherMode::Reopen => {
+                    aicraft_core::modissue::arm_pending(&cfg.game_dir, started_at);
+                }
+                // 「关闭启动器」这一档没有人会回来读那张纸条，可它同样需要有人
+                // 在游戏崩掉的时候说一句话。让看门狗直接弹一个系统消息框，
+                // 附一条通往 latest.log 的路。
+                aicraft_core::LauncherMode::Close => {
+                    spawn_crash_watcher(pid, &cfg.game_dir.join("logs").join("latest.log"));
+                }
+                aicraft_core::LauncherMode::KeepOpen => {}
+            }
         } else {
             log("未等到游戏窗口出现，启动器保持运行".to_string());
             // 窗口没出来有两种：进程自己先退了（多半是加载器拒绝了启动），
             // 或者只是模组太多还没读完。前者读得出原因，后者读不出 ——
             // 读不出时 `diagnose` 返回 None，界面就什么都不弹。
             if matches!(child.try_wait(), Ok(Some(_))) {
-                report_launch_issue(tx, &cfg.game_dir, started_at);
+                report_launch_issue(tx, diagnose_launch(&cfg.game_dir, started_at));
             }
         }
         let _ = tx.send(TaskMsg::GameWindow { pid, shown });
@@ -9889,25 +11806,75 @@ fn do_launch(
         }
     };
 
-    if status.success() {
-        log("游戏已正常退出".to_string());
-        Ok(())
-    } else {
+    // 这里不能只看退出码。
+    //
+    // Minecraft 崩溃时会弹一个崩溃界面，等玩家点掉它才退出 —— 那一路是
+    // **正常**返回 0 的。只看退出码的话，玩家关掉崩溃界面、回来看见启动器
+    // 好好的，什么都不知道。真正说明问题的是日志有没有写到 `Stopping!`。
+    if let Some(issue) = aicraft_core::modissue::verdict(&cfg.game_dir, started_at) {
         // 退出码只说「不是 0」，说不出为什么。日志里才有为什么。
-        report_launch_issue(tx, &cfg.game_dir, started_at);
-        Err(format!("游戏异常退出: {}", status))
+        report_launch_issue(tx, issue);
+        return Err(format!("游戏异常退出: {}", status));
     }
+    log("游戏已正常退出".to_string());
+    Ok(())
+}
+
+/// 启动阶段就失败时的那一份说明：诊断得出就照实说，读不出也照样给一张脸。
+fn diagnose_launch(run_dir: &Path, started_at: std::time::SystemTime) -> aicraft_core::modissue::Issue {
+    aicraft_core::modissue::diagnose(run_dir, &[], Some(started_at))
+        .unwrap_or_else(|| aicraft_core::modissue::unexplained(run_dir))
 }
 
 /// 读完日志，把「为什么没起来」送回界面。
 ///
 /// 这一步**不阻塞**也**不报错**：诊断纯属锦上添花，读不出就安静地什么都不做，
 /// 免得把一句「没能诊断出原因」盖在真正的失败信息上面。
-fn report_launch_issue(tx: &Sender<TaskMsg>, run_dir: &Path, started_at: std::time::SystemTime) {
-    if let Some(issue) = aicraft_core::modissue::diagnose(run_dir, &[], Some(started_at)) {
-        let _ = tx.send(TaskMsg::Log(format!("启动失败：{}", issue.summary())));
-        let _ = tx.send(TaskMsg::LaunchIssue(issue));
+fn report_launch_issue(tx: &Sender<TaskMsg>, issue: aicraft_core::modissue::Issue) {
+    // 读不出原因也要说一声：游戏一闪而过、盘上什么都没有 —— 玩家看到的只是
+    // 「没反应」。沉默等于让他自己去猜该看哪儿，所以哪怕只是一张「没找到
+    // 原因」的弹窗，也要把日志和崩溃报告的位置摆到他面前。
+    let _ = tx.send(TaskMsg::Log(format!("启动失败：{}", issue.summary())));
+    let _ = tx.send(TaskMsg::LaunchIssue(issue));
+}
+
+/// 把这张弹窗里的话拼成一段纯文本，交给「复制详情」。
+///
+/// 顺序照弹窗从上到下：结论 → 明细 → 原文 → 建议 → 文件位置。
+/// 玩家贴去论坛问人的时候，这一整段就是别人需要知道的全部。
+fn issue_report_text(issue: &aicraft_core::modissue::Issue) -> String {
+    let mut out = String::new();
+    out.push_str(issue.kind.title());
+    out.push('\n');
+    out.push_str(issue.kind.hint());
+    out.push('\n');
+    for line in &issue.details {
+        out.push_str(line.trim_start_matches('·').trim_start());
+        out.push('\n');
     }
+    if let Some(said) = &issue.diagnosis {
+        out.push_str("\n诊断结论：");
+        out.push_str(said);
+        out.push('\n');
+    }
+    if let Some(blamed) = &issue.blamed {
+        out.push_str(&format!("报告中点名：{}\n", blamed));
+    }
+    if !issue.advice.is_empty() {
+        out.push_str("\n建议的处理方式：\n");
+        for line in &issue.advice {
+            out.push_str("- ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if let Some(log) = &issue.log_file {
+        out.push_str(&format!("\n日志：{}\n", log.display()));
+    }
+    if let Some(report) = &issue.report {
+        out.push_str(&format!("崩溃报告：{}\n", report.display()));
+    }
+    out
 }
 
 /// 取消启动时，把已经拉起来的游戏收掉。
@@ -10011,7 +11978,7 @@ fn do_repair(
 
     // 先确认 curl 可用：它是唯一的传输后端，缺了就不必白跑一遍校验
     if !aicraft_core::transport::curl_available() {
-        return Err("找不到 curl.exe，无法下载。Windows 10 1803 及以上应自带。".to_string());
+        return Err("未找到 curl.exe，无法下载。Windows 10 1803 及以上版本应自带该程序。".to_string());
     }
 
     send("正在校验…".to_string());
@@ -10146,29 +12113,29 @@ fn describe_auth_error(error: auth::AuthError) -> String {
 
     let hint = match error.kind {
         AuthErrorKind::ClientNotPublic => {
-            "去 Azure 应用 → 身份验证，勾上「允许公共客户端流」"
+            "请前往 Azure 应用 → 身份验证，勾选「允许公共客户端流」"
         }
-        AuthErrorKind::NoXboxProfile => "先打开 https://www.xbox.com 登录一次，把 Xbox 档案建出来",
-        AuthErrorKind::NoXboxRegion => "需要把微软账号的地区改到支持 Xbox Live 的地方",
-        AuthErrorKind::ChildAccount => "让家长在 account.microsoft.com/family 里同意",
+        AuthErrorKind::NoXboxProfile => "请先访问 https://www.xbox.com 登录一次，创建 Xbox 档案",
+        AuthErrorKind::NoXboxRegion => "需将微软账号的地区更改为支持 Xbox Live 的地区",
+        AuthErrorKind::ChildAccount => "请让家长在 account.microsoft.com/family 中完成同意",
         AuthErrorKind::NotEntitled => {
-            "这个微软账号名下没有 Java 版：没在 minecraft.net 买过，Game Pass 也可能已经过期"
+            "此微软账号名下没有 Java 版：未在 minecraft.net 购买过，Game Pass 也可能已过期"
         }
         AuthErrorKind::GamePassNotActive => {
-            "Game Pass 在账号上，但 Java 版的授权还没落下来：确认订阅里勾了 Java 版，领完可能要等几分钟"
+            "Game Pass 已在该账号上，但 Java 版授权尚未生效：请确认订阅中已勾选 Java 版，领取后可能需要等待数分钟"
         }
         AuthErrorKind::ProfileMissing => {
-            "这个账号有 Java 版，只是还没建过游戏档案：去 minecraft.net 或官方启动器登录一次、设个名字就好"
+            "此账号拥有 Java 版，但尚未创建游戏档案：请前往 minecraft.net 或官方启动器登录一次并设置名称"
         }
         AuthErrorKind::AppNotApproved => {
-            "Mojang 还没批准这个 Azure 应用调用 Minecraft 服务，审批通过前请用离线模式（https://aka.ms/AppRegInfo）"
+            "Mojang 尚未批准此 Azure 应用调用 Minecraft 服务，审批通过前请使用离线模式（https://aka.ms/AppRegInfo）"
         }
         AuthErrorKind::MissingClientId => {
-            "这一份构建没有带 Azure 应用 ID，正版登录用不了；请用带 ID 的版本，或自己编译一份"
+            "此构建未包含 Azure 应用 ID，无法使用正版登录；请使用包含 ID 的版本，或自行编译"
         }
-        AuthErrorKind::Network => "检查网络；启动器走系统 curl，代理也要跟着设",
-        AuthErrorKind::Timeout | AuthErrorKind::Expired => "这次授权超时了，再点一次登录就好",
-        AuthErrorKind::Cancelled => "你在授权页点了拒绝",
+        AuthErrorKind::Network => "请检查网络；启动器通过系统 curl 下载，代理需同步配置",
+        AuthErrorKind::Timeout | AuthErrorKind::Expired => "本次授权超时，请重新点击登录",
+        AuthErrorKind::Cancelled => "授权已在授权页被拒绝",
         _ => "",
     };
 
@@ -10250,7 +12217,7 @@ fn run_dialog(script: &str, what: &str) -> Result<Option<PathBuf>, String> {
         .args(["-NoProfile", "-STA", "-Command", script])
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("无法启动{}: {}", what, e))?;
+        .map_err(|e| format!("无法启动{}：{}", what, e))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -10258,7 +12225,7 @@ fn run_dialog(script: &str, what: &str) -> Result<Option<PathBuf>, String> {
         return Err(if stderr.is_empty() {
             format!("{}异常退出（代码 {:?}）", what, output.status.code())
         } else {
-            format!("{}出错: {}", what, stderr)
+            format!("{}出错：{}", what, stderr)
         });
     }
 
@@ -10550,14 +12517,14 @@ fn offline_name_warning(name: &str) -> Option<String> {
     }
     if name.chars().count() > 16 {
         return Some(format!(
-            "{} 个字符，超过 16 个了。Minecraft 的玩家名最长 16 个字符。",
+            "{} 个字符，已超过 16 个字符。Minecraft 的玩家名最长为 16 个字符。",
             name.chars().count()
         ));
     }
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Some(
-            "Minecraft 的玩家名只用字母、数字和下划线。这样也能进单人游戏，但皮肤、\
-             部分服务器和命令可能认不出这个名字。"
+            "Minecraft 的玩家名仅支持字母、数字与下划线。此名称仍可用于单人游戏，但皮肤、\
+             部分服务器与命令可能无法识别。"
                 .to_string(),
         );
     }
@@ -10702,12 +12669,16 @@ impl eframe::App for App {
         if self.account_close_due {
             self.account_close_due = false;
             self.account_open = false;
+            self.account_closing = false;
             self.login = None;
             // 主界面接着淡进来：上一帧账户页刚淡到看不见，这一帧若直接整块
             // 落位，等于把「弹一下」从退场挪到了出场。复用换页那条淡入，
-            // 只是这一次连侧栏一起淡 —— 它也是刚「重新出现」的那一块。
-            self.fade_start = Some(std::time::Instant::now());
+            // 只是这一次连侧栏里的字一起淡 —— 它也是刚「重新出现」的那一块。
+            self.fade_start = Some(theme::Clock::new());
             self.fade_whole = true;
+            // 账户页左栏退场时已经收到 146 并淡出；主界面这一栏接着从 146
+            // 把文字淡入，不再重播启动时那次从左沿滑入。
+            self.side_nav.appear_after_account();
         }
         // 测速回来自动重画一次，设置页里的「正在测速…」才能变成实际结果
         if let Some(rx) = &self.mirror_probe_rx
@@ -10721,7 +12692,7 @@ impl eframe::App for App {
         // 无边框窗口没有系统给的拖拽边，自己处理贴边缩放
         handle_window_resize(ctx);
 
-        self.poll();
+        self.poll(ctx.input(|i| i.time));
         self.poll_manifest();
         self.poll_upgrade_versions();
         self.poll_server();
@@ -10735,10 +12706,18 @@ impl eframe::App for App {
             self.skin_tex.remove(&uuid);
             self.skin_tried.remove(&uuid);
         }
+        self.offline_skin.poll(ctx);
+        self.offline_card_skin.poll(ctx);
         self.poll_mod_icons(ctx);
         self.kick_off_mod_icons(ctx);
         self.poll_mod_slugs(ctx);
         self.kick_off_mod_slugs(ctx);
+        // 资源下载的队列：先收线程回来的话，再按上限放新的出去。
+        self.poll_downloads();
+        self.pump_downloads();
+        // 模组下载（新任务窗口）：先收当前文件线程的消息，再派发下一份排队的文件。
+        self.poll_mod_download(ctx.input(|i| i.time));
+        self.pump_mod_downloads();
         // 扫完 Java 要立刻重画一次，不然「正在扫描…」会一直停在屏幕上
         // 等到下一次有别的重绘才消失。
         if self.java_scan.poll() {
@@ -10833,7 +12812,12 @@ impl eframe::App for App {
                 .and_then(|state| state.mod_info.as_ref())
                 .is_some_and(|info| !info.veil.ready())
             // 进度卡片背后的磨砂也一样：截图没回来卡片整个都还没画。
-            || (self.busy.is_some() && !self.frost.ready());
+            || (self.busy.is_some() && !self.frost.ready())
+            // 下载队列里有活：进度条要动、速度要刷新，一停就僵住了。
+            || self.downloads.is_busy()
+            // 模组检查/更新窗口还在（跑着、完成停留、或最小化成徽标）：
+            // 进度、速度、停留计时都要持续重绘。
+            || self.update_tasks.is_active();
         if waiting {
             match idle_repaint_gap(ripple_busy || wipe_busy || refreshing) {
                 Some(gap) => ctx.request_repaint_after(gap),
@@ -10893,7 +12877,10 @@ impl eframe::App for App {
         self.java_prompt_modal(ui.ctx(), self.busy.is_some());
         self.account_remove_modal(ui.ctx(), self.busy.is_some());
         self.launch_issue_modal(ui.ctx());
+        self.replace_confirm_modal(ui.ctx(), self.busy.is_some());
         // 进度弹窗画在最后面（Foreground 层），压住正文但只占底部一条。
+        // 队列卡片先画：它锚在中间偏下，装游戏那张要是也在，会压在上面。
+        self.downloads_panel(ui.ctx());
         self.progress_panel(ui.ctx());
         // 启动那张盖满整屏：它自己会先抓一帧底图，所以放在正文之后。
         self.launch_modal(ui.ctx());
@@ -10944,25 +12931,64 @@ impl eframe::App for App {
             }
         }
 
+        // 模组检查更新 / 更新下载的悬浮窗口（含左下角最小化徽标）：画在管理页
+        // 全部内容之上。状态挂在 App 上，切分栏、甚至离开管理页都不重置。
+        // 最小化徽标只占左栏以内：管理页传左栏当前宽度（178，入场动画期间 146→178），
+        // 账户页 178，主界面 146；离开管理页后主界面左栏立刻按 146 算（只窄不宽）。
+        let left_nav = match (&self.manage, self.account_open) {
+            (Some(state), _) => manage::nav_width_now(state),
+            (None, true) => ACCOUNT_NAV_W,
+            (None, false) => NAV_WIDTH,
+        };
+        let task_action = match self.update_tasks.view_mut() {
+            Some(view) => {
+                update_task::draw(ui.ctx(), view, self.settings.animate_ui, left_nav)
+            }
+            None => None,
+        };
+        match task_action {
+            Some(update_task::TaskAction::Close) => {
+                self.update_tasks.close();
+                // 窗口刚收起：立刻重画一帧，把页头按钮/提示更新出来。
+                ui.ctx().request_repaint();
+            }
+            Some(update_task::TaskAction::Cancel) => {
+                self.cancel_update_task();
+                // 取消后 busy 已清空：马上重画，让「检查更新」等按钮恢复可点。
+                ui.ctx().request_repaint();
+            }
+            None => {}
+        }
+
         if self.manage.is_none() && !self.account_open {
             // 左侧导航：主页 / 版本管理 / 资源下载 / 设置。
             //
             // 「版本管理」不是可展开的分组，而是跳进它自己的二级目录：进了
             // 目录列表 / 版本列表 / 下载版本 任意一页，这一栏整体换成那三项，
-            // 顶部一个「‹ 版本管理」回到一级。两层之间是一道分界线匀速往左
-            // 推过去：退场那层被推出去、进场那层从右边顶进来。
-            // 启动入场：整栏从左沿外面滑进来。
+            // 顶部一个「‹ 版本管理」回到一级。换层宽度不变：旧的一层在前半程
+            // 淡出、新的一层在后半程淡入，不再左右推。
+            //
+            // 侧栏的动效分两种（见 [`SidebarMotion`]）：
+            // - 弹出滑入：只在启动器启动那一次。整栏从左沿外面一路向右滑进来，
+            //   与首页两块一起起跑；被管理页、账户页盖住后就不再重播。
+            // - 被盖住后的重新出现：不滑入，宽度从上一块左栏的宽度收到 146，
+            //   文字同步淡入（底板保持实心，淡的只是字与控件）。
             //
             // 底板**不能用 Panel 的 `fill`** —— 那一层是面板自己画的，
             // 不在我们的 `with_visual_transform` 范围里，会留在原地不动，
             // 变成「白底先出现、内容再滑进来」。所以 fill 给透明，
             // 底板在闭包里自己画一遍，跟内容一起被挪。
-            let intro = self.intro_now;
+            //
+            // 时钟在这里算而不是 `ui()` 开头：被盖住期间主界面不画，这里取到的
+            // 进度只属于主界面真正露着的那几帧。
+            let (nav_pop, nav_shape) =
+                self.side_nav
+                    .frame(self.settings.animate_ui, ui.ctx());
             // 淡入算一次给侧栏和正文共用：从账户页退回来时整块主界面
             // 一起浮上来，只让正文淡、侧栏「啪」地出现，看着像两截拼的。
             let fade = self.page_fade(ui.ctx());
             egui::Panel::left("nav")
-                .exact_size(NAV_WIDTH)
+                .exact_size(nav_shape.width)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(
@@ -10971,18 +12997,23 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(NAV_MARGIN, 10)),
                 )
                 .show(ui, |ui| {
-                    if let Some(progress) = fade
-                        && self.fade_whole
-                    {
-                        ui.set_opacity(fade_alpha_at(progress));
-                    }
-                    theme::intro_slide(ui, intro, egui::vec2(-NAV_WIDTH, 0.0), |ui| {
+                    theme::intro_slide(ui, nav_pop, NAV_ENTER_FROM, |ui| {
                     // 底板必须**每帧**画，不能只在动画期间画 —— 动画一结束就不画，
                     // 侧栏会当场变成透明的（Frame 的 fill 已经交给这里了）。
                     // 画在这一层里，入场时它才跟内容一起被挪，不会「白底先出现、字再滑进来」。
                     let panel_rect =
                         ui.max_rect().expand2(egui::vec2(NAV_MARGIN as f32, 10.0));
                     ui.painter().rect_filled(panel_rect, 0.0, theme::panel());
+                    // 底板画完再给内容乘不透明度：底板保持实心，宽度收窄的过程才看得清。
+                    // 用 `multiply_opacity` 而不是 `set_opacity`：从账户页／管理页回来时
+                    // 整块淡入（`fade_whole`）的系数要保留，两档淡入相乘。
+                    // `set_opacity` 一族只乘颜色、不改 enabled／sense，淡入期间照样点得到。
+                    let whole = if self.fade_whole {
+                        fade.map_or(1.0, fade_alpha_at)
+                    } else {
+                        1.0
+                    };
+                    ui.multiply_opacity(whole * nav_shape.content_alpha);
                     // 一级那六项。
                     let in_versions = self.page.in_versions_group();
                     let in_resources = self.page.in_resources_group();
@@ -10997,11 +13028,11 @@ impl eframe::App for App {
                     // 再把它放到该在的那一行。换页时它会自己滑过去。
                     let highlight = theme::NavHighlight::begin(ui);
 
-                    // 两层同时画：退场的那层往左滑出去、进场的那层从右边
-                    // 顶进来，分界线走过时各自只露一侧，谁也不叠在谁身上。
+                    // 两层占同一块地方：旧的一层在前半程淡出、新的一层在后半程
+                    // 淡入，任意时刻至多一层看得见，不会两行字叠在一处。
                     //
-                    // 只有停在原地的那一层把行位置报给那块底：滑出去的那层
-                    // 报的是屏幕外的坐标，报上去底会被拽到框外。
+                    // 只有当前那一层把行位置报给那块底：完全淡出的那层不报，
+                    // 免得选中的底被拽到不该在的那一行。
                     let settled = progress.clamp(0.0, 1.0);
                     theme::nav_layer(ui, home, false, progress, |ui| {
                         let entry = |ui: &mut egui::Ui,
@@ -11024,6 +13055,10 @@ impl eframe::App for App {
 
                         if entry(ui, theme::NavGlyph::Resources, "资源下载", in_resources) {
                             aicraft_core::audit::detail("导航：进入「资源下载」目录");
+                            // 从侧栏点进来是一趟新的浏览：上一趟从管理页带过来的
+                            // 来路到此为止，返回键恢复成回首页。
+                            self.resources.came_from = None;
+                            self.resources_detour.clear();
                             self.page = Page::Resources;
                             self.resources.switch_kind(ProjectKind::Mod);
                             if self.resources.needs_fetch() {
@@ -11080,9 +13115,33 @@ impl eframe::App for App {
                                 self.open_servers();
                             }
                         } else if in_resources {
-                            if theme::nav_back(ui, "资源下载").clicked() {
-                                aicraft_core::audit::detail("导航：离开「资源下载」目录");
-                                self.page = Page::Home;
+                            // 顶上这行返回键的落点看来路：从某一份实例的管理页点
+                            // 「下载模组」跳过来的，退回去就该是那一份实例的管理页 ——
+                            // 玩家刚才正在那儿看模组列表，回首页等于把这一趟丢了。
+                            // 从侧栏正常进来的仍然回首页。
+                            let back_text = self
+                                .resources
+                                .back_hint()
+                                .unwrap_or_else(|| "资源下载".to_string());
+                            if theme::nav_back(ui, &back_text).clicked() {
+                                match self.resources.came_from.clone() {
+                                    Some(instance) => {
+                                        aicraft_core::audit::detail(format!(
+                                            "导航：回到 {} 的管理页",
+                                            instance
+                                        ));
+                                        // 来路只用一次：再点一次「资源下载」进来时，
+                                        // 返回键该恢复成回首页。
+                                        self.resources.came_from = None;
+                                        let return_page = self.resources_detour.take();
+                                        self.open_manage_back_to_mods(&instance, return_page);
+                                    }
+                                    None => {
+                                        aicraft_core::audit::detail("导航：离开「资源下载」目录");
+                                        self.resources_detour.clear();
+                                        self.page = Page::Home;
+                                    }
+                                }
                             }
                             ui.add_space(6.0);
                             for kind in ProjectKind::ALL {
@@ -11094,8 +13153,8 @@ impl eframe::App for App {
                                         kind.label()
                                     ));
                                     self.resources.switch_kind(kind);
-                                    // 换了类别等于换了一整页内容：页头也重新滑进来一次。
-                                    self.title_slide_at = Some(std::time::Instant::now());
+                                    // 换了类别等于换了一整页内容：页头也重新落一次。
+                                    self.head_drop_at = Some(theme::Clock::new());
                                     self.start_search_mods();
                                 }
                             }
@@ -11124,15 +13183,17 @@ impl eframe::App for App {
                         }
                     });
 
-                    // 两层都排完了，才知道底该停在哪一行。
+                    // 两层都排完了，才知道底该停在哪一行。选中底跟着当前那一层
+                    // 一起淡入淡出：前半程陪旧层淡出，后半程随新层淡入并滑到新行。
+                    let mark_alpha = theme::nav_layer_alpha(settled >= 0.5, progress);
+                    ui.multiply_opacity(mark_alpha);
                     highlight.finish(
                         ui,
                         egui::Id::unique(egui::IdSalt::new("nav-highlight")),
                         self.settings.animate_ui,
                     );
 
-                    // 只占一次位，而且占的是没挪过的那块：两层滑出去的半截
-                    // 不该算进面板宽度，否则窄窗口里正文会被挤到右边去。
+                    // 两层占的是同一块地方，只占一次位，不重复推外层的游标。
                     ui.advance_cursor_after_rect(home);
                     // 闭合 `intro_slide` 那层作用域。
                     });
@@ -11178,18 +13239,141 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_kind, account_kind_title, byte_frac, fade_alpha_at, game_crash_dir, game_log_dir, game_run_dir,
+        account_kind, account_kind_title, byte_frac, download_row_columns, existing_file, fade_alpha_at, game_crash_dir, App,
+        game_config_dir, game_log_dir, game_root_dir, game_run_dir, game_screens_dir,
         idle_repaint_gap,
         java_verdict,
-        install_targets, isolate_on_install, launch_config_for, log_text, now_local, is_fullscreen,
+        install_targets, isolate_on_install, launch_config_for, log_text, now_local,
+        is_fullscreen_for, tune_jvm_for, offline_skin_applies, offline_skin_unsupported_log,
         offline_name_usable, stale_offline_name,
-        offline_name_warning, page_after_manage_close, stop_game, version_card_size,
-        wait_for_game_window, window_size, JavaVerdict, Page,
+        offline_name_warning, page_after_manage_close, manage_return_page,
+        restored_manage_origin, ResourcesDetour, stop_game, version_card_size,
+        apply_verified,
+        restart_entrance,
+        download_via_task, mod_download_entry, mod_download_job, mod_download_notice,
+        ModDownloadBoard, ModDownloadEntry, ModDownloadJob,
+        after_game_flag, wait_for_game_window, window_size_for, JavaVerdict, Page,
     };
     use crate::theme;
+    use crate::offline_skin_ui;
     use aicraft_core::auth::store::StoredAccount;
     use std::path::PathBuf;
 
+
+    #[test]
+    fn a_loader_never_takes_the_vanilla_name() {
+        // 实例名默认就是官方版本号。要是照这个名把加载器装进去，
+        // 原版那一百多个库会被换成加载器自己的几条，压平之后回不来。
+        use aicraft_core::loader::LoaderKind;
+        assert_eq!(
+            App::loader_instance_name("26.4", "26.4", Some(LoaderKind::Fabric)),
+            "26.4-Fabric"
+        );
+        assert_eq!(
+            App::loader_instance_name("1.21", "1.21", Some(LoaderKind::Forge)),
+            "1.21-Forge"
+        );
+        // 没选加载器：原版本来就该叫官方版本号，一个字都不改。
+        assert_eq!(App::loader_instance_name("26.4", "26.4", None), "26.4");
+        // 玩家自己起的名字照用。
+        assert_eq!(
+            App::loader_instance_name("26.4", "26.4-生存", Some(LoaderKind::Fabric)),
+            "26.4-生存"
+        );
+    }
+
+    #[test]
+    fn only_the_watcher_says_this_is_a_returning_window() {
+        // 玩家手点图标启动时命令行里没有这一句：那时候绝不能去翻上一局的
+        // 旧账，否则玩完一局、下次正常打开启动器就会平白挨一张「游戏崩溃」。
+        let manual = ["C:\\Games\\AICraftLauncher.exe"];
+        assert!(!after_game_flag(manual.iter().map(|s| s.to_string())));
+        let returning = ["C:\\Games\\AICraftLauncher.exe", super::AFTER_GAME_FLAG];
+        assert!(after_game_flag(returning.iter().map(|s| s.to_string())));
+        // 长的像的不算：写成 --after-game=1 之类的不该被当成同一个开关。
+        let almost = ["--after-gamex"];
+        assert!(!after_game_flag(almost.iter().map(|s| s.to_string())));
+    }
+
+    #[test]
+    fn the_close_watcher_only_speaks_when_the_game_did_not_shut_down() {
+        // 这个弹窗只有一处触发机会，判断错了就是每关一次游戏挨一记误报。
+        // 正常退出必写「Stopping!」，所以那一句必须在脚本里当挡箭牌；
+        // 而且必须**弹之前**就判断，不能弹完再看。
+        let log = PathBuf::from(r"C:\Games\logs\latest.log");
+        let script = super::crash_watcher_script(1234, &log);
+        assert!(
+            script.contains("'Stopping!'"),
+            "没有这个挡箭牌，正常退出也会被当成崩溃：{script}"
+        );
+        let gate = script.find("Stopping!").expect("挡箭牌在");
+        let box_it = script.find("MessageBox").expect("弹框在");
+        assert!(gate < box_it, "要先判断再弹，别弹完才发现是正常退出");
+        // 日志文件不在，也要弹：那正是「什么都没留下来」的那种突然退出。
+        // 那时候不该还问「要现在打开日志吗」—— 文件根本不在。
+        assert!(
+            script.contains("游戏意外退出，且未留下日志"),
+            "缺日志的那一句话要留着：{script}"
+        );
+        assert!(
+            script.contains("$have -and $r -eq"),
+            "只有文件真的在，才去开它：{script}"
+        );
+
+        // 日志路径得原样送到脚本里：玩家按「是」时要打开的正是这一份。
+        assert!(script.contains(r"C:\Games\logs\latest.log"), "{script}");
+        // 等着的是这一局的那个 pid，不是别的进程。
+        assert!(script.contains("Wait-Process -Id 1234"), "{script}");
+    }
+
+    #[test]
+    fn an_apostrophe_in_the_path_does_not_break_the_script() {
+        // 单引号是 PowerShell 的字符串定界符。路径里带一个（比如中文名里
+        // 常见的 O'Brien 式目录）就会把整段脚本劈开，看门狗当场报错退出 ——
+        // 于是「崩溃了没人说话」这个毛病原封不动又回来了。
+        let log = PathBuf::from("C:/Games/O'Brien/latest.log");
+        let script = super::crash_watcher_script(7, &log);
+        assert!(script.contains("O''Brien"), "单引号要写成两个：{script}");
+        assert!(!script.contains("O'Brien"), "没转义的那一份不能留：{script}");
+    }
+
+    #[test]
+    fn a_file_already_in_place_is_found_even_under_a_chinese_name() {
+        // 我们自己落盘时会加 `[中文名]` 前缀，玩家也可能手动改过文件名：
+        // 字面相等太窄，得走 same_mod 那一套。
+        let dir = aicraft_core::testutil::fresh_dir("existing-file");
+        let dest = dir.join("sodium-fabric-0.6.13.jar");
+        assert!(existing_file(&dest).is_none(), "空目录里不该找到东西");
+
+        std::fs::write(dir.join("[钠]sodium.jar"), b"x").unwrap();
+        assert_eq!(
+            existing_file(&dest).as_deref(),
+            Some("[钠]sodium.jar"),
+            "带中文名前缀的那一份也算同一个模组"
+        );
+
+        // 没下完的半截不是「已经装过」：拿它去问玩家要不要替换，只会让人
+        // 在断网续传时看见一句莫名其妙的提示。
+        let other = dir.join("iris.jar");
+        std::fs::write(dir.join("iris.jar.part"), b"half").unwrap();
+        assert!(existing_file(&other).is_none(), "半截文件不算已经装过");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_two_halves_of_a_queue_row_never_overlap() {
+        // 右边那一串是右往左排的：宽度不够就从左边溢出去，压在文件名上。
+        // 这里把两块的边界钉死，谁都不许越线。
+        let text = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(560.0, 22.0));
+        let (left, right) = download_row_columns(text);
+        assert!(left.max.x <= right.min.x, "左边那块不该伸进右边");
+        assert!(right.width() >= 260.0, "右边得装得下进度、速度和取消键");
+        // 卡片再窄也得给名字留一点地方，不能把左边压成负数宽度。
+        let narrow = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 22.0));
+        let (left, right) = download_row_columns(narrow);
+        assert!(left.width() > 0.0, "窄卡片里名字也得有地方");
+        assert!(right.min.x >= left.max.x, "窄卡片里两块同样不许叠");
+    }
 
     #[test]
     fn a_single_file_progress_needs_a_real_total() {
@@ -11227,6 +13411,361 @@ mod tests {
     fn leaving_the_manage_page_from_the_version_list_stays_put() {
         // 从版本列表点「管理」进来的，侧栏本来就停在版本列表上，别动它。
         assert!(page_after_manage_close(false).is_none());
+    }
+
+    /// 从管理页点「下载模组」绕去资源页之前，先按来路算好管理页关闭后的落点。
+    #[test]
+    fn a_mod_download_detour_remembers_the_page_under_the_manage_page() {
+        // 从首页齿轮进来：落回首页，不能是资源页。
+        assert!(manage_return_page(true, Page::Home) == Page::Home);
+        assert!(manage_return_page(true, Page::Home) != Page::Resources);
+        // 从版本列表/目录列表/下载页等进来的：保留进入管理页前的底层页。
+        assert!(manage_return_page(false, Page::Versions) == Page::Versions);
+        assert!(manage_return_page(false, Page::Dirs) == Page::Dirs);
+        assert!(manage_return_page(false, Page::Download) == Page::Download);
+    }
+
+    /// 落点只对下一趟绕道有效：取走一次就没了；正常进资源页或直接开管理页要清掉。
+    #[test]
+    fn a_saved_detour_page_is_used_once_and_cleared_by_normal_navigation() {
+        let mut detour = ResourcesDetour::default();
+        assert!(detour.take().is_none(), "一开始没有待用落点");
+
+        detour.remember(true, Page::Home);
+        assert!(detour.take() == Some(Page::Home), "首页齿轮进来的落点是首页");
+        assert!(detour.take().is_none(), "落点只用一次，取走后不该留着");
+
+        detour.remember(false, Page::Versions);
+        detour.clear(); // 侧栏正常进「资源下载」或直接打开管理页
+        assert!(detour.take().is_none(), "清掉后旧落点不该泄漏");
+
+        detour.remember(false, Page::Dirs);
+        detour.remember(false, Page::Versions);
+        assert!(detour.take() == Some(Page::Versions), "新一趟绕道覆盖旧落点");
+    }
+
+    /// 资源页返回重建管理页：没存过落点（调试口子）退回首页；
+    /// 首页来的恢复成 from_home=true，版本列表/目录列表来的保持 from_home=false。
+    #[test]
+    fn restoring_the_manage_page_after_a_detour_recovers_the_origin() {
+        assert!(restored_manage_origin(None) == (Page::Home, true));
+        assert!(restored_manage_origin(Some(Page::Home)) == (Page::Home, true));
+        assert!(restored_manage_origin(Some(Page::Versions)) == (Page::Versions, false));
+        assert!(restored_manage_origin(Some(Page::Dirs)) == (Page::Dirs, false));
+    }
+
+    /// 绕道回来再关管理页的完整页号落点：主页→Home、版本列表→Versions、目录列表→Dirs。
+    ///
+    /// 模拟 `DownloadMods`（page 改成 Resources）→ 资源页返回（取落点重建管理页）
+    /// → 管理页 Close（`page_after_manage_close(from_home)`，None 不改页号）。
+    #[test]
+    fn closing_the_manage_page_after_a_mod_download_detour_lands_on_the_saved_page() {
+        for (from_home, underlying, expected) in [
+            (true, Page::Home, Page::Home),
+            (false, Page::Versions, Page::Versions),
+            (false, Page::Dirs, Page::Dirs),
+        ] {
+            let mut detour = ResourcesDetour::default();
+            detour.remember(from_home, underlying);
+            // 离开管理页去下载模组：self.page 被改成 Resources。
+            let mut page = Page::Resources;
+            assert!(page == Page::Resources, "DownloadMods 先把页号带到资源页");
+            // 资源页点返回：取走落点，重建管理页时恢复 page 与 from_home。
+            let (return_page, restored_from_home) = restored_manage_origin(detour.take());
+            page = return_page;
+            // 管理页再点返回：leave_manage(page_after_manage_close(from_home))。
+            if let Some(target) = page_after_manage_close(restored_from_home) {
+                page = target;
+            }
+            assert!(page == expected, "绕道回来关管理页落点不对");
+            assert!(detour.take().is_none(), "落点该已一次性用掉");
+        }
+    }
+
+    /// 用户报的路径：主页齿轮→管理页模组列表→下载模组→返回管理页→再返回，
+    /// 第二次返回必须直接回主页，不能还停在模组下载页。
+    #[test]
+    fn the_home_gear_mod_download_path_goes_home_on_the_second_back() {
+        let mut detour = ResourcesDetour::default();
+        // 从首页齿轮进管理页，再点「下载模组」。
+        detour.remember(true, Page::Home);
+        let mut page = Page::Resources; // DownloadMods 离开管理页后的页号
+        assert!(page == Page::Resources, "DownloadMods 先把页号带到资源页");
+        // 第一次返回：资源页回管理页模组列表，恢复底层页与 from_home。
+        let (return_page, from_home) = restored_manage_origin(detour.take());
+        page = return_page;
+        assert!(page == Page::Home, "第一次返回后底层页该恢复成主页");
+        assert!(from_home, "从首页齿轮来的，重建的管理页要记着 from_home=true");
+        // 第二次返回：关闭管理页，直接回主页。
+        if let Some(target) = page_after_manage_close(from_home) {
+            page = target;
+        }
+        assert!(page == Page::Home, "第二次返回该直接回主页，而不是停在资源页");
+    }
+
+    /// 离开管理页时，整套进场时间戳必须一起归零 —— 漏掉哪一份，
+    /// 那一层就会在返回时直接落位，和其余几层对不上。
+    ///
+    /// 不能只测 `fade_start`：这条 bug 的本质正是「只重设了一部分」，
+    /// 一份一份点名才拦得住下次再加一层时忘了接。
+    #[test]
+    fn leaving_a_covered_page_restarts_every_entrance_layer() {
+        let mut fade = None;
+        let mut head = None;
+        let mut rows = None;
+        let mut dirs = None;
+        let mut settings = None;
+        let mut personalize = None;
+        let mut versions = None;
+        restart_entrance(
+            &mut fade,
+            &mut head,
+            &mut rows,
+            &mut dirs,
+            &mut settings,
+            &mut personalize,
+            &mut versions,
+        );
+        assert!(fade.is_some(), "整页淡入没重播");
+        assert!(head.is_some(), "页头落位没重播");
+        assert!(rows.is_some(), "版本列表的逐行进场没重播");
+        assert!(dirs.is_some(), "目录列表的逐行进场没重播");
+        assert!(settings.is_some(), "设置页的逐项进场没重播");
+        assert!(personalize.is_some(), "个性化页的逐项进场没重播");
+        assert!(versions.is_some(), "下载版本清单的逐行进场没重播");
+    }
+
+    /// 归零之后必须真的从头播：刚起跑那一刻进度是 0，不是接着旧进度走。
+    #[test]
+    fn a_restarted_entrance_begins_at_the_very_start() {
+        let mut fade = None;
+        let mut head = None;
+        let mut rows = None;
+        let mut dirs = None;
+        let mut settings = None;
+        let mut personalize = None;
+        let mut versions = None;
+        restart_entrance(
+            &mut fade,
+            &mut head,
+            &mut rows,
+            &mut dirs,
+            &mut settings,
+            &mut personalize,
+            &mut versions,
+        );
+        // 刚建的时钟还没推进过：这一刻的进度就是 0。
+        assert_eq!(fade.map(|c| c.elapsed()), Some(0.0), "淡入没有从头开始");
+        assert_eq!(head.map(|c| c.elapsed()), Some(0.0), "页头没有从头开始");
+        assert_eq!(rows.map(|c| c.elapsed()), Some(0.0), "列表没有从头开始");
+    }
+
+    /// 侧栏进场的方向是「从左往右」：起步整栏藏在窗口左沿外面，一路向右，终点精确归位。
+    #[test]
+    fn the_sidebar_enters_from_the_left_and_travels_right() {
+        let from = super::NAV_ENTER_FROM;
+        // 起点往左整整一个栏宽：整条正好在窗口左沿之外，才不是「从右往左」。
+        assert_eq!(from.x, -super::NAV_WIDTH, "侧栏起点该在最终位置左边一整个栏宽");
+        assert_eq!(from.y, 0.0, "侧栏只左右走，不该上下晃");
+        let start = theme::intro_offset(0.0, from);
+        assert!(
+            (start.x - (-super::NAV_WIDTH)).abs() < 1e-4,
+            "起步帧该贴在左侧外面：{start:?}"
+        );
+        // 一路向右、不回头。
+        let mut prev = start.x;
+        for step in 1..=20 {
+            let now = theme::intro_offset(step as f32 / 20.0, from).x;
+            assert!(now > prev, "第 {step} 步没有继续往右：{prev} -> {now}");
+            prev = now;
+        }
+        // 落位那一帧必须精确归零，否则侧栏永远差一点没贴回原位。
+        assert_eq!(theme::intro_offset(1.0, from).x, 0.0);
+    }
+
+    /// 把 `intro_slide` 真画一遍：起步帧画出来的那块在左侧偏移处，中途在两者之间。
+    ///
+    /// 只测 `intro_offset` 的算术不够 —— 调用点万一传错了起点向量、或者
+    /// 忘了把进度交给它，算术那几条照样是绿的。这里走的是侧栏真实走的那条路：
+    /// `theme::intro_slide(ui, progress, NAV_ENTER_FROM, …)`。
+    #[test]
+    fn the_sidebar_is_painted_to_the_left_on_its_first_frame() {
+        let ctx = egui::Context::default();
+        let marker = egui::Color32::from_rgb(0xAA, 0x55, 0xEE);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let painted_at = |progress: Option<f32>| -> egui::Rect {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    theme::intro_slide(ui, progress, super::NAV_ENTER_FROM, |ui| {
+                        let here = egui::Rect::from_min_size(
+                            egui::pos2(20.0, 40.0),
+                            egui::vec2(100.0, 30.0),
+                        );
+                        ui.painter().rect_filled(here, 0.0, marker);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            fn find(
+                shape: &egui::epaint::Shape,
+                marker: egui::Color32,
+                out: &mut Option<egui::Rect>,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Rect(r) if r.fill == marker => *out = Some(r.rect),
+                    egui::epaint::Shape::Vec(items) => {
+                        for item in items {
+                            find(item, marker, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            for shape in &out.shapes {
+                find(&shape.shape, marker, &mut found);
+            }
+            found.expect("该画出那块标记矩形")
+        };
+        let settled = painted_at(None);
+        let start = painted_at(Some(0.0));
+        let half = painted_at(Some(0.5));
+        assert!(
+            (settled.left() - 20.0).abs() < 0.5,
+            "动画关着／播完该画在正常位置：{settled:?}"
+        );
+        assert!(
+            (settled.left() - start.left() - super::NAV_WIDTH).abs() < 0.5,
+            "起步帧该往左偏一整个栏宽：正常 {settled:?}，起步 {start:?}"
+        );
+        assert!(
+            half.left() > start.left() && half.left() < settled.left(),
+            "中途该在起点和终点之间：{start:?} → {half:?} → {settled:?}"
+        );
+    }
+
+    /// 弹出滑入只在启动器启动那一次：被整页盖住后作废；从管理页返回、
+    /// 关闭账户页之后都只走「宽度收到 146 + 文字淡入」，不再从左沿外滑入。
+    #[test]
+    fn the_sidebar_pop_is_only_played_at_startup_and_not_after_being_covered() {
+        let ctx = egui::Context::default();
+        let settled = theme::NavShape::new(super::NAV_WIDTH, 1.0);
+        let mut nav = super::SidebarMotion::at_startup();
+        // 启动第一帧：弹出滑入在播（进度 0），形态已是站定的 146 + 完全可见。
+        let (pop, shape) = nav.frame(true, &ctx);
+        assert_eq!(pop, Some(0.0), "启动时侧栏该在从左沿外滑入");
+        assert_eq!(shape, settled, "启动不靠宽度过渡，宽度已是 146");
+        assert_eq!(
+            theme::intro_offset(pop.expect("启动第一帧该在滑入"), super::NAV_ENTER_FROM).x,
+            -super::NAV_WIDTH,
+            "起步帧整栏该在窗口左沿外"
+        );
+        // 被管理页 / 账户页整页盖住：弹出滑入作废（哪怕启动那 0.9 秒还没播完）。
+        nav.cover();
+        let (pop, _) = nav.frame(true, &ctx);
+        assert!(pop.is_none(), "被盖住后启动滑入必须作废，不能回来接着播");
+
+        // 从管理页返回：不滑入；宽度从 178 收到 146、文字从透明淡入。
+        nav.return_from(super::ACCOUNT_NAV_W);
+        let (pop, first) = nav.frame(true, &ctx);
+        assert!(pop.is_none(), "从管理页返回不该再从左沿外滑入");
+        assert_eq!(
+            first,
+            theme::NavShape::new(super::ACCOUNT_NAV_W, 0.0),
+            "返回第一帧该是上一块左栏的 178 宽、文字完全透明，底色保持实心"
+        );
+        // 中途被打断：从当时管理页左栏的宽度接着收，不从 178 重起。
+        nav.cover();
+        nav.return_from(160.0);
+        let (pop, first) = nav.frame(true, &ctx);
+        assert!(pop.is_none());
+        assert_eq!(first, theme::NavShape::new(160.0, 0.0));
+
+        // 账户页收完：账户左栏已经收到 146 并淡出，主界面这一栏只把文字淡入。
+        nav.cover();
+        nav.appear_after_account();
+        let (pop, first) = nav.frame(true, &ctx);
+        assert!(pop.is_none(), "关闭账户页后不该重播滑入");
+        assert_eq!(
+            first,
+            theme::NavShape::new(super::NAV_WIDTH, 0.0),
+            "账户页收完后主界面导航该从 146 宽、文字透明起步"
+        );
+
+        // 关掉动画：不管处于哪一步都一帧到站定态，滑入也不播。
+        let mut muted = super::SidebarMotion::at_startup();
+        let (pop, shape) = muted.frame(false, &ctx);
+        assert!(pop.is_none(), "关掉动画时启动滑入不播");
+        assert_eq!(shape, settled);
+        muted.cover();
+        muted.return_from(super::ACCOUNT_NAV_W);
+        let (pop, shape) = muted.frame(false, &ctx);
+        assert!(pop.is_none());
+        assert_eq!(shape, settled, "关掉动画时宽度与文字一帧到位");
+    }
+
+    /// 账户页左栏：进页 146→178、文字淡入；退场 178→146、文字淡出，
+    /// 收完才登记关闭；进页中途被叫回从当前形态接着收；关动画一帧到终态。
+    #[test]
+    fn the_account_sidebar_grows_and_fades_in_then_narrows_and_fades_out() {
+        let ctx = egui::Context::default();
+        let narrow = theme::NavShape::new(super::NAV_WIDTH, 0.0);
+        let wide = theme::NavShape::new(super::ACCOUNT_NAV_W, 1.0);
+
+        // 进页：146、文字透明 → 178、文字完全可见。
+        let mut enter = theme::NavTween::starting(narrow, wide);
+        let (first, done) = super::account_nav_step(&mut enter, false, true, &ctx);
+        assert_eq!(first, narrow, "进账户页第一帧该是 146 宽、文字透明");
+        assert!(!done, "进页途中不能登记关闭");
+        enter = theme::NavTween::at(narrow, wide, theme::NAV_WIDTH_SECS / 2.0);
+        let (mid, done) = super::account_nav_step(&mut enter, false, true, &ctx);
+        assert!(mid.width > super::NAV_WIDTH && mid.width < super::ACCOUNT_NAV_W);
+        assert!(mid.content_alpha > 0.0 && mid.content_alpha < 1.0);
+        assert!(!done);
+        enter = theme::NavTween::at(narrow, wide, theme::NAV_WIDTH_SECS + 0.05);
+        let (end, done) = super::account_nav_step(&mut enter, false, true, &ctx);
+        assert_eq!(end, wide, "进页演完该是 178、文字完全可见");
+        assert!(!done, "进页演完不登记关闭");
+        assert!(!enter.running());
+
+        // 退场：178、完全可见 → 146、文字完全透明；收完才 done。
+        let mut leave = theme::NavTween::starting(wide, narrow);
+        let (first, done) = super::account_nav_step(&mut leave, true, true, &ctx);
+        assert_eq!(first, wide, "点返回第一帧该还是 178、完全可见");
+        assert!(!done, "退场第一帧不能就收起来");
+        leave = theme::NavTween::at(wide, narrow, theme::NAV_WIDTH_SECS / 2.0);
+        let (mid, done) = super::account_nav_step(&mut leave, true, true, &ctx);
+        assert!(
+            mid.width > super::NAV_WIDTH && mid.width < super::ACCOUNT_NAV_W,
+            "退场半程宽度该在 146 与 178 之间：{}",
+            mid.width
+        );
+        assert!(mid.content_alpha > 0.0 && mid.content_alpha < 1.0);
+        assert!(!done);
+        leave = theme::NavTween::at(wide, narrow, theme::NAV_WIDTH_SECS + 0.05);
+        let (end, done) = super::account_nav_step(&mut leave, true, true, &ctx);
+        assert_eq!(end, narrow, "演完该收到主界面宽度 146、文字完全透明");
+        assert!(done, "退场收完该登记关闭账户页");
+
+        // 进页中途被叫回：从当前形态接着收，不会先跳回 178。
+        let mut interrupted = theme::NavTween::at(narrow, wide, theme::NAV_WIDTH_SECS / 2.0);
+        let held = interrupted.current();
+        assert!(held.width > super::NAV_WIDTH && held.width < super::ACCOUNT_NAV_W);
+        interrupted.start(held, narrow);
+        let (first, done) = super::account_nav_step(&mut interrupted, true, true, &ctx);
+        assert_eq!(first, held, "进页中途被叫回该从当前形态接着收");
+        assert!(!done);
+
+        // 关掉动画：一帧到终态并登记收完。
+        let mut instant = theme::NavTween::starting(wide, narrow);
+        let (shape, done) = super::account_nav_step(&mut instant, true, false, &ctx);
+        assert_eq!(shape, narrow, "关掉动画时退场一帧到 146、文字透明");
+        assert!(done);
+        assert!(!instant.running());
     }
 
     #[test]
@@ -11445,7 +13984,8 @@ mod tests {
     #[test]
     fn auto_mode_leaves_the_window_to_the_game() {
         let settings = aicraft_core::settings::Settings::default();
-        assert_eq!(window_size(&settings), (None, None));
+        let own = aicraft_core::instancecfg::InstanceConfig::default();
+        assert_eq!(window_size_for(&own, &settings), (None, None));
     }
 
     #[test]
@@ -11456,7 +13996,8 @@ mod tests {
             window_height: 900,
             ..aicraft_core::settings::Settings::default()
         };
-        assert_eq!(window_size(&settings), (Some(1600), Some(900)));
+        let own = aicraft_core::instancecfg::InstanceConfig::default();
+        assert_eq!(window_size_for(&own, &settings), (Some(1600), Some(900)));
     }
 
     #[test]
@@ -11465,10 +14006,77 @@ mod tests {
             window_mode: aicraft_core::WindowMode::Fullscreen,
             ..aicraft_core::settings::Settings::default()
         };
-        // 全屏由 --fullscreen 表达；再塞一对 --width/--height 只会让游戏
-        // 在退出全屏时猜一个奇怪的窗口尺寸。
-        assert_eq!(window_size(&settings), (None, None));
-        assert!(is_fullscreen(&settings));
+        let own = aicraft_core::instancecfg::InstanceConfig::default();
+        // 全屏走 --fullscreen 那一支；再传一对 --width/--height 只会让游戏
+        // 退出全屏时恢复成一个奇怪的窗口尺寸。
+        assert_eq!(window_size_for(&own, &settings), (None, None));
+        assert!(is_fullscreen_for(&own, &settings));
+    }
+
+    #[test]
+    fn an_instance_window_beats_the_global_one() {
+        let settings = aicraft_core::settings::Settings {
+            window_mode: aicraft_core::WindowMode::Fixed,
+            window_width: 1280,
+            window_height: 720,
+            ..aicraft_core::settings::Settings::default()
+        };
+        let own = aicraft_core::instancecfg::InstanceConfig {
+            follow_global: false,
+            window_mode: aicraft_core::WindowMode::Fixed,
+            window_width: 2560,
+            window_height: 1440,
+            ..aicraft_core::instancecfg::InstanceConfig::default()
+        };
+        assert_eq!(window_size_for(&own, &settings), (Some(2560), Some(1440)));
+        // 全局全屏、实例指定尺寸时，实例说了算：不该再塞 --fullscreen。
+        let settings = aicraft_core::settings::Settings {
+            window_mode: aicraft_core::WindowMode::Fullscreen,
+            ..aicraft_core::settings::Settings::default()
+        };
+        assert!(!is_fullscreen_for(&own, &settings));
+    }
+
+    #[test]
+    fn following_the_global_settings_ignores_the_instance_window() {
+        let settings = aicraft_core::settings::Settings {
+            window_mode: aicraft_core::WindowMode::Fixed,
+            window_width: 1920,
+            window_height: 1080,
+            ..aicraft_core::settings::Settings::default()
+        };
+        let own = aicraft_core::instancecfg::InstanceConfig {
+            follow_global: true,
+            window_mode: aicraft_core::WindowMode::Fullscreen,
+            window_width: 800,
+            window_height: 600,
+            ..aicraft_core::instancecfg::InstanceConfig::default()
+        };
+        assert_eq!(window_size_for(&own, &settings), (Some(1920), Some(1080)));
+        assert!(!is_fullscreen_for(&own, &settings));
+    }
+
+    #[test]
+    fn the_tuning_switch_follows_the_same_rule_as_the_window() {
+        let settings = aicraft_core::settings::Settings::default();
+        // 默认两边都开着
+        assert!(tune_jvm_for(
+            &aicraft_core::instancecfg::InstanceConfig::default(),
+            &settings
+        ));
+        let own = aicraft_core::instancecfg::InstanceConfig {
+            follow_global: false,
+            tune_jvm: false,
+            ..aicraft_core::instancecfg::InstanceConfig::default()
+        };
+        assert!(!tune_jvm_for(&own, &settings));
+        // 跟着全局时，实例自己关着也不算数
+        let own = aicraft_core::instancecfg::InstanceConfig {
+            follow_global: true,
+            tune_jvm: false,
+            ..aicraft_core::instancecfg::InstanceConfig::default()
+        };
+        assert!(tune_jvm_for(&own, &settings));
     }
 
     #[test]
@@ -11487,6 +14095,11 @@ mod tests {
             max_memory_mb: 512,
             jvm_args: "-Xss1m".to_string(),
             java_path: None,
+            // 实例这一套全是「噪音」：跟着全局时一项都不该生效
+            tune_jvm: false,
+            window_mode: aicraft_core::WindowMode::Fixed,
+            window_width: 800,
+            window_height: 600,
             from_pack: false,
         };
         let (memory, args, java) = launch_config_for(&own, &settings);
@@ -11510,6 +14123,10 @@ mod tests {
             max_memory_mb: 8192,
             jvm_args: "-Xss1m -XX:+UseZGC".to_string(),
             java_path: Some(PathBuf::from(r"C:\Java\jdk-25\bin\javaw.exe")),
+            tune_jvm: false,
+            window_mode: aicraft_core::WindowMode::Fixed,
+            window_width: 2560,
+            window_height: 1440,
             from_pack: false,
         };
         let (memory, args, java) = launch_config_for(&own, &settings);
@@ -11560,7 +14177,7 @@ mod tests {
 
         // 非 ASCII：提醒，但仍然可以存
         let chinese = offline_name_warning("苦力怕爱好者").expect("中文名应该给提醒");
-        assert!(chinese.contains("字母、数字和下划线"));
+        assert!(chinese.contains("字母、数字与下划线"));
         assert!(offline_name_usable("苦力怕爱好者"));
 
         // 太长：提醒里带上实际长度
@@ -11653,6 +14270,54 @@ mod tests {
     }
 
     #[test]
+    fn the_extra_browse_folders_follow_the_instance_mode() {
+        // 三项目录都挂在 `game_run_dir` 算出来的游戏目录底下：隔离实例是
+        // `versions/<名字>`，共享模式是 `.minecraft` 根。界面那边只拿
+        // `State::root`，不该再自己拼一遍路径。
+        let tmp = aicraft_core::testutil::fresh_dir("ui-extra-folders-mode");
+        let game = tmp.join("game");
+
+        let isolated = game.join("versions").join("26.3-生存");
+        for sub in ["config", "screenshots"] {
+            std::fs::create_dir_all(isolated.join(sub)).unwrap();
+        }
+        let run = game_run_dir(&game, "26.3-生存", true);
+        assert_eq!(game_root_dir(&run), Some(isolated.clone()));
+        assert_eq!(game_config_dir(&run), Some(isolated.join("config")));
+        assert_eq!(game_screens_dir(&run), Some(isolated.join("screenshots")));
+
+        let shared = game_run_dir(&game, "1.20.1", false);
+        assert_eq!(shared, game);
+        for sub in ["config", "screenshots"] {
+            std::fs::create_dir_all(game.join(sub)).unwrap();
+        }
+        assert_eq!(game_root_dir(&shared), Some(game.clone()));
+        assert_eq!(game_config_dir(&shared), Some(game.join("config")));
+        assert_eq!(game_screens_dir(&shared), Some(game.join("screenshots")));
+    }
+
+    #[test]
+    fn a_missing_browse_folder_is_not_created() {
+        // 「浏览更多」只是个入口：目录不在时返回 None（界面上那一行灰着），
+        // 而且绝不能为了让人点一下就在玩家盘上凭空建出 `config/`。
+        let tmp = aicraft_core::testutil::fresh_dir("ui-extra-folders-missing");
+        let run = tmp.join("nowhere");
+        std::fs::create_dir_all(&run).unwrap();
+        assert_eq!(game_config_dir(&run), None);
+        assert_eq!(game_screens_dir(&run), None);
+        assert!(!run.join("config").exists(), "查一下目录不该把它建出来");
+        assert!(!run.join("screenshots").exists(), "查一下目录不该把它建出来");
+
+        // 同名的是个普通文件也一样：那种路径交给资源管理器只会弹「找不到」。
+        std::fs::write(run.join("config"), "x").unwrap();
+        std::fs::write(run.join("screenshots"), "x").unwrap();
+        assert_eq!(game_config_dir(&run), None);
+        assert_eq!(game_screens_dir(&run), None);
+        // 游戏目录本身不在时同样没有入口。
+        assert_eq!(game_root_dir(&tmp.join("gone")), None);
+    }
+
+    #[test]
     fn a_freshly_installed_version_is_isolated_when_the_switch_is_on() {
         let tmp = aicraft_core::testutil::fresh_dir("ui-isolate-install");
         let game = tmp.join("game");
@@ -11711,5 +14376,324 @@ mod tests {
         );
         // 空名字不该被当成版本去建目录
         assert!(install_targets(&[" ".to_string()], None).is_empty());
+    }
+
+    #[test]
+    fn offline_skin_properties_apply_only_to_configured_offline_accounts_on_supported_versions() {
+        use aicraft_core::launch::Account;
+        let dir = aicraft_core::testutil::fresh_dir("ui-offline-skin-applies");
+        let account = Account::offline("SkinTester");
+        let png = aicraft_core::skin::DEFAULT_SKINS[15].png;
+        let config = aicraft_core::offline_skin::SkinConfig {
+            source: aicraft_core::offline_skin::Source::Steve,
+            official_name: String::new(),
+            variant: aicraft_core::skinservice::Variant::Classic,
+        };
+        // 没保存过皮肤：任何版本都不注入。
+        assert!(!offline_skin_applies(&account, "1.19.2", &dir));
+        aicraft_core::offline_skin::save(&dir, &account.uuid, &config, png).unwrap();
+        assert!(offline_skin_applies(&account, "1.16.5", &dir));
+        assert!(offline_skin_applies(&account, "1.19.2", &dir));
+        assert!(offline_skin_applies(&account, "1.20.2", &dir));
+        assert!(offline_skin_applies(&account, "26.3", &dir));
+        assert!(!offline_skin_applies(&account, "1.15.2", &dir));
+        assert!(!offline_skin_applies(&account, "1.12.2", &dir));
+
+        // 正版（msa）与第三方（mojang + api_root）即便 UUID 碰巧存着皮肤也不注入。
+        let msa = Account {
+            username: account.username.clone(),
+            uuid: account.uuid.clone(),
+            access_token: "msa-token".to_string(),
+            user_type: "msa".to_string(),
+            demo: false,
+            api_root: None,
+        };
+        assert!(!offline_skin_applies(&msa, "1.19.2", &dir));
+        let third = Account {
+            user_type: "mojang".to_string(),
+            api_root: Some("https://example.invalid/api/yggdrasil".to_string()),
+            ..msa.clone()
+        };
+        assert!(!offline_skin_applies(&third, "1.19.2", &dir));
+
+        // 只存了配置、贴图丢了：不注入。
+        std::fs::remove_file(aicraft_core::offline_skin::png_path(&dir, &account.uuid)).unwrap();
+        assert!(!offline_skin_applies(&account, "1.19.2", &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_skin_version_hint_and_log_share_the_core_wording() {
+        // 面板提示与不受支持日志都从 core 的同一个常量取版本范围；界面只写简洁的「1.16+」。
+        let range = aicraft_core::offline_skin::SUPPORTED_VERSIONS;
+        assert_eq!(range, "1.16+");
+        let hint = offline_skin_ui::hint_text();
+        assert_eq!(
+            hint,
+            "离线皮肤仅自己可见，支持 1.16+ 版本；其余版本仍显示原版默认皮肤。"
+        );
+        assert_eq!(
+            hint,
+            format!("离线皮肤仅自己可见，支持 {} 版本；其余版本仍显示原版默认皮肤。", range)
+        );
+        let log = offline_skin_unsupported_log("1.15.2");
+        assert_eq!(
+            log,
+            "离线皮肤：版本 1.15.2 不受支持（仅支持 1.16+），本次使用原版默认皮肤"
+        );
+        assert_eq!(
+            log,
+            format!(
+                "离线皮肤：版本 1.15.2 不受支持（仅支持 {}），本次使用原版默认皮肤",
+                range
+            )
+        );
+        for text in [&hint, &log] {
+            assert!(text.contains("1.16+"), "文案应写 1.16+：{}", text);
+            // 不再逐段列举，也不再用旧的「26.x」「及以上」口径。
+            for old in ["1.21.8", "1.21.9", "26.2", "26.3", "26.x", "及以上"] {
+                assert!(!text.contains(old), "文案不应再出现 {}：{}", old, text);
+            }
+            assert!(!text.contains('!') && !text.contains('！'), "文案不用感叹号：{}", text);
+        }
+        // 文案很短，但支持范围不变：1.16 / 1.21.8 / 1.21.9 / 26.2 / 26.3 都受支持，
+        // 1.15.2 与认不出的版本号不受支持（日志只在版本确实不受支持时出现）。
+        for version in ["1.16", "1.21.8", "1.21.9", "26.2", "26.3"] {
+            assert!(
+                aicraft_core::offline_skin::api_hosts_for(version).is_some(),
+                "{} 应受支持",
+                version
+            );
+        }
+        assert!(aicraft_core::offline_skin::api_hosts_for("1.15.2").is_none());
+        assert!(aicraft_core::offline_skin::api_hosts_for("latest").is_none());
+    }
+
+    #[test]
+    fn a_clean_verify_result_raises_the_manage_page_toast_only_for_the_open_instance() {
+        let tmp = aicraft_core::testutil::fresh_dir("main-verified-toast");
+        let mut state = crate::manage::State::new(&tmp, "26.4");
+        let mut prompt: Option<(String, usize)> = None;
+        assert!(
+            apply_verified(&mut prompt, Some(&mut state), "26.4", 0),
+            "当前实例全部完整应走成功提示"
+        );
+        assert!(prompt.is_none(), "全部完整不该弹原来的确认框");
+        assert!(state.verify_toast.is_some(), "管理页应收到一条待显示的提示");
+        // 另一份实例的结果：不弹成功提示，也不碰眼前这份实例的提示。
+        assert!(!apply_verified(&mut prompt, Some(&mut state), "26.5", 0));
+        assert!(prompt.is_none());
+        assert!(state.verify_toast.is_some());
+        // 已经退出管理页：成功结果没人接，也不该在别处残留。
+        assert!(!apply_verified(&mut prompt, None, "26.4", 0));
+        assert!(prompt.is_none());
+    }
+
+    #[test]
+    fn a_failed_verify_still_raises_the_original_prompt_and_clears_an_old_success_toast() {
+        let tmp = aicraft_core::testutil::fresh_dir("main-verified-prompt");
+        let mut state = crate::manage::State::new(&tmp, "26.4");
+        let mut prompt: Option<(String, usize)> = None;
+        assert!(apply_verified(&mut prompt, Some(&mut state), "26.4", 0));
+        assert!(state.verify_toast.is_some());
+        assert!(
+            !apply_verified(&mut prompt, Some(&mut state), "26.4", 3),
+            "有问题不该走成功提示"
+        );
+        assert_eq!(
+            prompt.as_ref().map(|(v, n)| (v.as_str(), *n)),
+            Some(("26.4", 3)),
+            "失败应弹原来的确认框"
+        );
+        assert!(state.verify_toast.is_none(), "失败确认框出现时不该还挂着「资源完整」的提示");
+        // 没有管理页时失败照常走原确认框。
+        let mut prompt = None;
+        assert!(!apply_verified(&mut prompt, None, "26.4", 1));
+        assert_eq!(prompt.as_ref().map(|(v, n)| (v.as_str(), *n)), Some(("26.4", 1)));
+    }
+
+    // ———————————— 模组下载改走统一任务窗口（TaskKind::Download） ————————————
+
+    fn sample_mod_file(url: &str, name: &str, size: Option<u64>) -> aicraft_core::modrinth::ModFile {
+        aicraft_core::modrinth::ModFile {
+            version_number: "1.0".into(),
+            url: url.into(),
+            filename: name.into(),
+            sha1: None,
+            size,
+        }
+    }
+
+    #[test]
+    fn only_mod_downloads_move_to_the_task_window_and_the_rest_stay_in_the_queue() {
+        use aicraft_core::modrinth::ProjectKind;
+        assert!(download_via_task(ProjectKind::Mod), "模组改走「模组下载」任务窗口");
+        for kind in [
+            ProjectKind::ResourcePack,
+            ProjectKind::Shader,
+            ProjectKind::Datapack,
+            ProjectKind::Modpack,
+        ] {
+            assert!(!download_via_task(kind), "{kind:?} 继续走旧队列与旧面板");
+        }
+    }
+
+    #[test]
+    fn a_new_mod_download_joins_a_running_task_and_is_refused_during_other_tasks() {
+        use crate::update_task::TaskKind;
+        use ModDownloadEntry::{Append, Blocked, Start};
+        assert_eq!(mod_download_entry(None, false), Start, "没有任务：开一轮新的下载任务");
+        assert_eq!(
+            mod_download_entry(Some(TaskKind::Download), true),
+            Append,
+            "下载运行中：并进同一任务排队"
+        );
+        assert_eq!(
+            mod_download_entry(Some(TaskKind::Download), false),
+            Start,
+            "旧的下载已在完成停留：视为新任务（先收起旧的）"
+        );
+        assert_eq!(
+            mod_download_entry(Some(TaskKind::Check), true),
+            Blocked,
+            "检查更新活跃：不覆盖、不合并"
+        );
+        assert_eq!(
+            mod_download_entry(Some(TaskKind::Update), true),
+            Blocked,
+            "更新下载活跃：不覆盖、不合并"
+        );
+        assert_eq!(
+            mod_download_entry(Some(TaskKind::Update), false),
+            Blocked,
+            "更新完成停留中也不抢窗口"
+        );
+    }
+
+    #[test]
+    fn mod_download_jobs_keep_the_titled_name_size_and_replace_parameters() {
+        use aicraft_core::modrinth::{ModFile, ProjectKind};
+        let file = ModFile {
+            version_number: "0.6.13".into(),
+            url: "https://cdn.example/sodium.jar".into(),
+            filename: "sodium-fabric-0.6.13.jar".into(),
+            sha1: Some("abc".into()),
+            size: Some(4096),
+        };
+        let old = PathBuf::from(r"E:\mc\mods\sodium.jar");
+        let want = crate::queue::Request::new(file, ProjectKind::Mod)
+            .into_instance("26.3-Fabric")
+            .titled(Some("钠".into()))
+            .replacing_file(&old);
+        let (task_file, job) = mod_download_job(&want, 2).expect("模组有安装目标");
+        assert_eq!(
+            task_file.filename, "[钠]sodium-fabric-0.6.13.jar",
+            "窗口里显示带中文前缀的落盘文件名"
+        );
+        assert_eq!(task_file.total_bytes, Some(4096), "进度按文件大小算");
+        assert_eq!(job.index, 2, "作业带着任务视图里的行序号");
+        assert_eq!(job.filename, task_file.filename);
+        assert_eq!(job.target, "26.3-Fabric");
+        assert_eq!(job.chinese.as_deref(), Some("钠"));
+        assert!(job.replace, "确认替换后 replace 要传给核心的 Watcher");
+        assert_eq!(
+            job.obsolete.as_deref(),
+            Some(old.as_path()),
+            "旧的完整路径留到新文件落稳后再删"
+        );
+        assert_eq!(job.file.url, "https://cdn.example/sodium.jar");
+
+        // 没有安装目标的请求不生成作业
+        let bare = crate::queue::Request::new(
+            sample_mod_file("u", "a.jar", None),
+            ProjectKind::Mod,
+        );
+        assert!(mod_download_job(&bare, 0).is_none());
+
+        // 不替换的普通下载：replace=false、没有旧文件、无中文名时文件名原样
+        let plain = crate::queue::Request::new(
+            sample_mod_file("u2", "lithium.jar", None),
+            ProjectKind::Mod,
+        )
+        .into_instance("26.3");
+        let (task_file, job) = mod_download_job(&plain, 0).unwrap();
+        assert_eq!(task_file.filename, "lithium.jar");
+        assert_eq!(task_file.total_bytes, None);
+        assert!(!job.replace);
+        assert!(job.obsolete.is_none());
+    }
+
+    #[test]
+    fn the_mod_download_board_runs_one_file_at_a_time_and_tracks_duplicates() {
+        let job = |index: usize, url: &str| ModDownloadJob {
+            index,
+            file: sample_mod_file(url, &format!("m{index}.jar"), Some(10)),
+            filename: format!("m{index}.jar"),
+            chinese: None,
+            target: "26.3".into(),
+            replace: false,
+            obsolete: None,
+        };
+        let mut board = ModDownloadBoard::default();
+        assert!(!board.holds("u0"));
+        board.push(job(0, "u0"));
+        board.push(job(1, "u1"));
+        assert!(board.holds("u0") && board.holds("u1"), "排队中的文件算在本轮里");
+        assert!(!board.holds("u2"));
+        // 一次只派发一份：取出的那份记为活动作业，其余仍排队
+        let first = board.next_pending().expect("应取出第一份");
+        assert_eq!(first.index, 0);
+        assert!(board.active.is_some());
+        assert!(board.holds("u0"), "正在下的那份也算在本轮里（重复点击要拦住）");
+        assert_eq!(board.next_pending().map(|j| j.index), Some(1), "队列按点击顺序推进");
+        assert_eq!(
+            board.active.as_ref().map(|j| j.index),
+            Some(1),
+            "活动作业换成第二份"
+        );
+        assert!(board.pending.is_empty());
+        assert!(board.next_pending().is_none(), "没有排队时不起新线程");
+        assert_eq!(board.take_active().map(|j| j.index), Some(1));
+        assert!(board.active.is_none());
+        assert!(!board.holds("u0") && !board.holds("u1"), "结束后同一 url 可以重新下载");
+
+        // 失败 / 取消后也允许重试：活动作业被取走就不在 holds 里
+        board.push(job(2, "u2"));
+        let _ = board.next_pending();
+        assert!(board.holds("u2"));
+        let _ = board.take_active();
+        assert!(!board.holds("u2"));
+
+        // clear 清掉全部状态（取消 / 完成 / 新任务顶替）
+        board.generation = Some(7);
+        board.cancel = Some(aicraft_core::cancel::CancelToken::new());
+        board.done = 2;
+        board.failed = 1;
+        board.push(job(3, "u3"));
+        board.clear();
+        assert!(board.pending.is_empty() && board.active.is_none());
+        assert!(board.generation.is_none() && board.cancel.is_none());
+        assert_eq!((board.done, board.failed), (0, 0));
+        assert!(!board.holds("u3"));
+    }
+
+    #[test]
+    fn mod_download_finish_notices_are_neutral_on_success_and_red_only_on_failures() {
+        assert_eq!(
+            mod_download_notice(2, 0),
+            ("模组下载完成：2 个文件".to_string(), true)
+        );
+        assert_eq!(
+            mod_download_notice(1, 0),
+            ("模组下载完成：1 个文件".to_string(), true)
+        );
+        assert_eq!(
+            mod_download_notice(1, 1),
+            ("已下载 1 个，1 个失败（详见日志）".to_string(), false)
+        );
+        assert_eq!(
+            mod_download_notice(0, 2),
+            ("2 个模组下载失败（详见日志）".to_string(), false)
+        );
     }
 }

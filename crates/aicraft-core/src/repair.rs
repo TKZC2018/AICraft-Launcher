@@ -118,10 +118,10 @@ impl Progress {
                 path.file_name().and_then(|s| s.to_str()).unwrap_or("?")
             ),
             Progress::ItemDone { outcome, .. } => match outcome {
-                RepairOutcome::Downloaded { bytes } => format!("完成 ({} KB)", bytes / 1024),
-                RepairOutcome::Skipped => "跳过".to_string(),
-                RepairOutcome::NoUrl => "无下载地址".to_string(),
-                RepairOutcome::Failed { message } => format!("失败: {}", message),
+                RepairOutcome::Downloaded { bytes } => format!("已完成（{} KB）", bytes / 1024),
+                RepairOutcome::Skipped => "已跳过".to_string(),
+                RepairOutcome::NoUrl => "无可用下载地址".to_string(),
+                RepairOutcome::Failed { message } => format!("失败：{}", message),
             },
             Progress::Bytes { total } => format!("已传输 {} MB", total / 1_048_576),
         }
@@ -311,13 +311,13 @@ pub fn prepare_for_download(item: &MissingItem) -> std::io::Result<()> {
 /// 把 FetchError 转成可读建议。
 pub fn suggest_action(err: &FetchError) -> &'static str {
     match err.exit_code {
-        Some(6) => "DNS 解析失败，检查网络或代理设置",
-        Some(7) => "无法连接服务器，检查防火墙或网络",
-        Some(28) => "连接超时，可能网络较慢，稍后重试",
-        Some(35) => "TLS 握手失败，可能是系统根证书或代理拦截",
-        Some(56) => "传输中断，重试通常可以解决",
-        Some(22) => "服务器返回错误状态（可能是文件已不存在）",
-        _ => "未知错误，检查网络后重试",
+        Some(6) => "DNS 解析失败，请检查网络或代理设置",
+        Some(7) => "无法连接服务器，请检查防火墙或网络设置",
+        Some(28) => "连接超时，可能因网络较慢所致，请稍后重试",
+        Some(35) => "TLS 握手失败，可能是系统根证书或代理拦截所致",
+        Some(56) => "传输中断，重试通常即可解决",
+        Some(22) => "服务器返回错误状态，可能是文件已不存在",
+        _ => "未知错误，请检查网络后重试",
     }
 }
 

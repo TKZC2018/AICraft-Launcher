@@ -29,12 +29,19 @@ use crate::version::{
 pub fn rewrite_instance(game_dir: &Path, instance: &str) -> Result<usize, String> {
     let path = json_path(game_dir, instance);
     let original =
-        std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
+        std::fs::read_to_string(&path).map_err(|e| format!("无法读取 {}：{}", path.display(), e))?;
     if !has_parent(&original) {
         return Ok(0);
     }
+    // 声明的父版本就是自己：这不是一份能压平的清单，而是「加载器装进了原版目录」
+    // 留下的坏现场（`versions/26.4/26.4.json` 里写着 `inheritsFrom: 26.4`）。
+    // `load_chain` 会把自引用过滤掉，合并结果于是只剩清单自己那几条库 ——
+    // 写回盘上等于把原版的一百多个库抹掉，而且不可逆。宁可一个字节都不动。
+    if parent_of(&original).as_deref() == Some(instance) {
+        return Ok(0);
+    }
     let text = flatten_text(game_dir, instance, &original)?;
-    std::fs::write(&path, &text).map_err(|e| format!("写入 {} 失败: {}", path.display(), e))?;
+    std::fs::write(&path, &text).map_err(|e| format!("无法写入 {}：{}", path.display(), e))?;
     Ok(text.len())
 }
 
@@ -42,36 +49,39 @@ pub fn rewrite_instance(game_dir: &Path, instance: &str) -> Result<usize, String
 pub fn flatten_instance(game_dir: &Path, instance: &str) -> Result<String, String> {
     let path = json_path(game_dir, instance);
     let original =
-        std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
+        std::fs::read_to_string(&path).map_err(|e| format!("无法读取 {}：{}", path.display(), e))?;
     flatten_text(game_dir, instance, &original)
 }
 
-/// 清单有没有指向上游。只看字段在不在，不读父版本本身。
+/// 清单声明的父版本是谁。只看字段写没写，不读父版本本身。
+fn parent_of(text: &str) -> Option<String> {
+    let value = json::parse(text).ok()?;
+    value
+        .get("inheritsFrom")
+        .and_then(Json::as_str)
+        .filter(|parent| !parent.is_empty())
+        .map(str::to_string)
+}
+
+/// 清单有没有指向上游。
 fn has_parent(text: &str) -> bool {
-    match json::parse(text) {
-        Ok(value) => value
-            .get("inheritsFrom")
-            .and_then(Json::as_str)
-            .map(|parent| !parent.is_empty())
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+    parent_of(text).is_some()
 }
 
 fn flatten_text(game_dir: &Path, instance: &str, original: &str) -> Result<String, String> {
     let chain = crate::version::load_chain_from_dir(game_dir, instance)
-        .map_err(|e| format!("读取版本链失败: {}", e))?;
+        .map_err(|e| format!("无法读取版本链：{}", e))?;
     if chain.is_empty() {
-        return Err("版本链为空，没有可压平的内容".to_string());
+        return Err("版本链为空，无可压平的内容".to_string());
     }
-    let resolved = crate::resolve::resolve(&chain).map_err(|e| format!("合并版本清单失败: {}", e))?;
+    let resolved = crate::resolve::resolve(&chain).map_err(|e| format!("合并版本清单失败：{}", e))?;
 
     // 先在实例原清单上改，而不是从零拼一份：
     // `releaseTime` / `time` / `type` / `_aicraftLoader` / `_aicraftOfficialId`
     // 这些字段合并阶段根本不碰，重建会把它们丢掉，而加载器识别正靠它们。
-    let mut value = json::parse(original).map_err(|e| format!("解析清单失败: {}", e))?;
+    let mut value = json::parse(original).map_err(|e| format!("解析清单失败：{}", e))?;
     let Json::Object(entries) = &mut value else {
-        return Err("版本清单顶层不是对象".to_string());
+        return Err("版本清单的顶层不是对象".to_string());
     };
 
     // 压平之后父版本不再是运行前提，这个字段必须消失，
@@ -555,6 +565,23 @@ mod tests {
         assert!(game.join("versions/26.3-Fabric/26.3-Fabric.jar").is_file());
         assert_eq!(resolved.asset_index.id, "34");
         assert_eq!(resolved.java_version.major_version, Some(25));
+    }
+
+    #[test]
+    fn a_manifest_that_inherits_from_itself_is_left_alone() {
+        // 加载器被装进原版目录时留下的现场：`versions/26.3/26.3.json` 里写着
+        // `inheritsFrom: 26.3`。压平它等于把原版的一百多个库换成那几条加载器库，
+        // 而且不可逆 —— 这种清单一个字节都不该动。
+        let dir = fresh_dir("flatten-self-parent");
+        let game = dir.join("mc");
+        let vdir = game.join("versions").join("26.3");
+        std::fs::create_dir_all(&vdir).unwrap();
+        let broken = r#"{"id":"26.3","inheritsFrom":"26.3","mainClass":"net.fabricmc.loader.impl.launch.knot.KnotClient","libraries":[{"name":"net.fabricmc:fabric-loader:0.20.1"}]}"#;
+        std::fs::write(vdir.join("26.3.json"), broken).unwrap();
+
+        assert_eq!(rewrite_instance(&game, "26.3").unwrap(), 0);
+        let after = std::fs::read_to_string(vdir.join("26.3.json")).unwrap();
+        assert_eq!(after, broken, "自引用的清单不能被改写");
     }
 
     #[test]

@@ -50,6 +50,7 @@
 //! - [`skinservice`] 换皮肤、换披风（Minecraft 服务上的三个写端点）
 //! - [`skinlib`]  本地皮肤库：把常用的贴图与手臂粗细存在本机
 //! - [`modissue`] 启动失败时读日志：模组冲突 / 缺前置说清楚是哪一条
+//! - [`crashsign`] 崩溃日志的「认字」：认出内存、Java、注入失败这些老毛病
 //! - [`modzh`]    模组的中文名与百科条目（由脚本从 mcmod.cn 生成，别手改）
 //!
 //! 典型用法：
@@ -90,6 +91,7 @@ pub mod meminfo;
 pub mod modicon;
 pub mod modmeta;
 pub mod modissue;
+pub mod crashsign;
 pub mod resourcepack;
 pub mod modupdate;
 pub mod curseforge;
@@ -99,6 +101,7 @@ pub mod modpack;
 pub mod modrinth;
 pub mod modslug;
 pub mod natives;
+pub mod offline_skin;
 pub mod packicon;
 pub mod packexport;
 pub mod png;

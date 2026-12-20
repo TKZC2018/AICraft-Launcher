@@ -371,7 +371,7 @@ fn read_callback(query: &str, expected_state: &str) -> Callback {
         if error == "access_denied" {
             return Callback::Refused(AuthError::new(
                 AuthErrorKind::Cancelled,
-                "用户取消了登录",
+                "用户已取消登录",
                 description.to_string(),
             ));
         }
@@ -385,7 +385,7 @@ fn read_callback(query: &str, expected_state: &str) -> Callback {
     match get("code") {
         Some(code) => Callback::Code(code.to_string()),
         // state 是我们的、却没带码：真的回调坏了，别让玩家一直等下去。
-        None => Callback::Refused(AuthError::protocol("回调里没有授权码")),
+        None => Callback::Refused(AuthError::protocol("回调中缺少授权码")),
     }
 }
 
@@ -406,7 +406,7 @@ fn respond(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<(
 fn success_page() -> &'static str {
     "<!doctype html><meta charset=\"utf-8\"><title>登录成功</title>\
      <body style=\"font-family:system-ui;text-align:center;padding-top:15vh\">\
-     <h1>登录成功</h1><p>可以关闭这个页面，回到启动器了。</p></body>"
+     <h1>登录成功</h1><p>可以关闭此页面，返回启动器。</p></body>"
 }
 
 fn failure_page() -> &'static str {
@@ -454,7 +454,7 @@ pub fn open_browser(url: &str) -> Result<(), AuthError> {
     let Some(url) = crate::transport::openable_url(url) else {
         return Err(AuthError::new(
             AuthErrorKind::Protocol,
-            format!("这个地址不是网页，没有打开：{}", url),
+            format!("该地址不是网页，未予打开：{}", url),
             String::new(),
         ));
     };
@@ -531,7 +531,7 @@ pub fn request_device_code(http: &dyn Http, client_id: &str) -> Result<DeviceCod
         json.get(name)
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .ok_or_else(|| AuthError::protocol(format!("设备码响应里没有 {}", name)))
+            .ok_or_else(|| AuthError::protocol(format!("设备码响应中缺少 {}", name)))
     };
 
     Ok(DeviceCode {
@@ -642,7 +642,7 @@ pub fn wait_for_device_code_cancellable(
                 if misses > MAX_NETWORK_MISSES {
                     return Err(e);
                 }
-                crate::logging::warn(format!("设备码轮询掉线（第 {} 次），稍后再问", misses));
+                crate::logging::warn(format!("设备码轮询中断（第 {} 次），稍后重试", misses));
                 if sleep_unless_cancelled(interval, cancel) {
                     return Err(cancelled());
                 }
@@ -728,7 +728,7 @@ fn parse_tokens(body: &str) -> Result<MsaTokens, AuthError> {
     let access_token = json
         .get("access_token")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| AuthError::protocol("令牌响应里没有 access_token"))?;
+        .ok_or_else(|| AuthError::protocol("令牌响应中缺少 access_token"))?;
 
     Ok(MsaTokens {
         access_token: access_token.to_string(),

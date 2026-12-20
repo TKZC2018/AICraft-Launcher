@@ -299,7 +299,7 @@ impl StoredAccount {
         let Some(refresh_token) = self.refresh_token.clone() else {
             return Err(AuthError::new(
                 AuthErrorKind::InvalidGrant,
-                "账号文件里没有 refresh token，只能重新登录一次",
+                "账号文件中没有 refresh token，需要重新登录",
                 String::new(),
             ));
         };
@@ -333,7 +333,7 @@ impl StoredAccount {
             return Err(AuthError::new(
                 AuthErrorKind::Protocol,
                 format!(
-                    "续期回来的账号是 {}（{}），不是这条记录原来的 {}；没有写回去。",
+                    "续期返回的账号为 {}（{}），不是这条记录原来的 {}；本次未写回。",
                     account.username, account.uuid, self.uuid
                 ),
                 String::new(),
@@ -469,18 +469,18 @@ impl AccountStore {
             Some(v) if v == i64::from(STORE_VERSION) => {}
             Some(v) if v > i64::from(STORE_VERSION) => {
                 return Err(format!(
-                    "这份账号文件是更新版本的启动器写的（版本 {}，这个版本只认到 {}），换回新版再打开。",
+                    "该账号文件由更新版本的启动器写入（文件版本 {}，当前版本仅支持至 {}），请换回新版启动器后打开。",
                     v, STORE_VERSION
                 ));
             }
             Some(v) => {
-                return Err(format!("账号文件的版本号不认识（{}）", v));
+                return Err(format!("无法识别账号文件的版本号（{}）", v));
             }
         }
         let items = value
             .get("accounts")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| "账号文件里没有 accounts 数组".to_string())?;
+            .ok_or_else(|| "账号文件中缺少 accounts 数组".to_string())?;
 
         let mut accounts = Vec::with_capacity(items.len());
         for item in items {
@@ -590,7 +590,7 @@ impl AccountStore {
         // 玩家看到一句「读不开」比丢掉几十个账号好受得多。
         if self.accounts.is_empty() && is_unreadable_nonempty(path) {
             return Err(format!(
-                "{} 里有内容却读不开，为免整个抹掉，这次没有写入。先确认文件可以正常读取再试。",
+                "{} 中有内容但无法读取。为避免整体覆盖，本次没有写入；请先确认该文件可以正常读取后重试。",
                 path.display()
             ));
         }
@@ -753,7 +753,7 @@ where
         .accounts
         .iter()
         .position(|a| a.uuid == uuid)
-        .ok_or_else(|| RenewError::Store("这个账号已经不在列表里了。".to_string()))?;
+        .ok_or_else(|| RenewError::Store("该账号已不在列表中。".to_string()))?;
 
     // 拿到锁之后再看一眼：等锁的那段时间里，抱着锁的那位很可能刚续完。
     //
@@ -811,7 +811,7 @@ fn renewed_by_someone_else(path: &Path, uuid: &str) -> Option<StoredAccount> {
 fn save_rotated(path: &Path, saved: &AccountStore) -> Result<(), RenewError> {
     saved
         .save(path)
-        .map_err(|e| RenewError::Store(format!("新令牌换到了，但没存下来：{}", e)))
+        .map_err(|e| RenewError::Store(format!("已获取新令牌，但未能保存：{}", e)))
 }
 
 /// 第二段落盘：先核对锁还是自己的，丢了就报错不写。
@@ -823,7 +823,7 @@ fn save_rotated(path: &Path, saved: &AccountStore) -> Result<(), RenewError> {
 fn save_finished(lock: &FileLock, path: &Path, saved: &AccountStore) -> Result<(), RenewError> {
     if !lock.touch() {
         return Err(RenewError::Store(
-            "账号文件刚才被另一个启动器接手了，这一份没敢写回去；再点一次刷新就好。".to_string(),
+            "账号文件刚被另一个启动器实例接管，本次未写回；请再次点击刷新。".to_string(),
         ));
     }
     saved.save(path).map_err(RenewError::Store)
@@ -898,13 +898,13 @@ impl FileLock {
                     }
                     if std::time::Instant::now() >= deadline {
                         return Err(format!(
-                            "账号文件正被另一个启动器使用（{}），等了一会儿还没放开。",
+                            "账号文件正被另一个启动器实例使用（{}），等待后仍未释放。",
                             path.display()
                         ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(40));
                 }
-                Err(e) => return Err(format!("创建锁文件 {} 失败：{}", path.display(), e)),
+                Err(e) => return Err(format!("无法创建锁文件 {}：{}", path.display(), e)),
             }
         }
     }
@@ -1130,7 +1130,7 @@ fn exists_as_file(path: &Path) -> Result<bool, String> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(meta.is_file()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("查看 {} 失败：{}", path.display(), e)),
+        Err(e) => Err(format!("无法查看 {}：{}", path.display(), e)),
     }
 }
 
@@ -1164,18 +1164,18 @@ pub fn quarantine_unreadable(path: &Path, message: &str) -> Quarantine {
         _ => false,
     };
     crate::logging::warn(format!(
-        "账号文件读不开：{}。{}",
+        "无法读取账号文件：{}。{}",
         message,
         match (&backup, moved) {
             (Some(saved), true) => format!(
-                "原件已经挪到 {}，之后会从空列表重新开始。要找回账号，把那份改回原名再打开。",
+                "原文件已移至 {}，之后将从空列表重新开始。如需找回账号，请将备份文件改回原名后重新打开。",
                 saved.display()
             ),
             (Some(saved), false) => format!(
-                "原件已备份到 {}。继续往下走的话，下次保存会覆盖掉这份文件。",
+                "原文件已备份至 {}。若继续操作，下次保存将覆盖该文件。",
                 saved.display()
             ),
-            (None, _) => "备份也没成功，请手动复制一份留着。".to_string(),
+            (None, _) => "备份亦未成功，请手动复制一份留存。".to_string(),
         }
     ));
     Quarantine { backup, moved }
@@ -1261,7 +1261,7 @@ fn str_field(item: &Json, name: &str) -> Result<String, String> {
     item.get(name)
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| format!("账号缺少字段 {}", name))
+        .ok_or_else(|| format!("账号记录缺少字段 {}", name))
 }
 
 /// 当前 unix 时间戳（秒）。

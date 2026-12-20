@@ -98,9 +98,9 @@ pub fn authenticate(
 fn xbox_token_response(label: &str, body: &str) -> Result<XboxTokens, AuthError> {
     let json = parse_body(body)?;
     let token = str_at(&json, &["Token"])
-        .ok_or_else(|| AuthError::protocol(format!("{} 响应里没有 Token", label)))?;
+        .ok_or_else(|| AuthError::protocol(format!("{} 响应中缺少 Token", label)))?;
     let uhs = str_at(&json, &["DisplayClaims", "xui", "0", "uhs"])
-        .ok_or_else(|| AuthError::protocol(format!("{} 响应里没有 user hash", label)))?;
+        .ok_or_else(|| AuthError::protocol(format!("{} 响应中缺少 user hash", label)))?;
 
     Ok(XboxTokens {
         token: token.to_string(),
@@ -149,7 +149,7 @@ pub fn login_with_xbox(
 
     let json = parse_body(&resp.body)?;
     let token = str_at(&json, &["access_token"])
-        .ok_or_else(|| AuthError::protocol("Minecraft 登录响应里没有 access_token"))?;
+        .ok_or_else(|| AuthError::protocol("Minecraft 登录响应中缺少 access_token"))?;
 
     Ok(MinecraftToken {
         access_token: token.to_string(),
@@ -178,9 +178,9 @@ pub fn fetch_profile(http: &dyn Http, token: &MinecraftToken) -> Result<Profile,
 
     let json = parse_body(&resp.body)?;
     let id = str_at(&json, &["id"])
-        .ok_or_else(|| AuthError::protocol("档案响应里没有 id"))?;
+        .ok_or_else(|| AuthError::protocol("档案响应中缺少 id"))?;
     let name = str_at(&json, &["name"])
-        .ok_or_else(|| AuthError::protocol("档案响应里没有 name"))?;
+        .ok_or_else(|| AuthError::protocol("档案响应中缺少 name"))?;
 
     Ok(Profile {
         id: id.to_string(),
@@ -197,22 +197,22 @@ fn not_entitled(http: &dyn Http, token: &MinecraftToken, body: String) -> AuthEr
     match holdings(http, token) {
         Holdings::Bought => AuthError::new(
             AuthErrorKind::ProfileMissing,
-            "这个账号有 Java 版授权，但 Minecraft 服务上没有它的档案",
+            "该账号拥有 Java 版授权，但 Minecraft 服务上没有对应的档案",
             body,
         ),
         Holdings::GamePassOnly => AuthError::new(
             AuthErrorKind::GamePassNotActive,
-            "这个账号只有 Game Pass 的授权，Java 版还没落到账号上",
+            "该账号仅有 Game Pass 授权，Java 版尚未绑定到该账号",
             body,
         ),
         Holdings::Nothing => AuthError::new(
             AuthErrorKind::NotEntitled,
-            "这个账号没有 Java 版授权（没买，或 Game Pass 已过期/还没生效）",
+            "该账号没有 Java 版授权（未购买，或 Game Pass 已过期、尚未生效）",
             body,
         ),
         Holdings::Unknown => AuthError::new(
             AuthErrorKind::NotEntitled,
-            "这个账号还没有购买 Minecraft（没能确认是否有 Game Pass 授权）",
+            "该账号尚未购买 Minecraft（无法确认是否持有 Game Pass 授权）",
             body,
         ),
     }
@@ -470,7 +470,7 @@ mod tests {
         ]);
         let err = fetch_profile(&mock, &mc_token()).unwrap_err();
         assert_eq!(err.kind, AuthErrorKind::NotEntitled);
-        assert!(err.detail.contains("没能确认"));
+        assert!(err.detail.contains("无法确认"));
     }
 
     #[test]

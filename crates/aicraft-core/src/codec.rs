@@ -51,12 +51,12 @@ pub fn base64url_nopad_decode(text: &str) -> Result<Vec<u8>, String> {
             b'+' => 62,
             b'/' => 63,
             b'=' => continue,
-            other => return Err(format!("非法的 Base64URL 字符: {:?}", other as char)),
+            other => return Err(format!("非法的 Base64URL 字符：{:?}", other as char)),
         };
         vals.push(v);
     }
     if vals.len() % 4 == 1 {
-        return Err("Base64URL 长度非法".to_string());
+        return Err("Base64URL 长度不合法".to_string());
     }
 
     let mut out = Vec::with_capacity(vals.len() * 3 / 4);

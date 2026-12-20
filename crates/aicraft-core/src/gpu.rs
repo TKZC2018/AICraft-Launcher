@@ -79,7 +79,7 @@ pub fn set_high_performance(exe: &Path) -> Result<(), String> {
             "/f",
         ])
         .output()
-        .map_err(|e| format!("调用 reg 失败: {}", e))?;
+        .map_err(|e| format!("调用 reg 失败：{}", e))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -97,7 +97,7 @@ pub fn clear_preference(exe: &Path) -> Result<bool, String> {
     let output = crate::spawn::silent(crate::sysbin::system32_exe("reg"))
         .args(["delete", KEY, "/v", &name, "/f"])
         .output()
-        .map_err(|e| format!("调用 reg 失败: {}", e))?;
+        .map_err(|e| format!("调用 reg 失败：{}", e))?;
     Ok(output.status.success())
 }
 
@@ -112,14 +112,14 @@ pub fn ensure(exe: &Path, wanted: bool) -> Option<String> {
     }
     if wanted {
         match set_high_performance(exe) {
-            Ok(()) => Some(format!("已把 {} 指定为使用高性能显卡", exe.display())),
-            Err(e) => Some(format!("没能指定高性能显卡（{}）；游戏仍可启动，可能跑在核显上", e.trim())),
+            Ok(()) => Some(format!("已将 {} 指定为使用高性能显卡", exe.display())),
+            Err(e) => Some(format!("未能指定高性能显卡（{}）；游戏仍可启动，但可能运行在集成显卡上", e.trim())),
         }
     } else {
         match clear_preference(exe) {
             Ok(true) => Some(format!("已撤销 {} 的高性能显卡指定", exe.display())),
             Ok(false) => None,
-            Err(e) => Some(format!("没能撤销高性能显卡指定：{}", e.trim())),
+            Err(e) => Some(format!("无法撤销高性能显卡指定：{}", e.trim())),
         }
     }
 }
@@ -133,7 +133,7 @@ pub fn is_high_performance(_exe: &Path) -> bool {
 
 #[cfg(not(windows))]
 pub fn set_high_performance(_exe: &Path) -> Result<(), String> {
-    Err("只有 Windows 才有显卡首选项".to_string())
+    Err("仅 Windows 支持显卡首选项设置".to_string())
 }
 
 #[cfg(not(windows))]

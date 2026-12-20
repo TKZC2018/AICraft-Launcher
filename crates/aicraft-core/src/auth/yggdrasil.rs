@@ -85,14 +85,14 @@ impl Session {
 pub fn normalize_api_root(input: &str) -> Result<String, String> {
     let text = input.trim();
     if text.is_empty() {
-        return Err("先填认证服务器地址".to_string());
+        return Err("请先填写认证服务器地址".to_string());
     }
     let (scheme, rest) = match text.split_once("://") {
         Some((s, r)) => (s.to_ascii_lowercase(), r.to_string()),
         None => ("https".to_string(), text.to_string()),
     };
     if scheme != "http" && scheme != "https" {
-        return Err("地址要以 http:// 或 https:// 开头".to_string());
+        return Err("地址需以 http:// 或 https:// 开头".to_string());
     }
 
     let rest = rest.trim_end_matches('/');
@@ -112,7 +112,7 @@ pub fn normalize_api_root(input: &str) -> Result<String, String> {
         }
     }
     if base.is_empty() {
-        return Err("地址里没有主机名".to_string());
+        return Err("地址中缺少主机名".to_string());
     }
 
     // 只有主机名时补上 LittleSkin 系的惯例路径
@@ -153,7 +153,7 @@ pub fn authenticate(
     if username.trim().is_empty() {
         return Err(AuthError::new(
             AuthErrorKind::Protocol,
-            "先填邮箱或用户名",
+            "请先填写邮箱或用户名",
             String::new(),
         ));
     }
@@ -238,7 +238,7 @@ pub fn parse_session(api_root: &str, text: &str) -> Result<Session, AuthError> {
     let value = json::parse(text).map_err(|e| {
         AuthError::new(
             AuthErrorKind::Protocol,
-            format!("服务器返回的不是 JSON：{}", e),
+            format!("服务器返回的内容不是合法的 JSON：{}", e),
             text.to_string(),
         )
     })?;
@@ -251,7 +251,7 @@ pub fn parse_session(api_root: &str, text: &str) -> Result<Session, AuthError> {
     if access_token.is_empty() {
         return Err(AuthError::new(
             AuthErrorKind::Protocol,
-            "响应里没有 accessToken",
+            "响应中缺少 accessToken",
             text.to_string(),
         ));
     }
@@ -274,7 +274,7 @@ pub fn parse_session(api_root: &str, text: &str) -> Result<Session, AuthError> {
     if name.is_empty() || uuid.is_empty() {
         return Err(AuthError::new(
             AuthErrorKind::Protocol,
-            "这个账号还没有创建角色：先在认证服务器的网站上建一个",
+            "该账号尚未创建角色，请先到认证服务器网站上创建",
             text.to_string(),
         ));
     }
@@ -294,7 +294,7 @@ pub fn parse_session(api_root: &str, text: &str) -> Result<Session, AuthError> {
 /// "errorMessage":"..."}`，或者包在 `{"error":{...}}` 里。两种都试一遍，
 /// 读不出来就退回状态码。
 fn server_error(api_root: &str, text: &str) -> AuthError {
-    let mut detail = format!("{} 拒绝了这次登录", api_root);
+    let mut detail = format!("{} 拒绝了本次登录", api_root);
     if let Ok(value) = json::parse(text) {
         let error = value.get("error");
         let message = error
@@ -327,7 +327,7 @@ pub fn ensure_injector(data_dir: &Path, mirror: bool) -> Result<PathBuf, String>
         return Ok(dest);
     }
     std::fs::create_dir_all(data_dir)
-        .map_err(|e| format!("创建 {} 失败：{}", data_dir.display(), e))?;
+        .map_err(|e| format!("无法创建 {}：{}", data_dir.display(), e))?;
 
     let sources: Vec<&str> = if mirror {
         vec![INJECTOR_LATEST_MIRROR, INJECTOR_LATEST]
@@ -350,7 +350,7 @@ pub fn ensure_injector(data_dir: &Path, mirror: bool) -> Result<PathBuf, String>
         {
             Some(url) => url,
             None => {
-                last_error = format!("{}：发布信息里没有 download_url", source);
+                last_error = format!("{}：发布信息中缺少 download_url", source);
                 continue;
             }
         };
@@ -419,7 +419,7 @@ mod tests {
     fn a_session_without_a_profile_is_explained() {
         let text = r#"{"accessToken":"abc","clientToken":"cli","availableProfiles":[]}"#;
         let error = parse_session("https://x/api/yggdrasil", text).unwrap_err();
-        assert!(error.detail.contains("还没有创建角色"), "{}", error.detail);
+        assert!(error.detail.contains("尚未创建角色"), "{}", error.detail);
     }
 
     #[test]

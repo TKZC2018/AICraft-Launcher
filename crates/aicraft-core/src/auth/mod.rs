@@ -48,7 +48,7 @@ pub fn client_id() -> Result<&'static str, AuthError> {
     if DEFAULT_CLIENT_ID.is_empty() {
         return Err(AuthError::new(
             AuthErrorKind::MissingClientId,
-            "这一份构建没有带 Azure 应用 ID（编译时没提供 AICRAFT_CLIENT_ID）",
+            "当前构建未包含 Azure 应用 ID（编译时未提供 AICRAFT_CLIENT_ID）",
             String::new(),
         ));
     }
@@ -261,7 +261,7 @@ impl AuthError {
         if body.contains("Invalid app registration") {
             return AuthError::new(
                 AuthErrorKind::AppNotApproved,
-                "Mojang 还没有批准这个 Azure 应用调用 Minecraft 服务，正版登录暂时走不通（见 https://aka.ms/AppRegInfo）",
+                "Mojang 尚未批准该 Azure 应用调用 Minecraft 服务，正版登录暂不可用（参见 https://aka.ms/AppRegInfo）",
                 body,
             );
         }
@@ -275,7 +275,7 @@ impl AuthError {
             {
                 return AuthError::new(
                     AuthErrorKind::Http,
-                    format!("Minecraft 服务拒绝：{}", message),
+                    format!("Minecraft 服务拒绝请求：{}", message),
                     body,
                 );
             }
@@ -289,13 +289,13 @@ impl AuthError {
                 };
                 let detail = match kind {
                     AuthErrorKind::NoXboxProfile => {
-                        "这个账号还没有 Xbox 档案，请先去 xbox.com 建一个".to_string()
+                        "该账号尚未创建 Xbox 档案，请先访问 xbox.com 创建".to_string()
                     }
                     AuthErrorKind::NoXboxRegion => {
-                        "你所在的地区不支持 Xbox Live，无法登录 Minecraft".to_string()
+                        "所在地区不支持 Xbox Live，无法登录 Minecraft".to_string()
                     }
                     AuthErrorKind::ChildAccount => {
-                        "这是未成年账号，需要家长在微软家庭组里同意后才能登录".to_string()
+                        "该账号为未成年账号，需家长在微软家庭组中同意后方可登录".to_string()
                     }
                     _ => format!("Xbox 返回错误码 {}", code),
                 };
@@ -316,10 +316,10 @@ impl AuthError {
                     _ => AuthErrorKind::Http,
                 };
                 let detail = match error {
-                    "authorization_pending" => "还在等你在浏览器里完成授权".to_string(),
-                    "slow_down" => "轮询太快了，放慢一点".to_string(),
-                    "expired_token" => "设备码过期了，请重新开始登录".to_string(),
-                    "authorization_declined" => "你拒绝了这次登录".to_string(),
+                    "authorization_pending" => "正在等待在浏览器中完成授权".to_string(),
+                    "slow_down" => "轮询过于频繁，将自动放慢".to_string(),
+                    "expired_token" => "设备码已过期，请重新开始登录".to_string(),
+                    "authorization_declined" => "已拒绝本次登录".to_string(),
                     "invalid_grant" => "登录凭证已失效，请重新登录".to_string(),
                     _ => match description {
                         "" => format!("微软返回错误：{}", error),

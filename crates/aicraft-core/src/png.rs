@@ -56,7 +56,7 @@ pub fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 /// 解码一张 PNG。
 pub fn decode(data: &[u8]) -> Result<Image, String> {
     if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
-        return Err("这不是 PNG".to_string());
+        return Err("这不是有效的 PNG".to_string());
     }
 
     let mut pos = 8usize;
@@ -72,26 +72,26 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         let length = be32(&data[pos..pos + 4]) as usize;
         let kind = &data[pos + 4..pos + 8];
         let body_start = pos + 8;
-        let body_end = body_start.checked_add(length).ok_or("PNG 块长度溢出")?;
+        let body_end = body_start.checked_add(length).ok_or("PNG 数据块长度溢出")?;
         if body_end + 4 > data.len() {
-            return Err("PNG 数据被截断".to_string());
+            return Err("PNG 数据不完整（已被截断）".to_string());
         }
         let body = &data[body_start..body_end];
 
         match kind {
             b"IHDR" => {
                 if body.len() < 13 {
-                    return Err("PNG 头长度不对".to_string());
+                    return Err("PNG 文件头长度不正确".to_string());
                 }
                 width = be32(&body[0..4]) as usize;
                 height = be32(&body[4..8]) as usize;
                 depth = body[8];
                 color_type = body[9];
                 if body[10] != 0 || body[11] != 0 {
-                    return Err("PNG 用了不认识的压缩或滤波方式".to_string());
+                    return Err("PNG 使用了不支持的压缩或滤波方式".to_string());
                 }
                 if body[12] != 0 {
-                    return Err("隔行扫描的 PNG 不支持".to_string());
+                    return Err("不支持隔行扫描的 PNG".to_string());
                 }
                 saw_header = true;
             }
@@ -118,16 +118,16 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         return Err("PNG 缺少文件头".to_string());
     }
     if width == 0 || height == 0 {
-        return Err("PNG 尺寸是 0".to_string());
+        return Err("PNG 尺寸为 0".to_string());
     }
     if width > MAX_SIDE || height > MAX_SIDE {
         return Err(format!(
-            "这张图是 {}×{}，超过 {} 像素的边长上限",
+            "该图片为 {}×{}，超过 {} 像素的边长上限",
             width, height, MAX_SIDE
         ));
     }
     if depth != 8 {
-        return Err(format!("只支持 8 位通道的 PNG（这张是 {} 位）", depth));
+        return Err(format!("仅支持 8 位通道的 PNG（当前为 {} 位）", depth));
     }
 
     let channels = match color_type {
@@ -136,10 +136,10 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         3 => 1, // 调色板，一个字节是索引
         4 => 2, // 灰度 + alpha
         6 => 4, // RGBA
-        other => return Err(format!("不支持的 PNG 颜色类型 {}", other)),
+        other => return Err(format!("不支持的 PNG 颜色类型：{}", other)),
     };
     if color_type == 3 && palette.is_empty() {
-        return Err("调色板 PNG 缺少调色板".to_string());
+        return Err("调色板 PNG 缺少调色板数据".to_string());
     }
 
     let need_raw = (width * channels + 1) * height;
@@ -207,7 +207,7 @@ fn unfilter(raw: &[u8], height: usize, stride: usize, channels: usize) -> Result
                 2 => line[x].wrapping_add(b),
                 3 => line[x].wrapping_add(((a as u16 + b as u16) / 2) as u8),
                 4 => line[x].wrapping_add(paeth(a, b, c)),
-                other => return Err(format!("不认识的 PNG 行滤波 {}", other)),
+                other => return Err(format!("无法识别的 PNG 行滤波：{}", other)),
             };
             out[y * stride + x] = value;
         }
@@ -233,19 +233,19 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 /// 我们的 inflate 读到最后一个块就停，尾部校验不读也没关系。
 fn zlib_inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 {
-        return Err("PNG 的压缩数据太短".to_string());
+        return Err("PNG 压缩数据过短".to_string());
     }
     let cmf = data[0];
     let flg = data[1];
     if (cmf as u16 * 256 + flg as u16) % 31 != 0 {
-        return Err("PNG 的 zlib 头损坏".to_string());
+        return Err("PNG 的 zlib 头已损坏".to_string());
     }
     if cmf & 0x0f != 8 {
-        return Err("PNG 用了不认识的压缩方法".to_string());
+        return Err("PNG 使用了不支持的压缩方法".to_string());
     }
     // `expected` 是照图头算出来的，图头不可信：解出来的东西再多也不能超过它。
     deflate::inflate_within(&data[2..], expected, expected as u64)
-        .map_err(|e| format!("解压 PNG 失败: {}", e))
+        .map_err(|e| format!("解压 PNG 失败：{}", e))
 }
 
 fn be32(bytes: &[u8]) -> u32 {

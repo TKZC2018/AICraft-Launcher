@@ -205,8 +205,11 @@ pub fn page(
     log: &[logging::Entry],
     java: &mut JavaScan,
     busy: bool,
+    reveal: Option<f32>,
 ) -> Option<Action> {
     let mut action = None;
+    // 这一页的小节按出场次序排队：序号一路递增，和版本管理那几栏是同一个意思。
+    let mut index = 0usize;
 
     // 外层是滚动区，浮动滚动条压在内容右侧；卡片按可用宽度铺满会正好被它
     // 盖住一条边，看起来像贴到了窗口上。
@@ -219,10 +222,8 @@ pub fn page(
     // ---- 游戏 ----
     // 换游戏目录的入口搬到「版本管理 → 目录列表」了。
     // 用户名也不在这里：它属于「账号」，去标题栏右上角那个按钮里改。
-    section(ui, "游戏");
     // 客户端 ID 不露面：登录用的是写死在代码里的应用注册，玩家没有理由改它。
-
-    theme::card().show(ui, |ui| {
+    section_card(ui, index, reveal, "游戏", |ui| {
         ui.set_width(card_width);
         ui.horizontal(|ui| {
             theme::hand(ui.add_enabled(
@@ -230,7 +231,7 @@ pub fn page(
                 egui::Checkbox::new(&mut settings.isolate_instances, "实例隔离"),
             ));
             ui.label(
-                RichText::new("每个版本的存档 / 模组 / 配置各放各的（versions/<版本>/）")
+                RichText::new("每个版本的存档、模组与配置分别存放在 versions/<版本>/ 下")
                     .size(10.5)
                     .color(theme::TEXT_WEAK),
             );
@@ -241,7 +242,7 @@ pub fn page(
         // ---- 游戏运行时启动器状态 ----
         // 标题在左、控件在右，和这一页其它行一样：左边一列是「这一项叫什么」，
         // 右边一列是「它现在是什么」，扫一眼就对上号。
-        setting_row(ui, "游戏运行时启动器状态", |ui| {
+        setting_row(ui, "游戏运行时的启动器状态", |ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 let combo = theme::combo(
                     ui,
@@ -261,64 +262,31 @@ pub fn page(
         divider(ui);
 
         // ---- 游戏窗口大小 ----
+        // 这一组控件与实例的「游戏设置」页共用 `window_choice`：预设表、反查、
+        // 数字框都只有一份，两页才不会一边写着 2560 × 1440、另一边没有这一条。
         setting_row(ui, "游戏窗口大小", |ui| {
             ui.add_enabled_ui(!busy, |ui| {
-                let combo = theme::combo(
+                crate::window_choice::combo(
                     ui,
                     "window-size",
-                    RichText::new(window_text(settings)).size(12.0),
-                    COMBO_W,
-                    |ui| {
-                        for (index, text) in PRESETS.iter().enumerate() {
-                            if ui
-                                .selectable_label(window_preset(settings) == index, *text)
-                                .clicked()
-                            {
-                                apply_preset(settings, index);
-                            }
-                        }
-                    },
+                    &mut settings.window_mode,
+                    &mut settings.window_width,
+                    &mut settings.window_height,
                 );
-                theme::hand(combo);
             });
         });
         // 指定宽高之后总还能再调两个数：预设只是替玩家填一遍，不是锁死。
         if settings.window_mode == WindowMode::Fixed {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    theme::hand(ui.add(
-                        egui::DragValue::new(&mut settings.window_width)
-                            .range(320..=8192)
-                            .speed(8.0),
-                    ));
-                    ui.label(RichText::new("×").size(12.0).color(theme::TEXT_WEAK));
-                    theme::hand(ui.add(
-                        egui::DragValue::new(&mut settings.window_height)
-                            .range(240..=8192)
-                            .speed(8.0),
-                    ));
-                });
-                ui.label(
-                    RichText::new("像素；游戏里按 F11 还能切全屏")
-                        .size(10.5)
-                        .color(theme::TEXT_WEAK),
-                );
-            });
-        } else if settings.window_mode == WindowMode::Maximized {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("铺满桌面，会留出任务栏")
-                    .size(10.5)
-                    .color(theme::TEXT_WEAK),
+            crate::window_choice::size_inputs(
+                ui,
+                &mut settings.window_width,
+                &mut settings.window_height,
+                !busy,
             );
-        } else if settings.window_mode == WindowMode::Fullscreen {
+        } else if let Some(hint) = crate::window_choice::hint(settings.window_mode) {
             ui.add_space(4.0);
-            ui.label(
-                RichText::new("独占全屏，游戏里按 F11 或 Esc 能退出来")
-                    .size(10.5)
-                    .color(theme::TEXT_WEAK),
-            );
+            ui.label(RichText::new(hint).size(10.5).color(theme::TEXT_WEAK));
         }
 
         divider(ui);
@@ -348,7 +316,7 @@ pub fn page(
                 let add = egui::Button::new(RichText::new("添加 Java 路径").size(11.5))
                     .fill(theme::CARD)
                     .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(egui::CornerRadius::same(7))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
                     .min_size(egui::vec2(112.0, 26.0));
                 if ui.add_enabled(!busy, add).clicked() {
                     action = Some(Action::AddJava);
@@ -377,14 +345,14 @@ pub fn page(
                 match runtimes {
                     None => {
                         ui.label(
-                            RichText::new("正在扫描本机的 Java…")
+                            RichText::new("正在扫描本机 Java…")
                                 .size(11.0)
                                 .color(theme::TEXT_WEAK),
                         );
                     }
                     Some([]) => {
                         ui.label(
-                            RichText::new("没扫到本机的 Java，点右上「添加 Java 路径」挑一个")
+                            RichText::new("未扫描到本机 Java，请点击右上角「添加 Java 路径」选择一个")
                                 .size(11.0)
                                 .color(theme::TEXT_WEAK),
                         );
@@ -433,19 +401,19 @@ pub fn page(
         });
         ui.label(
             RichText::new(
-                "启动游戏时把这次挑中的 Java 指定为「高性能」，走独立显卡；\
-                 关掉后下次启动会把那条指定撤掉。只影响这台电脑上的这个 java.exe，\
-                 不改任何系统设置，随时能在 Windows「显示卡」里看到。",
+                "启动游戏时会将本次选中的 Java 标记为「高性能」，使用独立显卡；\
+                 关闭该选项后，下次启动将撤销此标记。该设置仅影响本机的这个 java.exe，\
+                 不改动任何系统设置，可在 Windows「显示卡」设置中查看。",
             )
             .size(10.5)
             .color(theme::TEXT_WEAK),
         );
     });
+    index += 1;
     ui.add_space(14.0);
 
     // ---- 下载设置 ----
-    section(ui, "下载设置");
-    theme::card().show(ui, |ui| {
+    section_card(ui, index, reveal, "下载设置", |ui| {
         ui.set_width(card_width);
         mirror_row(ui, "版本下载源", &mut settings.mirror);
 
@@ -467,7 +435,7 @@ pub fn page(
             ui.add_space(8.0);
             theme::hand(ui.add(egui::DragValue::new(&mut settings.concurrency).range(1..=16)));
             ui.label(
-                RichText::new("个文件同时下；太大反而容易被限速")
+                RichText::new("个文件同时下载；数值过大容易被限速")
                     .size(10.5)
                     .color(theme::TEXT_WEAK),
             );
@@ -504,12 +472,12 @@ pub fn page(
         });
 
     });
+    index += 1;
 
     ui.add_space(14.0);
 
     // ---- JVM 参数 ----
-    section(ui, "JVM 参数");
-    theme::card().show(ui, |ui| {
+    section_card(ui, index, reveal, "JVM 参数", |ui| {
         ui.set_width(card_width);
         // 自动调优和手写参数是两件事：前者由启动器按 Java 版本补，
         // 后者是玩家自己钉死的。开关放在输入框上面，先说清楚要不要，
@@ -528,12 +496,12 @@ pub fn page(
         );
         theme::input_menu(&mut resp, &mut settings.jvm_args, false);
     });
+    index += 1;
 
     ui.add_space(14.0);
 
     // ---- 日志 ----
-    section(ui, "日志");
-    theme::card().show(ui, |ui| {
+    section_card(ui, index, reveal, "日志", |ui| {
         ui.set_width(card_width);
         ui.horizontal(|ui| {
             ui.label(RichText::new("显示").size(12.0).color(theme::TEXT_WEAK));
@@ -557,7 +525,7 @@ pub fn page(
         });
         ui.label(
             RichText::new(format!(
-                "{}　可以往上翻，导出是全部；导出时会让你自己选存到哪",
+                "{}　可向上翻看，导出包含全部记录；导出时可自行选择保存位置",
                 scope_text(log.len(), logging::total(), *log_view)
             ))
             .size(10.5)
@@ -589,7 +557,7 @@ pub fn page(
                                 // 是两回事，得说清楚。
                                 ui.label(
                                     RichText::new(format!(
-                                        "「{}」这一档还没有记录",
+                                        "「{}」级别暂无记录",
                                         log_view.text()
                                     ))
                                     .size(10.5)
@@ -625,6 +593,25 @@ pub fn page(
     });
 
     action
+}
+
+/// 画一组「小节标题 + 卡片」，并按 `index` 排队进场。
+///
+/// 标题和卡片必须一起动：只包卡片的话，标题会先砸在眼前、卡片再从下面
+/// 浮上来，一节能看出两截。版本管理那几栏也是整组一起走的。
+///
+/// 卡片的宽度仍由调用方 `set_width` 决定 —— 这一层只负责包住两者。
+pub(crate) fn section_card<R>(
+    ui: &mut egui::Ui,
+    index: usize,
+    reveal: Option<f32>,
+    title: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    theme::reveal_row(ui, index, reveal, |ui| {
+        section(ui, title);
+        theme::card().show(ui, |ui| add(ui)).inner
+    })
 }
 
 /// 日志行之间的分隔线。
@@ -680,8 +667,11 @@ fn java_list(ui: &mut egui::Ui, list: &[java::JavaRuntime], current: Option<&std
                     egui::pos2(right - galley.size().x / 2.0, inner.center().y),
                     galley.size() + egui::vec2(12.0, 4.0),
                 );
-                ui.painter()
-                    .rect_filled(tag, egui::CornerRadius::same(5), theme::accent_soft());
+                ui.painter().rect_filled(
+                    tag,
+                    egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                    theme::accent_soft(),
+                );
                 ui.painter().galley(
                     egui::pos2(
                         tag.center().x - galley.size().x / 2.0,
@@ -704,7 +694,7 @@ fn java_list(ui: &mut egui::Ui, list: &[java::JavaRuntime], current: Option<&std
                 );
                 ui.painter().rect_filled(
                     tag,
-                    egui::CornerRadius::same(5),
+                    egui::CornerRadius::same(theme::RADIUS_CONTROL),
                     theme::WARN_TINT,
                 );
                 ui.painter().galley(
@@ -769,7 +759,7 @@ fn scope_text(shown: usize, total: usize, level: logging::Level) -> String {
         format!("共 {} 条记录", total)
     } else {
         format!(
-            "{} 条（只看「{}」及以上，共 {} 条）",
+            "{} 条（仅显示「{}」及以上，共 {} 条）",
             shown,
             level.text(),
             total
@@ -838,7 +828,7 @@ pub(crate) fn section(ui: &mut egui::Ui, title: &str) {
         // 垫一块跟卡片同色的薄底，既压得住字，也不像凭空多出一个框。
         egui::Frame::NONE
             .fill(theme::card_fill())
-            .corner_radius(egui::CornerRadius::same(6))
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.label(text);
@@ -989,16 +979,14 @@ fn memory_bar(ui: &mut egui::Ui, memory: aicraft_core::meminfo::Memory, game_mb:
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::same(4),
-        theme::TRACK,
-    );
+    // 八像素高的条，圆角取一半就是胶囊 —— 按高度算，不套那三档。
+    let pill = egui::CornerRadius::same((rect.height() / 2.0) as u8);
+    painter.rect_filled(rect, pill, theme::TRACK);
     let used = memory.used_mb() as f32 / memory.total_mb.max(1) as f32;
     let used_right = rect.left() + rect.width() * used.clamp(0.0, 1.0);
     if used > 0.0 {
         let fill = egui::Rect::from_min_max(rect.min, egui::pos2(used_right, rect.bottom()));
-        painter.rect_filled(fill, egui::CornerRadius::same(4), theme::TEXT_WEAK);
+        painter.rect_filled(fill, pill, theme::TEXT_WEAK);
     }
 
     ui.add_space(5.0);
@@ -1022,7 +1010,7 @@ fn memory_bar(ui: &mut egui::Ui, memory: aicraft_core::meminfo::Memory, game_mb:
             };
             let warning = if tight {
                 format!(
-                    "（设备仅 {} 可用，可能不够）",
+                    "（设备仅 {} 可用，可能不足）",
                     aicraft_core::meminfo::Memory::human(available)
                 )
             } else {
@@ -1074,7 +1062,7 @@ pub(crate) fn setting_row(ui: &mut egui::Ui, name: &str, control: impl FnOnce(&m
 const LABEL_W: f32 = 170.0;
 
 /// 这一页下拉框统一收这么宽，几行的控件才对得齐。
-const COMBO_W: f32 = 300.0;
+const COMBO_W: f32 = crate::window_choice::COMBO_W;
 
 /// [`setting_row`] 一行的高度；下拉框比文字高，按控件算。
 const ROW_H: f32 = 26.0;
@@ -1093,81 +1081,10 @@ pub(crate) fn divider(ui: &mut egui::Ui) {
     ui.add_space(9.0);
 }
 
-/// 「游戏窗口大小」下拉框里的条目，顺序就是 `window_preset` 的索引。
-///
-/// 预设不单独存进设置里——「1280 × 720」和玩家手填的 1280×720 在磁盘上
-/// 是同一样东西，界面按数值反查回来即可。这样预设表以后增删也不会让旧配置失配。
-const PRESETS: [&str; 8] = [
-    "自动",
-    "1280 × 720",
-    "1600 × 900",
-    "1920 × 1080",
-    "2560 × 1440",
-    "自定义…",
-    "最大化",
-    "全屏",
-];
-
-/// 「自定义…」在 `PRESETS` 里的下标。
-const CUSTOM_INDEX: usize = 5;
-
-/// 常见分辨率，跟 `PRESETS` 里第 1..=4 项一一对应。
-const SIZES: [(u32, u32); 4] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
-
-/// 当前设置对应下拉框里哪一条。
-fn window_preset(settings: &Settings) -> usize {
-    match settings.window_mode {
-        WindowMode::Auto => 0,
-        WindowMode::Maximized => PRESETS.len() - 2,
-        WindowMode::Fullscreen => PRESETS.len() - 1,
-        WindowMode::Fixed => SIZES
-            .iter()
-            .position(|&(w, h)| w == settings.window_width && h == settings.window_height)
-            .map(|index| index + 1)
-            // 对不上任何一个预设就是玩家自己填的，落到「自定义…」
-            .unwrap_or(CUSTOM_INDEX),
-    }
-}
-
-/// 下拉框收起时显示的那一行文字。
-fn window_text(settings: &Settings) -> String {
-    let index = window_preset(settings);
-    if index == CUSTOM_INDEX {
-        // 自定义：把具体数字写出来，否则收起后看不出到底多大
-        return format!(
-            "自定义 {} × {}",
-            settings.window_width, settings.window_height
-        );
-    }
-    PRESETS[index].to_string()
-}
-
-/// 玩家在下拉框里点了第 `index` 条。
-fn apply_preset(settings: &mut Settings, index: usize) {
-    match index {
-        // 自动：不动宽高，切回自动之后再选「指定」还是上次那两个数
-        0 => settings.window_mode = WindowMode::Auto,
-        // 四个预设：把手填值也一起写上，切到「自定义」时能接着改
-        n if n - 1 < SIZES.len() => {
-            let (width, height) = SIZES[n - 1];
-            settings.window_mode = WindowMode::Fixed;
-            settings.window_width = width;
-            settings.window_height = height;
-        }
-        // 自定义：只切模式，具体数字交给下面两个输入框
-        CUSTOM_INDEX => settings.window_mode = WindowMode::Fixed,
-        // 最后一条是「全屏」，倒数第二条是「最大化」
-        n if n == PRESETS.len() - 1 => settings.window_mode = WindowMode::Fullscreen,
-        _ => settings.window_mode = WindowMode::Maximized,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        apply_preset, scope_text, slider_ceiling, snap_mb, window_preset, window_text, JavaScan,
-        CUSTOM_INDEX, PRESETS,
-    };
+    use super::{page, scope_text, slider_ceiling, snap_mb, JavaScan};
+    use crate::window_choice::{apply, preset_index, text, CUSTOM_INDEX, PRESETS};
     use aicraft_core::logging::Level;
     use aicraft_core::settings::{Settings, WindowMode};
 
@@ -1293,7 +1210,8 @@ mod tests {
 
     #[test]
     fn every_preset_can_be_picked_back_up() {
-        let mut settings = Settings::default();
+        let mut mode = WindowMode::Auto;
+        let (mut width, mut height) = (1280, 720);
         for index in 0..PRESETS.len() {
             // 「自定义…」只是个切换模式的动作，它不产生新尺寸 —— 磁盘上存的是
             // 那对数字，反查回来必然落回某个具体预设（或仍然算自定义），
@@ -1301,40 +1219,119 @@ mod tests {
             if index == CUSTOM_INDEX {
                 continue;
             }
-            apply_preset(&mut settings, index);
-            assert_eq!(window_preset(&settings), index, "{:?}", settings.window_mode);
+            apply(&mut mode, &mut width, &mut height, index);
+            assert_eq!(preset_index(mode, width, height), index, "{:?}", mode);
         }
     }
 
     #[test]
     fn a_hand_typed_size_is_called_custom() {
-        let settings = Settings {
-            window_mode: WindowMode::Fixed,
-            window_width: 1760,
-            window_height: 990,
-            ..Settings::default()
-        };
-        assert_eq!(window_preset(&settings), CUSTOM_INDEX);
+        let mode = WindowMode::Fixed;
+        assert_eq!(preset_index(mode, 1760, 990), CUSTOM_INDEX);
         // 收起后要看得见具体数字，不然「自定义…」等于什么都没说
-        let text = window_text(&settings);
-        assert!(text.contains("1760") && text.contains("990"), "{}", text);
+        let shown = text(mode, 1760, 990);
+        assert!(shown.contains("1760") && shown.contains("990"), "{}", shown);
     }
 
     #[test]
     fn picking_a_preset_fills_both_numbers() {
-        let mut settings = Settings::default();
-        apply_preset(&mut settings, 3); // 1920 × 1080
-        assert_eq!(settings.window_mode, WindowMode::Fixed);
-        assert_eq!((settings.window_width, settings.window_height), (1920, 1080));
+        let mut mode = WindowMode::Auto;
+        let (mut width, mut height) = (1280, 720);
+        apply(&mut mode, &mut width, &mut height, 3); // 1920 × 1080
+        assert_eq!(mode, WindowMode::Fixed);
+        assert_eq!((width, height), (1920, 1080));
     }
 
     #[test]
     fn auto_keeps_the_last_numbers() {
-        let mut settings = Settings::default();
-        apply_preset(&mut settings, 1); // 1280 × 720
-        apply_preset(&mut settings, 0); // 自动
-        assert_eq!(settings.window_mode, WindowMode::Auto);
+        let mut mode = WindowMode::Auto;
+        let (mut width, mut height) = (1280, 720);
+        apply(&mut mode, &mut width, &mut height, 1); // 1280 × 720
+        apply(&mut mode, &mut width, &mut height, 0); // 自动
+        assert_eq!(mode, WindowMode::Auto);
         // 切回自动不该把宽高清零：玩家再选「自定义」时还能接着改
-        assert_eq!((settings.window_width, settings.window_height), (1280, 720));
+        assert_eq!((width, height), (1280, 720));
+    }
+
+    /// 一帧里真正看得见的顶点数：把图形走一遍真实的网格化，只数 alpha 不为零的顶点。
+    ///
+    /// 不能只数 shape 的个数：透明度归零的卡片底、投影和字仍然会留在列表里，
+    /// 只是每个顶点都是全透明、屏幕上看不见。（和 `manage.rs` 里同名那份一样，
+    /// 那边是 `mod tests` 私有的，跨模块借不到。）
+    fn painted_nodes(ctx: &egui::Context, shapes: Vec<egui::epaint::ClippedShape>) -> usize {
+        ctx.tessellate(shapes, 1.0)
+            .into_iter()
+            .map(|clipped| match clipped.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => {
+                    mesh.vertices.iter().filter(|v| v.color.a() > 0).count()
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// 画一遍设置页，返回这一帧看得见的顶点数。
+    fn draw_settings(reveal: Option<f32>) -> usize {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let mut settings = Settings::default();
+        let mut log_view = Level::Info;
+        // 先塞一个空结果，`page` 里的 `start()` 才会当场返回：
+        // 不然这条测试会真去起线程跑 `java -version`。
+        let mut scan = JavaScan {
+            runtimes: Some(Vec::new()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(720.0);
+                page(
+                    ui,
+                    &mut settings,
+                    &mut log_view,
+                    &[],
+                    &mut scan,
+                    false,
+                    reveal,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        painted_nodes(&ctx, out.shapes)
+    }
+
+    /// 设置页的各节也和版本管理一样依次浮上来，不再整块砸在眼前。
+    #[test]
+    fn the_settings_sections_reveal_in_turn() {
+        assert!(draw_settings(None) > 0, "动画关着时该照常画出整页");
+        // 起步那一刻整页都还是透明的：漏掉任何一节，这一帧就会多出它。
+        assert_eq!(
+            draw_settings(Some(0.0)),
+            0,
+            "设置页还有内容没走逐行进场，起步帧就露出来了"
+        );
+        // 过了第一节的排队时间，前面的小节已经升上来一些。
+        assert!(
+            draw_settings(Some(0.15)) > 0,
+            "进场途中应当已经有小节浮出来"
+        );
+    }
+
+    /// 后面那一节必须比前面那节起步更晚：否则「依次」就不成立。
+    #[test]
+    fn a_later_settings_section_starts_later() {
+        let first = crate::theme::row_reveal_at(0, 0.10).unwrap_or(1.0);
+        let last = crate::theme::row_reveal_at(3, 0.10).unwrap_or(1.0);
+        assert!(
+            last < first,
+            "最后一节跑到了第一节前面：{} 不小于 {}",
+            last,
+            first
+        );
     }
 }

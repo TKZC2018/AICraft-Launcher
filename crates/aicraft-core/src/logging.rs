@@ -232,7 +232,7 @@ pub fn init(file: Option<PathBuf>) {
         // 这里已经没有锁在手上了，可以安全地记一条警告
         None => log(
             Level::Warn,
-            format!("打不开日志文件 {}，文件日志已关闭", path.display()),
+            format!("无法打开日志文件 {}，文件日志已关闭", path.display()),
         ),
     }
 }

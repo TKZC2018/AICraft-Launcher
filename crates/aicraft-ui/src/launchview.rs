@@ -372,15 +372,15 @@ pub struct Launch {
     /// 每帧朝目标挪一点，看上去才是滑过去的。
     progress: f32,
     /// 上一次推进的时刻，用来算这一帧走了多久。
-    last_tick: Option<std::time::Instant>,
+    last_tick: Option<crate::theme::Clock>,
     /// 弹出动画播到哪儿了：外层 None = 还没问过，内层 None = 这一轮演完了。
     ///
     /// 不跟弹窗本体一起出生：糊底要等一帧才抓到，卡片也是那一帧才第一次画
     /// 出来，从「决定启动」那一刻起算的话动画会在没画出来时就播完。
     ///
     /// 「演完了」得存下来：这张卡片一开就是好几秒，抹成外层 None 的话
-    /// 下一帧再问就是重新计时，结果就是每 0.22 秒弹一轮。
-    pub pop_at: Option<Option<std::time::Instant>>,
+    /// 下一帧再问就是重新计时，结果就是每 0.20 秒弹一轮。
+    pub pop_at: Option<Option<crate::theme::Clock>>,
 }
 
 impl Launch {
@@ -403,12 +403,16 @@ impl Launch {
     /// 第一次调用直接落在起点，不从 0 开始滑——弹窗刚出来就看见它动，
     /// 会让人以为是启动已经进行了一会儿。
     pub fn advance(&mut self, step: usize, total: usize, ctx: &egui::Context) -> f32 {
-        let now = std::time::Instant::now();
-        let dt = self
-            .last_tick
-            .map(|last| (now - last).as_secs_f32().min(0.25))
-            .unwrap_or(0.0);
-        self.last_tick = Some(now);
+        // 这一帧走了多久交给 `Clock` 算（它自己夹在 1/30 秒以内）：
+        // 早先这里现读墙钟，切后台再回来会一步跨完，游标「唰」地跳到终点。
+        let dt = match self.last_tick.as_mut() {
+            Some(clock) => clock.dt(ctx),
+            None => {
+                // 第一次问：落在起点，不从 0 开始滑。
+                self.last_tick = Some(crate::theme::Clock::new());
+                0.0
+            }
+        };
         let target = target_progress(step, total);
         self.progress = ease_toward(self.progress, target, dt);
         if (self.progress - target).abs() > 0.0005 {
@@ -490,7 +494,7 @@ pub fn show(ctx: &egui::Context, view: View<'_>, pop: f32) -> bool {
                 ui.label(RichText::new("正在取消…").size(11.5).color(theme::DANGER));
             } else {
                 ui.label(
-                    RichText::new("游戏窗口出现后这里会自动收起。")
+                    RichText::new("游戏窗口出现后，此窗口会自动收起。")
                         .size(11.5)
                         .color(theme::TEXT_FAINT),
                 );

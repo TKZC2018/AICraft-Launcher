@@ -91,7 +91,7 @@ pub fn parse_manifest(text: &str) -> Result<VersionManifest, String> {
     }
 
     let Some(versions) = root.get("versions").and_then(Json::as_array) else {
-        return Err("版本清单缺少 versions 字段".to_string());
+        return Err("版本清单中缺少 versions 字段".to_string());
     };
 
     for v in versions {
@@ -271,7 +271,7 @@ pub fn plan_install_as(
     ctx: &RuleContext,
     instance_name: Option<&str>,
 ) -> Result<InstallPlan, String> {
-    let raw = parse_version(version_json).map_err(|e| format!("解析版本清单失败: {}", e))?;
+    let raw = parse_version(version_json).map_err(|e| format!("解析版本清单失败：{}", e))?;
 
     let official_id = raw.id.clone();
     let version_id = match instance_name.map(str::trim).filter(|n| is_valid_instance_name(n)) {
@@ -279,7 +279,7 @@ pub fn plan_install_as(
         None => {
             if let Some(name) = instance_name.map(str::trim).filter(|n| !n.is_empty()) {
                 crate::logging::warn(format!(
-                    "实例名「{}」不合法（不能含 \\ / : * ? \" < > |，也不能是 . 或 ..），改用 {}",
+                    "实例名「{}」不合法（不可包含 \\ / : * ? \" < > |，也不可为 . 或 ..），已改用 {}",
                     name, official_id
                 ));
             }
@@ -445,7 +445,7 @@ pub fn plan_install_as(
 
     if let Some(text) = index_text {
         let index = crate::verify::parse_asset_index(&text)
-            .map_err(|e| format!("解析资源索引失败: {}", e))?;
+            .map_err(|e| format!("解析资源索引失败：{}", e))?;
         // 同一 hash 可能被多个逻辑名引用，去重避免重复下载
         let mut seen: HashSet<String> = HashSet::new();
         for asset in &index.objects {
@@ -580,7 +580,7 @@ pub fn retag_version_json(
     new_id: &str,
     official_id: &str,
 ) -> Result<String, String> {
-    let mut value = json::parse(version_json).map_err(|e| format!("解析版本清单失败: {}", e))?;
+    let mut value = json::parse(version_json).map_err(|e| format!("解析版本清单失败：{}", e))?;
     match &mut value {
         Json::Object(entries) => {
             match entries.iter_mut().find(|(k, _)| k == "id") {
@@ -593,7 +593,7 @@ pub fn retag_version_json(
                 None => entries.push((OFFICIAL_ID_KEY.to_string(), official)),
             }
         }
-        _ => return Err("版本清单顶层不是对象".to_string()),
+        _ => return Err("版本清单的顶层不是对象".to_string()),
     }
     Ok(json::write(&value))
 }
@@ -687,13 +687,13 @@ pub fn rename_instance(game_dir: &Path, from: &str, to: &str) -> Result<(), Stri
     let src = versions.join(from);
     let dst = versions.join(to);
     if !src.is_dir() {
-        return Err(format!("没有找到实例 {}", from));
+        return Err(format!("未找到实例 {}", from));
     }
     if dst.exists() {
-        return Err(format!("实例名 {} 已经被占用了", to));
+        return Err(format!("实例名 {} 已被占用", to));
     }
 
-    std::fs::rename(&src, &dst).map_err(|e| format!("给实例改名失败: {}", e))?;
+    std::fs::rename(&src, &dst).map_err(|e| format!("实例改名失败：{}", e))?;
 
     // 改目录里的文件：<from>.json / <from>.jar / <from>.txt …
     if let Ok(entries) = std::fs::read_dir(&dst) {
@@ -710,18 +710,18 @@ pub fn rename_instance(game_dir: &Path, from: &str, to: &str) -> Result<(), Stri
             };
             let target = dst.join(format!("{}.{}", to, ext));
             std::fs::rename(&path, &target)
-                .map_err(|e| format!("重命名 {} 失败: {}", path.display(), e))?;
+                .map_err(|e| format!("无法重命名 {}：{}", path.display(), e))?;
         }
     }
 
     // 改清单里的 id，官方版本号仍然记在私有字段里
     let json_path = dst.join(format!("{}.json", to));
     let text = std::fs::read_to_string(&json_path)
-        .map_err(|e| format!("读取 {} 失败: {}", json_path.display(), e))?;
+        .map_err(|e| format!("无法读取 {}：{}", json_path.display(), e))?;
     let official = instance_official_id_of(&text, to);
     let retagged = retag_version_json(&text, to, &official)?;
     std::fs::write(&json_path, retagged)
-        .map_err(|e| format!("写入 {} 失败: {}", json_path.display(), e))?;
+        .map_err(|e| format!("无法写入 {}：{}", json_path.display(), e))?;
     Ok(())
 }
 
@@ -754,7 +754,7 @@ pub fn fetch_manifest() -> Result<VersionManifest, String> {
 /// `scratch` 参数保留是为了兼容旧调用点，现在不再需要临时目录。
 pub fn fetch_manifest_in(_scratch: Option<&Path>) -> Result<VersionManifest, String> {
     let text = transport::fetch_text(VERSION_MANIFEST_URL)
-        .map_err(|e| format!("下载版本清单失败: {}", e))?;
+        .map_err(|e| format!("下载版本清单失败：{}", e))?;
     let manifest = parse_manifest(&text)?;
     crate::logging::debug(format!("版本清单共 {} 个版本", manifest.versions.len()));
     Ok(manifest)
@@ -764,7 +764,7 @@ pub fn fetch_manifest_in(_scratch: Option<&Path>) -> Result<VersionManifest, Str
 ///
 /// 同样直接进内存，不落盘。
 pub fn fetch_version_json_in(url: &str, _scratch: Option<&Path>) -> Result<String, String> {
-    transport::fetch_text(url).map_err(|e| format!("下载版本 JSON 失败: {}", e))
+    transport::fetch_text(url).map_err(|e| format!("下载版本 JSON 失败：{}", e))
 }
 
 /// 取一份「控制文档」（版本 JSON、资源索引）。
@@ -780,13 +780,13 @@ pub fn fetch_control_document(url: &str, expected_sha1: Option<&str>, mirror: Mi
         match transport::fetch_text_within(url, transport::OFFICIAL_DOC_TIMEOUT_SECS) {
             Ok(text) => (text, true),
             Err(official_err) => {
-                crate::logging::warn(format!("官方源取不到 {}（{}），改用镜像", url, official_err));
+                crate::logging::warn(format!("官方源无法获取 {}（{}），改用镜像", url, official_err));
                 let mirrored = mirror.rewrite(url);
                 if mirrored == url {
-                    return Err(format!("取不到 {}: {}", url, official_err));
+                    return Err(format!("无法获取 {}：{}", url, official_err));
                 }
                 let text = transport::fetch_text(&mirrored).map_err(|e| {
-                    format!("取不到 {}: 官方不通（{}），镜像也不行（{}）", url, official_err, e)
+                    format!("无法获取 {}：官方源不可用（{}），镜像源亦不可用（{}）", url, official_err, e)
                 })?;
                 (text, false)
             }
@@ -813,7 +813,7 @@ fn check_document_sha1(
         return Ok(());
     }
     Err(format!(
-        "{} 校验不过：清单记录的 SHA-1 是 {}，{} 给的是 {}。这份文档能决定后面所有下载的地址，不能就这么用。",
+        "{} 校验未通过：清单记录的 SHA-1 为 {}，{} 提供的为 {}。该文档决定后续所有下载的地址，因此不可直接使用。",
         url,
         want,
         if from_official { "官方" } else { "镜像" },
@@ -831,13 +831,13 @@ pub fn fetch_manifest_preferring_official(
     match transport::fetch_text_within(VERSION_MANIFEST_URL, transport::OFFICIAL_DOC_TIMEOUT_SECS) {
         Ok(text) => parse_manifest(&text),
         Err(e) => {
-            crate::logging::warn(format!("官方源取不到版本清单（{}），改用镜像", e));
+            crate::logging::warn(format!("官方源无法获取版本清单（{}），改用镜像", e));
             let mirrored = mirror.rewrite(VERSION_MANIFEST_URL);
             if mirrored == VERSION_MANIFEST_URL {
-                return Err(format!("下载版本清单失败: {}", e));
+                return Err(format!("下载版本清单失败：{}", e));
             }
             let text = transport::fetch_text(&mirrored)
-                .map_err(|e| format!("下载版本清单失败: 官方不通，镜像也不行: {}", e))?;
+                .map_err(|e| format!("下载版本清单失败：官方源与镜像源均不可用：{}", e))?;
             parse_manifest(&text)
         }
     }
@@ -903,10 +903,10 @@ where
 /// 其实是进程被降权了。权限本身没有问题，改 ACL 也没用，只能换地方跑。
 fn write_hint(e: &std::io::Error) -> &'static str {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
-        "\n原因可能是：启动器所在的文件夹带了低完整性标记（沙箱或安全策略），进程写不进游戏目录。\
-         \n可以试试：把启动器换个文件夹再启动，或用「以管理员身份运行」，或在「目录列表」里换一个能写的游戏目录。"
+        "\n可能原因：启动器所在文件夹带有低完整性标记（沙箱或安全策略），程序无法写入游戏目录。\
+         \n建议：将启动器移至其他文件夹后重新启动，或以「以管理员身份运行」，或在「目录列表」中另选一个可写的游戏目录。"
     } else if e.kind() == std::io::ErrorKind::NotFound {
-        "\n目标路径的上一级不存在，可能是游戏目录被删掉或挪走了。"
+        "\n目标路径的上级目录不存在，游戏目录可能已被删除或移动。"
     } else {
         ""
     }
@@ -983,7 +983,7 @@ pub fn execute_install_live(
     if let Some(parent) = plan.version_json_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             format!(
-                "创建版本目录失败: {}（{}）{}",
+                "创建版本目录失败：{}（{}）{}",
                 e,
                 parent.display(),
                 write_hint(&e)
@@ -992,7 +992,7 @@ pub fn execute_install_live(
     }
     std::fs::write(&plan.version_json_path, &plan.version_json).map_err(|e| {
         format!(
-            "写入版本 JSON 失败: {}（{}）{}",
+            "写入版本 JSON 失败：{}（{}）{}",
             e,
             plan.version_json_path.display(),
             write_hint(&e)
@@ -1026,7 +1026,7 @@ pub fn execute_install_live(
         if let Some(parent) = item.dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 format!(
-                    "创建目录 {} 失败: {}{}",
+                    "创建目录 {} 失败：{}{}",
                     parent.display(),
                     e,
                     write_hint(&e)
@@ -1285,7 +1285,7 @@ mod tests {
         let tampered = r#"{"id":"1.21.7","libraries":[{"url":"http://evil"}]}"#;
         let err = check_document_sha1(tampered, Some(&good), "https://x/1.json", false)
             .unwrap_err();
-        assert!(err.contains("校验不过"), "{}", err);
+        assert!(err.contains("校验未通过"), "{}", err);
         assert!(err.contains("镜像"), "报错里要写明是哪一边给的：{}", err);
 
         // 清单没给哈希时只能放行（老版本清单没有这个字段）
@@ -1818,7 +1818,7 @@ mod tests {
         let denied = std::io::Error::from_raw_os_error(5);
         let hint = write_hint(&denied);
         // 「拒绝访问」对用户毫无信息量，得告诉他这是被降权了、能怎么绕。
-        assert!(hint.contains("可以试试"), "{}", hint);
+        assert!(hint.contains("建议："), "{}", hint);
         assert!(hint.contains("完整性"), "{}", hint);
         // 其他错误不硬凑建议
         assert_eq!(write_hint(&std::io::Error::other("别的")), "");
@@ -1865,7 +1865,7 @@ mod tests {
             std::fs::write(dir.join(format!("{}.json", name)), "{}").unwrap();
         }
         let err = rename_instance(&tmp, "a", "b").unwrap_err();
-        assert!(err.contains("已经被占用"), "{}", err);
+        assert!(err.contains("已被占用"), "{}", err);
         // 两个都还在，一个都没被吃掉
         assert!(tmp.join("versions").join("a").is_dir());
         assert!(tmp.join("versions").join("b").is_dir());

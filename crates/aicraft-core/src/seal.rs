@@ -48,7 +48,7 @@ pub fn machine_hint() -> Result<&'static str, String> {
     machine_hints()?
         .first()
         .map(String::as_str)
-        .ok_or_else(|| "机器指纹缓存异常".to_string())
+        .ok_or_else(|| "机器指纹缓存状态异常".to_string())
 }
 
 /// 机器指纹的候选写法，**新的在前**。
@@ -70,7 +70,7 @@ pub fn machine_hints() -> Result<&'static [String], String> {
         return Ok(cached.as_slice());
     }
     let guid = registry_machine_guid().ok_or_else(|| {
-        "读不到本机的 MachineGuid（注册表查询失败），现在没法给账号文件上锁。".to_string()
+        "无法读取本机的 MachineGuid（注册表查询失败），当前无法给账号文件上锁。".to_string()
     })?;
     let computer = std::env::var("COMPUTERNAME").ok();
     let user = std::env::var("USERPROFILE").ok();
@@ -85,7 +85,7 @@ pub fn machine_hints() -> Result<&'static [String], String> {
     CACHED
         .get()
         .map(|list| list.as_slice())
-        .ok_or_else(|| "机器指纹缓存异常".to_string())
+        .ok_or_else(|| "机器指纹缓存状态异常".to_string())
 }
 
 /// 把指纹规整成规范写法：全小写、去掉每一段末尾的路径分隔符。
@@ -113,7 +113,7 @@ fn fingerprint(guid: &str, computer: Option<&str>, user: Option<&str>) -> Result
             Some(value) => parts.push(value),
             None => {
                 return Err(format!(
-                    "读不到本机的 {}（环境变量是空的），现在没法给账号文件上锁。",
+                    "无法读取本机的 {}（环境变量为空），当前无法给账号文件上锁。",
                     name
                 ));
             }
@@ -279,7 +279,7 @@ fn read_ready_seed(path: &std::path::Path) -> Result<[u8; 32], String> {
 fn broken_seed(path: &std::path::Path) -> String {
     let saved = backup_broken_seed(path);
     format!(
-        "{} 已经损坏（内容不是 64 位十六进制），为了不把你解不开的账号彻底锁死，这里停住不写。{}可以手动把它改回原来的内容，或从备份恢复。",
+        "{} 已损坏（内容不是 64 位十六进制）。为避免账号文件被永久锁死，此处停止写入。{}可手动将其改回原内容，或从备份恢复。",
         path.display(),
         saved
     )
@@ -290,13 +290,13 @@ fn backup_broken_seed(path: &std::path::Path) -> String {
     // 种子一直坏着的话，每次启动都会再备份一份，文件名还带时间戳，几天就堆
     // 成一堆一模一样的副本。已经有内容相同的备份就认它，不再复制。
     match existing_backup(path) {
-        Some(backup) => format!("坏掉的那份已经备份在 {}。", backup.display()),
+        Some(backup) => format!("已存在内容相同的备份：{}。", backup.display()),
         None => {
             let backup =
                 path.with_extension(format!("key.broken-{}", crate::auth::store::now_unix()));
             match std::fs::copy(path, &backup) {
-                Ok(_) => format!("坏掉的那份已备份到 {}。", backup.display()),
-                Err(e) => format!("想备份到 {} 也没成功：{}。", backup.display(), e),
+                Ok(_) => format!("损坏的原文件已备份至 {}。", backup.display()),
+                Err(e) => format!("备份至 {} 未能成功：{}。", backup.display(), e),
             }
         }
     }
@@ -387,7 +387,7 @@ pub fn seal(plain: &str, key: &[u8; 32]) -> String {
 /// 两代格式都认：当前是带 nonce 与 HMAC 的第 2 版，第 1 版按老规矩解一次。
 /// 读旧文件不会失败，随便保存一次就自动升级成第 2 版。
 pub fn unseal(text: &str, key: &[u8; 32]) -> Result<String, String> {
-    let value = crate::json::parse(text).map_err(|e| format!("包裹格式损坏：{}", e))?;
+    let value = crate::json::parse(text).map_err(|e| format!("登录凭证数据已损坏：{}", e))?;
     let format = value
         .get("format")
         .and_then(|v| v.as_str())
@@ -395,7 +395,7 @@ pub fn unseal(text: &str, key: &[u8; 32]) -> Result<String, String> {
     match format {
         HEADER => unseal_current(&value, key),
         LEGACY_HEADER => unseal_legacy(&value, key),
-        other => Err(format!("不认识的包裹格式：{}", other)),
+        other => Err(format!("无法识别的登录凭证格式：{}", other)),
     }
 }
 
@@ -405,25 +405,25 @@ fn unseal_current(value: &crate::json::Json, key: &[u8; 32]) -> Result<String, S
     let tag = field(value, "tag")?;
     let data = field(value, "data")?;
 
-    let nonce = from_hex(nonce).ok_or_else(|| "nonce 不是十六进制".to_string())?;
+    let nonce = from_hex(nonce).ok_or_else(|| "nonce 不是合法的十六进制".to_string())?;
     // 空的或长度不对的 nonce 也会一路走完流程：密钥流照算、标签照样能配上，
     // 只是那 16 字节的随机性没了。长度不对就直接判死，别装作读懂了。
     if nonce.len() != NONCE_LEN {
         return Err(format!(
-            "包裹的 nonce 长度不对（{} 字节，应当是 {}）",
+            "登录凭证的 nonce 长度不对（当前 {} 字节，应为 {} 字节）",
             nonce.len(),
             NONCE_LEN
         ));
     }
-    let bytes = from_hex(data).ok_or_else(|| "包裹正文不是十六进制".to_string())?;
-    let expected = from_hex(tag).ok_or_else(|| "校验标签不是十六进制".to_string())?;
+    let bytes = from_hex(data).ok_or_else(|| "登录凭证正文不是十六进制".to_string())?;
+    let expected = from_hex(tag).ok_or_else(|| "校验标签不是合法的十六进制".to_string())?;
 
     let plain = xor_keystream(&bytes, &stream_key(key, &nonce));
     // 先验标签再交还明文：对不上时这段字节什么也不能证明
     if !same_tag(&expected, &tag_for(key, &nonce, &plain)) {
-        return Err("这份登录凭证不是这台电脑上的".to_string());
+        return Err("这份登录凭证不是这台电脑上的，无法解开".to_string());
     }
-    String::from_utf8(plain).map_err(|_| "解出来的内容不是文本".to_string())
+    String::from_utf8(plain).map_err(|_| "解密后的内容不是文本".to_string())
 }
 
 /// 第 1 版：老文件，只读。
@@ -433,14 +433,14 @@ fn unseal_current(value: &crate::json::Json, key: &[u8; 32]) -> Result<String, S
 fn unseal_legacy(value: &crate::json::Json, key: &[u8; 32]) -> Result<String, String> {
     let check = field(value, "check")?;
     let data = field(value, "data")?;
-    let bytes = from_hex(data).ok_or_else(|| "包裹正文不是十六进制".to_string())?;
+    let bytes = from_hex(data).ok_or_else(|| "登录凭证正文不是十六进制".to_string())?;
     let plain = xor_keystream(&bytes, key);
-    let expected = from_hex(check).ok_or_else(|| "校验位不是十六进制".to_string())?;
+    let expected = from_hex(check).ok_or_else(|| "校验位不是合法的十六进制".to_string())?;
     let actual = &sha256::sha256(&plain)[..8];
     if !same_tag(&expected, actual) {
-        return Err("这份登录凭证不是这台电脑上的".to_string());
+        return Err("这份登录凭证不是这台电脑上的，无法解开".to_string());
     }
-    String::from_utf8(plain).map_err(|_| "解出来的内容不是文本".to_string())
+    String::from_utf8(plain).map_err(|_| "解密后的内容不是文本".to_string())
 }
 
 /// 取一个字符串字段；缺了就报清楚缺哪个。
@@ -448,7 +448,7 @@ fn field<'a>(value: &'a crate::json::Json, name: &str) -> Result<&'a str, String
     value
         .get(name)
         .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("包裹缺少{}", field_label(name)))
+        .ok_or_else(|| format!("登录凭证缺少{}", field_label(name)))
 }
 
 fn field_label(name: &str) -> &'static str {
@@ -747,7 +747,7 @@ mod tests {
             (Some("PC"), Some("")),
         ] {
             let err = fingerprint("guid-1", computer, user).unwrap_err();
-            assert!(err.contains("没法给账号文件上锁"), "实际是：{}", err);
+            assert!(err.contains("无法给账号文件上锁"), "实际是：{}", err);
         }
     }
 
